@@ -10,10 +10,10 @@ use axum::extract::{Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::routing::post;
 use axum::{Json, Router};
-use latex_import::{convert_document, Limits};
+use latex_import::{convert, Limits};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
-use serde_json::{json, Value};
+use serde_json::Value;
 
 use crate::auth::session::require_auth;
 use crate::error::AppError;
@@ -28,8 +28,7 @@ pub fn router() -> Router<AppState> {
     Router::new().route("/api/projects/import-latex", post(import_latex))
 }
 
-/// Answers with the project, in `report` what the conversion could not do, and in `documents` the paths
-/// of the other documents in the upload. `?document=` with such a path converts that one.
+/// Answers with the project, and in `report` what the conversion could not do or changed.
 async fn import_latex(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -40,20 +39,16 @@ async fn import_latex(
     let user = require_auth(&state, &headers).await?.user_id;
     let guard = UserGuard::importing(&user)
         .ok_or_else(|| AppError::json(StatusCode::TOO_MANY_REQUESTS, "An import is already in progress."))?;
-    let document = q.get("document").cloned();
     let read = move |bytes: &[u8], limits: ImportLimits, inflated: &mut u64| {
         let _held = guard;
-        read_latex(bytes, document, limits, inflated)
+        read_latex(bytes, limits, inflated)
     };
-    Ok((StatusCode::CREATED, Json(import(state, headers, q, body, read).await?)))
+    let (mut project, report) = import(state, headers, q, body, read).await?;
+    project["report"] = report.into();
+    Ok((StatusCode::CREATED, Json(project)))
 }
 
-fn read_latex(
-    bytes: &[u8],
-    document: Option<String>,
-    limits: ImportLimits,
-    inflated: &mut u64,
-) -> Result<Archive, AppError> {
+fn read_latex(bytes: &[u8], limits: ImportLimits, inflated: &mut u64) -> Result<Archive, AppError> {
     let (files, folder) = if bytes.starts_with(b"PK") {
         // Only the entries cited are kept, so a bibliography may be larger than what is stored.
         let max_bib_bytes = if limits.guest { limits.max_bib_bytes } else { Limits::default().bib_bytes as u64 };
@@ -61,8 +56,8 @@ fn read_latex(
     } else {
         (vec![("main.tex".to_owned(), bytes.to_vec())], None)
     };
-    let (answer, files) = convert_apart(files, &document, limits)?;
-    let (title, report, documents) = answer.map_err(bad)?;
+    let (answer, files) = convert_apart(files, limits)?;
+    let (title, report) = answer.map_err(bad)?;
     // What came in was within the limits; what the macros made of it may not be.
     let size = |bytes: &Vec<u8>| bytes.len() as u64;
     if let Some((path, bytes)) = files.iter().find(|(_, bytes)| size(bytes) > limits.max_file_bytes) {
@@ -71,26 +66,16 @@ fn read_latex(
     if files.iter().map(|(_, bytes)| size(bytes)).sum::<u64>() > limits.max_total_bytes {
         return Err(limits.total_error());
     }
-    let name = match &document {
-        // Versions of a paper have the same title, so the file says which one it is.
-        Some(path) => {
-            let file = path.rsplit_once('.').map_or(&path[..], |(file, _)| file);
-            Some(title.map_or(file.to_owned(), |title| format!("{title} ({file})")))
-        }
-        None => title.or(folder),
-    };
-    let more = json!({ "report": report, "documents": documents });
     let main_file = files.first().map(|f| f.0.clone()).unwrap_or_default();
-    Ok(Archive { files, stripped: name, main_file, more })
+    Ok(Archive { files, stripped: title.or(folder), main_file, report })
 }
 
-/// What the process answers before the files: the title, the report and the other documents, or why
-/// there are none.
-type Answer = Result<(Option<String>, Vec<String>, Vec<String>), String>;
+/// What the process answers before the files: the title and the report, or why there is none.
+type Answer = Result<(Option<String>, Vec<String>), String>;
 
 /// The converter reads untrusted input, so it runs in a process of its own: this binary with `ARG`,
 /// which gets the files on stdin and answers on stdout.
-fn convert_apart(files: Files, document: &Option<String>, limits: ImportLimits) -> Result<(Answer, Files), AppError> {
+fn convert_apart(files: Files, limits: ImportLimits) -> Result<(Answer, Files), AppError> {
     let mut child = Command::new(std::env::current_exe().map_err(AppError::internal)?)
         .arg(ARG)
         .env_clear()
@@ -101,7 +86,7 @@ fn convert_apart(files: Files, document: &Option<String>, limits: ImportLimits) 
         .spawn()
         .map_err(AppError::internal)?;
     // It reads everything before it answers, so neither side waits for the other.
-    let sent = child.stdin.take().map_or(Ok(()), |pipe| send(pipe, &(limits.max_file_bytes, document), &files));
+    let sent = child.stdin.take().map_or(Ok(()), |pipe| send(pipe, &(limits.max_file_bytes, limits.max_total_bytes), &files));
     drop(files);
     // Twice the limit: enough to tell the user what is too large, and an end to whatever is sent.
     let most = 2 * limits.max_total_bytes;
@@ -129,14 +114,15 @@ pub fn run() -> i32 {
         }
     }
     let work = || {
-        let ((max_file_bytes, document), files) = receive::<(usize, Option<String>)>(io::stdin().lock())?;
-        let limits = Limits { output_bytes: Limits::default().output_bytes.min(max_file_bytes), ..Limits::default() };
-        let (answer, files): (Answer, Files) = match convert_document(files, document, limits) {
+        let ((max_file_bytes, max_total_bytes), files) = receive::<(usize, usize)>(io::stdin().lock())?;
+        let limits = Limits::default();
+        let output_bytes = limits.output_bytes.min(max_file_bytes);
+        // What is left over is for the template and the report.
+        let total_bytes = limits.total_bytes.min(max_total_bytes) - (1 << 20);
+        let (answer, files): (Answer, Files) = match convert(files, Limits { output_bytes, total_bytes, ..limits }) {
             Ok(done) => {
                 let title = done.title.map(|t| t.chars().take(200).collect());
-                // The other documents are told of separately.
-                let notes = done.notes.iter().filter(|n| n.kind != "document");
-                (Ok((title, notes.map(ToString::to_string).collect(), done.documents)), done.files)
+                (Ok((title, done.notes.iter().map(ToString::to_string).collect())), done.files)
             }
             Err(e) => (Err(e.to_string()), Vec::new()),
         };

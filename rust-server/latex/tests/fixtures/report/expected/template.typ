@@ -20,6 +20,9 @@
   columns: 1,
   title-page: false,
   size: 10pt,
+  section-numbering: "1.1",
+  // What starts again with each section.
+  restart: (figure.where(kind: image), figure.where(kind: table)),
   body,
 ) = {
   set document(title: title)
@@ -44,15 +47,14 @@
   show figure: set block(breakable: true, above: 1.5em, below: 1.5em)
   show figure.where(kind: table): set figure.caption(position: top)
   show figure.caption: set text(size: 0.9em)
-  set heading(numbering: "1.1")
-  // These counters restart with each section.
+  set heading(numbering: section-numbering)
   show heading.where(level: 1): it => {
-    counter(figure.where(kind: image)).update(0)
-    counter(figure.where(kind: table)).update(0)
+    for what in restart { counter(what).update(0) }
     it
   }
-  show figure.where(kind: image): set figure(numbering: in-section)
-  show figure.where(kind: table): set figure(numbering: in-section)
+  let in-sections = figure.where(kind: image) in restart
+  show figure.where(kind: image): set figure(numbering: in-section) if in-sections
+  show figure.where(kind: table): set figure(numbering: in-section) if in-sections
   if title != none or authors.len() > 0 or date != none {
     let head = align(center, {
       set par(justify: false)

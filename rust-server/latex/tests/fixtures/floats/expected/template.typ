@@ -13,6 +13,7 @@
   columns: 1,
   title-page: false,
   size: 10pt,
+  section-numbering: "I.A.1",
   body,
 ) = {
   set document(title: title)
@@ -37,7 +38,7 @@
   show figure: set block(breakable: true, above: 1.5em, below: 1.5em)
   show figure.where(kind: table): set figure.caption(position: top)
   show figure.caption: set text(size: 0.9em)
-  set heading(numbering: "I.A.1")
+  set heading(numbering: section-numbering)
   show figure.where(kind: image): it => counter(figure.where(kind: "part")).update(0) + it
   show figure.where(kind: table): it => counter(figure.where(kind: "part")).update(0) + it
   show figure.where(kind: "part"): set block(above: 0.5em, below: 0.5em)

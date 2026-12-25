@@ -15,12 +15,25 @@ struct File {
     text: OnceCell<Rc<str>>,
 }
 
-pub struct Project {
+#[derive(Default)]
+struct Files {
     files: Vec<File>,
-    /// The folder of the document being converted, which its files are looked for in first.
-    dir: String,
     by_path: HashMap<String, u16>,
     by_lower: HashMap<String, u16>,
+}
+
+/// The upload as one document sees it.
+#[derive(Clone, Default)]
+pub struct Project {
+    all: Rc<Files>,
+    /// The folder of the document being converted, which its files are looked for in first.
+    dir: String,
+    /// The documents in the upload, the main one first and those that another reads last.
+    pub documents: Rc<[u16]>,
+    /// The files that are LaTeX by their names, in the same order.
+    pub sources: Rc<[u16]>,
+    /// What the sources cite.
+    pub cited: Rc<HashSet<String>>,
 }
 
 pub fn ext(path: &str) -> &str {
@@ -74,9 +87,22 @@ fn uncommented(text: &str) -> String {
     text.lines().flat_map(|l| [&l[..comment(l)], "\n"]).collect()
 }
 
+/// The keys in the text's `\cite{...}`, `\citep[p.~1]{...}` and so on.
+fn cited(text: &str) -> impl Iterator<Item = String> + '_ {
+    let keys = |after: &str| {
+        let mut rest = after.trim_start_matches(|c: char| c.is_ascii_alphabetic() || c == '*').trim_start();
+        while let Some(option) = rest.strip_prefix('[') {
+            rest = option.split_once(']')?.1.trim_start();
+        }
+        Some(rest.strip_prefix('{')?.split_once('}')?.0.to_owned())
+    };
+    let lists: Vec<String> = text.split("cite").skip(1).filter_map(keys).collect();
+    lists.into_iter().flat_map(|l| l.split(',').map(|k| k.trim().to_owned()).collect::<Vec<_>>())
+}
+
 impl Project {
     pub fn new(files: Vec<(String, Vec<u8>)>, max_text: usize) -> Result<Project, Error> {
-        let mut p = Project { files: Vec::new(), dir: String::new(), by_path: HashMap::new(), by_lower: HashMap::new() };
+        let mut p = Files::default();
         let mut total = 0;
         for (path, bytes) in files.into_iter().take(usize::from(u16::MAX) - 1) {
             let id = p.files.len() as u16;
@@ -93,7 +119,18 @@ impl Project {
             p.by_path.insert(clean.clone(), id);
             p.files.push(File { path: clean, bytes, is_text, text: OnceCell::new() });
         }
-        Ok(p)
+        Ok(Project { all: Rc::new(p), ..Project::default() })
+    }
+
+    /// The upload as the document `id` sees it.
+    pub fn of(&self, id: u16) -> Project {
+        Project { dir: self.path(id).rsplit_once('/').map_or("", |(dir, _)| dir).to_owned(), ..self.clone() }
+    }
+
+    /// The length of the document's folder when `path` is in it: the longest is the nearest.
+    pub fn holds(&self, path: &str) -> Option<usize> {
+        let inside = self.dir.is_empty() || path.strip_prefix(&self.dir[..]).is_some_and(|rest| rest.starts_with('/'));
+        inside.then_some(self.dir.len())
     }
 
     /// The file `\input` or `\includegraphics` means by `name`, tried as written and with each of `exts`:
@@ -116,22 +153,26 @@ impl Project {
         tries.insert(if has { 0 } else { tries.len() }, name);
         tries
             .iter()
-            .find_map(|t| self.by_path.get(t))
-            .or_else(|| tries.iter().find_map(|t| self.by_lower.get(&t.to_lowercase())))
+            .find_map(|t| self.all.by_path.get(t))
+            .or_else(|| tries.iter().find_map(|t| self.all.by_lower.get(&t.to_lowercase())))
             .copied()
     }
 
     pub fn is_text(&self, id: u16) -> bool {
-        self.files[id as usize].is_text
+        self.all.files[id as usize].is_text
     }
 
     pub fn text(&self, id: u16) -> Rc<str> {
-        let f = &self.files[id as usize];
+        let f = &self.all.files[id as usize];
         f.text.get_or_init(|| if f.is_text { decode(&f.bytes).into() } else { "".into() }).clone()
     }
 
     pub fn path(&self, id: u16) -> &str {
-        &self.files[id as usize].path
+        &self.all.files[id as usize].path
+    }
+
+    pub fn ids(&self) -> std::ops::Range<u16> {
+        0..self.all.files.len() as u16
     }
 
     /// The path of the Typst file that a LaTeX file becomes; None for other files.
@@ -146,45 +187,33 @@ impl Project {
         self.is_text(id) && matches!(&ext(self.path(id)).to_ascii_lowercase()[..], "tex" | "ltx" | "latex" | "txt" | "")
     }
 
-    /// `name`, or `name-2` and so on when a LaTeX file takes that path.
-    pub fn free(&self, name: &str) -> String {
-        let taken: HashSet<String> = (0..self.files.len() as u16).filter_map(|id| self.typ(id)).collect();
-        let mut names = std::iter::once(name.to_owned()).chain((2..).map(|i| format!("{name}-{i}")));
-        format!("{}.typ", names.find(|n| !taken.contains(&format!("{n}.typ"))).expect("endless"))
+    fn is_latex(&self, id: u16) -> bool {
+        self.is_source(id) && !matches!(&ext(self.path(id)).to_ascii_lowercase()[..], "txt" | "")
     }
 
     pub fn bytes(&self, id: u16) -> &[u8] {
-        &self.files[id as usize].bytes
+        &self.all.files[id as usize].bytes
+    }
+
+    /// The size of the bibliographies `ids` and of those read before.
+    pub fn bib_bytes(&self, ids: &[u16]) -> usize {
+        let read = |id: &u16| ids.contains(id) || self.all.files[*id as usize].text.get().is_some();
+        self.all_with_ext("bib").filter(read).map(|id| self.bytes(id).len()).sum()
     }
 
     pub fn all_with_ext<'a>(&'a self, e: &'a str) -> impl Iterator<Item = u16> + 'a {
-        (0..self.files.len() as u16).filter(move |&i| ext(self.path(i)).eq_ignore_ascii_case(e))
+        self.ids().filter(move |&i| ext(self.path(i)).eq_ignore_ascii_case(e))
     }
 
     pub fn place(&self, pos: Pos) -> Option<(String, u32)> {
-        let f = self.files.get(pos.file as usize)?;
+        let f = self.all.files.get(pos.file as usize)?;
         let t = f.text.get()?;
         let upto = t.as_bytes().get(..pos.at as usize)?;
         Some((f.path.clone(), upto.iter().filter(|&&b| b == b'\n').count() as u32 + 1))
     }
 
-    /// Documents of their own among the files, such as a supplement.
-    pub fn documents(&self) -> impl Iterator<Item = u16> + '_ {
-        self.all_with_ext("tex").filter(|&id| uncommented(&self.text(id)).contains("\\begin{document}"))
-    }
-
-    /// The document to convert: the one at `path`, or the main file.
-    pub fn choose(&mut self, path: Option<&str>) -> Result<u16, Error> {
-        let id = match path {
-            Some(path) => self.documents().find(|&id| self.path(id) == path).ok_or(Error::NotADocument)?,
-            None => self.main().ok_or(Error::NoDocument)?,
-        };
-        self.dir = self.path(id).rsplit_once('/').map_or("", |(dir, _)| dir).to_owned();
-        Ok(id)
-    }
-
-    /// The document's main file: one that sets a class and isn't read by another.
-    fn main(&self) -> Option<u16> {
+    /// Finds the documents: the main file is one that sets a class and isn't read by another.
+    pub fn look(&mut self) -> Result<(), Error> {
         // arXiv's own note of which file is the top one.
         let note = self.find("00README.json", &["json"]).map(|id| self.text(id)).unwrap_or_default();
         let named = note.split('{').find(|file| file.contains("\"toplevel\"")).and_then(|file| {
@@ -192,7 +221,7 @@ impl Project {
             self.find(name, &["tex"])
         });
         let texts: Vec<(u16, String)> =
-            (0..self.files.len() as u16).filter(|&id| self.is_source(id)).map(|id| (id, uncommented(&self.text(id)))).collect();
+            self.ids().filter(|&id| self.is_source(id)).map(|id| (id, uncommented(&self.text(id)))).collect();
         // The names that some file reads.
         let read: HashSet<&str> = texts
             .iter()
@@ -200,17 +229,15 @@ impl Project {
             .filter_map(|s| s.split(['}', '.']).next())
             .collect();
         let score = |&(id, ref t): &(u16, String)| {
-            if !t.contains("\\documentclass") && !t.contains("\\documentstyle") {
-                return None;
-            }
             let path = self.path(id);
             let base = path.strip_suffix(ext(path)).map_or(path, |p| p.trim_end_matches('.'));
             let stem = base.rsplit('/').next().unwrap_or(base);
             let lower = stem.to_ascii_lowercase();
             let signs = [
                 (100, named == Some(id)),
+                (-1000, !t.contains("\\documentclass") && !t.contains("\\documentstyle")),
                 (40, t.contains("\\begin{document}")),
-                (8, self.by_path.contains_key(&format!("{base}.bbl"))),
+                (8, self.all.by_path.contains_key(&format!("{base}.bbl"))),
                 (6, matches!(&lower[..], "main" | "ms" | "paper" | "article" | "manuscript" | "arxiv")),
                 (-30, t.contains("{standalone}") || t.contains("{subfiles}")),
                 (-20, read.contains(stem) || read.contains(base)),
@@ -218,8 +245,17 @@ impl Project {
                 (-4, lower.contains("old")),
             ];
             let sum: i32 = signs.iter().filter(|s| s.1).map(|s| s.0).sum();
-            Some(sum - 5 * path.matches('/').count() as i32 + (t.len() / 20_000).min(5) as i32)
+            sum - 5 * path.matches('/').count() as i32 + (t.len() / 20_000).min(5) as i32
         };
-        texts.iter().rev().filter_map(|t| Some((score(t)?, t.0))).max_by_key(|s| s.0).map(|s| s.1)
+        let mut found: Vec<(i32, u16)> = texts.iter().map(|t| (-score(t), t.0)).collect();
+        found.sort_unstable();
+        let main = found.first().filter(|f| f.0 < 500).ok_or(Error::NoDocument)?.1;
+        let whole: HashSet<u16> = texts.iter().filter(|t| t.1.contains("\\begin{document}")).map(|t| t.0).collect();
+        let others = found.iter().map(|f| f.1).filter(|id| *id != main && self.is_latex(*id) && whole.contains(id));
+        let documents = std::iter::once(main).chain(others).collect();
+        let cited = texts.iter().flat_map(|(_, t)| cited(t)).collect();
+        let sources = found.iter().map(|f| f.1).filter(|id| self.is_latex(*id)).collect();
+        (self.documents, self.sources, self.cited) = (documents, sources, Rc::new(cited));
+        Ok(())
     }
 }

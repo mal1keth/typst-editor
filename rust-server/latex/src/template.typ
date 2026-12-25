@@ -1,6 +1,6 @@
 //? always
 // Page set-up and helpers for the document. Change the look of the paper here.
-//? within-numbers
+//? within
 
 // The number `n` of the section at `at`: 2.1, or A.1 in an appendix.
 #let section-number(at, n) = {
@@ -10,7 +10,7 @@
 }
 #let in-section(n) = section-number(here(), n)
 #let equation-number(n) = [(#section-number(here(), n))]
-//? no-within-numbers
+//? no-within
 #let equation-number = "(1)"
 #let section-number(at, n) = [#n]
 //? if #reference
@@ -50,6 +50,12 @@
   columns: 1,
   title-page: false,
   size: 10pt,
+//? headings
+  section-numbering: "{HEADINGS}",
+//? within
+  // What starts again with each section.
+  restart: {RESTART},
+//? always
   body,
 ) = {
   set document(title: title)
@@ -75,7 +81,7 @@
   show figure.where(kind: table): set figure.caption(position: top)
   show figure.caption: set text(size: 0.9em)
 //? headings
-  set heading(numbering: "{HEADINGS}")
+  set heading(numbering: section-numbering)
 //? equations
   // An equation is numbered when it has a label.
   set math.equation(numbering: {EQUATION})
@@ -85,14 +91,14 @@
     math.equation(block: true, numbering: none, it.body)
   }
 //? within
-  // These counters restart with each section.
   show heading.where(level: 1): it => {
-{RESETS}
+    for what in restart { counter(what).update(0) }
     it
   }
 //? within-figures
-  show figure.where(kind: image): set figure(numbering: in-section)
-  show figure.where(kind: table): set figure(numbering: in-section)
+  let in-sections = figure.where(kind: image) in restart
+  show figure.where(kind: image): set figure(numbering: in-section) if in-sections
+  show figure.where(kind: table): set figure(numbering: in-section) if in-sections
 //? if theorem-like(
   show {THEOREMS}: it => block(width: 100%, above: 1em, below: 1em, align(start, it.body))
 //? if part(

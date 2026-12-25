@@ -2,7 +2,7 @@
 
 Someone brings a `.tex` file, or a zip of a LaTeX project, and gets a new project in Typst that compiles in the editor, reads like the original and is pleasant to edit. The button is "Import LaTeX" on the documents page, which sends the file to `POST /api/projects/import-latex`. If something didn't convert, the page lists it before the document opens.
 
-A zip can hold several documents: versions for different venues, or a supplement. The import takes the main one. The page then lists the others, and imports one or all of them on request, each as a project of its own, since a project has one main document. They aren't imported unasked, because many archives carry a journal's template and examples. The page sends the file again for each, with the document's path in `?document=`; the answer's `documents` lists the paths. The project is named after the title and the file, since versions of a paper share a title. Each import counts against the user's write budget with all that was unpacked.
+Every `.tex` file of a zip ends up in the project, at its path. A zip can hold several documents: versions for different venues, or a supplement. They all go into the one project, which shows the main one; the report names the others, and "Set as main file" in the file list shows one of them. Files that no document reads, such as an old introduction, are converted too and included nowhere.
 
 ## Build or reuse
 
@@ -37,13 +37,16 @@ The crate has no dependencies, so it could be compiled to WebAssembly later.
 - The document, in the files it had: `paper.tex` becomes `paper.typ`, and an `\input{sections/intro}` becomes `#include "sections/intro.typ"`. Plain Typst markup: headings, `@label` references, `$ ... $` formulas, `#figure`, `#table`.
 - `template.typ`: the page set-up, the few functions Typst has no built-in for (title block, theorem, proof, algorithm), and the document's own operators and statements. Only the parts the document uses are written. Every file of the document imports it.
 - `references.bib`: the entries the paper cites, cleaned up so that Typst's strict parser accepts them. A `.bbl` with no `.bib` becomes a reference list in the document.
-- The images the document uses.
+- The images the documents use.
+- `.tex` files that couldn't be converted, or that hold only macros and are read by no document, as they were.
 - `import-report.md`: what didn't convert, with file and line.
 
 Choices:
 
 - **The author's macros are expanded.** `\R` becomes `RR`. Operators from `\DeclareMathOperator` become `#let` definitions, because that is how one would write them in Typst. An included file sees only what it imports, so these are in `template.typ`.
 - **A file stays a file when it holds whole paragraphs of the text.** One that is read inside a paragraph, a table, a box or a figure is written out there; the report names it if it is long. So is the second reading of a file that comes out differently from the first. A file of macros has no text and leaves no file. The document is still converted as one, so labels, numbers and macros work across files.
+- **Documents share what comes out the same.** There is one `template.typ`. Where a document's numbering differs from the main one's, it tells `paper` so; where it has another operator or statement by the same name, the files that use it define it themselves. A section that comes out differently in the second document gets a copy, `intro-supplement.typ`. The documents share `references.bib` unless two entries with one key differ, or an entry has the name of another document's label.
+- **A file that no document reads is converted as the end of a document**: the one in the nearest folder around it, or else the main one, with its macros, labels and bibliography. The documents never refer to such a file.
 - **`\appendix` goes before the file that starts with it**, because `#show: appendix` ends with its file. A file with `\appendix` further on is written out if others follow it.
 - **An equation is numbered when it has a label.** Typst numbers all display equations or none; a rule in the template ties the number to the label. Numbered LaTeX equations with no label get one.
 - **`align` gets one number per block**, since Typst has no per-line numbers. If the text refers to several lines, the block is split after each of them so that every reference has its own number.
@@ -63,7 +66,7 @@ Typst stops at the first error, so the converter only writes what it can vouch f
 1. **Reader.** Turns files into TeX tokens on demand, so `verbatim` can read raw characters. `\input` pushes a file on a stack.
 2. **Expander.** Runs the author's `\newcommand`, `\def`, `\let`, `\newenvironment`, simple conditionals and loops over a list (`\@for`, `\@tfor`, `\forcsvlist`, `\docsvlist`). From `.sty` and `.cls` files in the project it takes only plain definitions, not the ones that redo LaTeX's own commands.
 3. **Parser.** Builds a small document tree, in which a file that is read is a node. Formulas become Typst strings as they are read.
-4. **Writer.** Resolves labels and citations, then writes Typst. Paths are written from the top of the project and made relative when it is known which file they end up in. Escaping depends on the neighbouring text, so it happens here and nowhere else.
+4. **Writer.** Writes the main document, then the others, then the files that none of them reads. Resolves labels and citations, then writes Typst. Paths are written from the top of the project and made relative when it is known which file they end up in. Escaping depends on the neighbouring text, so it happens here and nowhere else.
 
 ## Limits
 
@@ -75,7 +78,8 @@ Typst stops at the first error, so the converter only writes what it can vouch f
 | Imports at once | the zip import's slot, and one conversion for each user |
 | Nesting of groups, environments, conditionals and files | fixed depth |
 | Macro expansions, tokens read or copied, output size | fixed counts |
-| Time | one deadline, checked in every step |
+| Time | one deadline for the whole upload, checked in every step |
+| The other documents and the files that nothing reads | each may use half of what the ones before it left of the time, the tokens and the expansions. The project may hold 2,000 files and the zip import's total. What fails or doesn't fit stays in LaTeX, and the report says so |
 | Stack | nested constructs are counted and stop at a fixed depth; the conversion runs on a thread with a 32 MB stack, in its own process |
 | That process | 1 GiB of address space and 30 seconds of CPU time, kept by the kernel |
 
@@ -106,7 +110,7 @@ The final measurement, on 25 December 2026 with the converter as merged in 345d1
 
 The first count is of the converter alone and was the held-out papers' first run. The second was made a few hours later with the same converter, after #125. The development paper it lacks is 36 MB as a zip, over the upload limit of 10 MB. Before #125 the server kept PDF figures from the browser's compiler, and only 37 and 23 papers would have compiled in the app. A test now takes a paper through the whole way.
 
-The paper that didn't compile had a label of the author's that turned into a name the converter gives to equations without one. The 87 citations were in a list made with `mciteplus`, which wasn't read. The 28 references point to lines of code listings. The paper with 69.9% has a supplement that is a document of its own; it is named in the report and not converted. The first two were fixed after this measurement, with small examples written for the tests. The held-out papers have not been run again since, and a later run on them would no longer be a held-out result.
+The paper that didn't compile had a label of the author's that turned into a name the converter gives to equations without one. The 87 citations were in a list made with `mciteplus`, which wasn't read. The 28 references point to lines of code listings. The paper with 69.9% has a supplement that is a document of its own; it was named in the report and not converted then. The first two were fixed after this measurement, with small examples written for the tests. The held-out papers have not been run again since, and a later run on them would no longer be a held-out result.
 
 ## Known gaps
 

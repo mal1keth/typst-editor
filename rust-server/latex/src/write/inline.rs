@@ -389,7 +389,7 @@ impl Writer<'_> {
     fn target(&mut self, label: &str) -> Option<usize> {
         let t = self.doc.label_of.get(label.trim()).copied()?;
         self.now.referenced.insert(t);
-        self.first.written.contains(&t).then_some(t)
+        (self.first.written.contains(&t) && self.names.contains_key(&t)).then_some(t)
     }
 
     /// What stands for a reference or citation that has no target.
@@ -583,8 +583,9 @@ impl Writer<'_> {
                     s.push_str(&if l.is_empty() {
                         // The author's label may have become this very name.
                         loop {
-                            self.now.unnamed += 1;
-                            let name = format!("eq-{}", self.now.unnamed);
+                            let (file, n) = &mut self.now.unnamed;
+                            *n += 1;
+                            let name = format!("eq-{file}{n}");
                             if !self.taken.contains_key(&name) {
                                 break format!(" <{name}>");
                             }

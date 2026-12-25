@@ -149,7 +149,6 @@ impl Parser<'_> {
     /// The cited entries of the project's bibliography, cleaned.
     pub fn bibliography(&mut self, files: &[String], cited: &HashSet<String>, all: bool) -> Vec<Entry> {
         let mut ids: Vec<u16> = Vec::new();
-        let mut size = 0;
         let mut seen = HashSet::new();
         for f in files.iter().filter(|f| seen.insert(*f)) {
             let Some(id) = self.x.project.find(f, &["bib", "bbl"]) else {
@@ -157,11 +156,10 @@ impl Parser<'_> {
                 continue;
             };
             if !ids.contains(&id) {
-                size += self.x.project.bytes(id).len();
                 ids.push(id);
             }
         }
-        if size > self.x.limits.bib_bytes {
+        if self.x.project.bib_bytes(&ids) > self.x.limits.bib_bytes {
             self.x.stop("The bibliographies are too large to convert");
             return Vec::new();
         }
@@ -430,15 +428,8 @@ impl Parser<'_> {
     }
 }
 
-/// The entries as a `.bib` file; `rename` gives each key as Typst can use it.
-pub fn write(entries: &[Entry], rename: impl Fn(&str) -> String) -> String {
-    let mut s = String::new();
-    for e in entries {
-        s.push_str(&format!("@{}{{{},\n", e.kind, rename(&e.key)));
-        for (n, v) in &e.fields {
-            s.push_str(&format!("  {n} = {{{v}}},\n"));
-        }
-        s.push_str("}\n\n");
-    }
-    s
+/// The entry as it stands in a `.bib` file, with a key that Typst can use.
+pub fn write(e: &Entry, key: &str) -> String {
+    let fields: String = e.fields.iter().map(|(n, v)| format!("  {n} = {{{v}}},\n")).collect();
+    format!("@{}{{{key},\n{fields}}}\n\n", e.kind)
 }

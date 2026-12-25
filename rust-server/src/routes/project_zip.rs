@@ -557,8 +557,8 @@ pub struct Archive {
     pub files: Vec<(String, Vec<u8>)>,
     pub stripped: Option<String>,
     pub main_file: String,
-    /// What a conversion adds to the answer.
-    pub more: Value,
+    /// What a conversion has to tell the user.
+    pub report: Vec<String>,
 }
 
 fn zip_time(t: SystemTime) -> ZipTime {
@@ -707,7 +707,7 @@ pub fn read_archive_counted(bytes: &[u8], limits: ImportLimits, inflated: &mut u
             .cloned()
             .ok_or_else(|| bad("The archive has no .typ file"))?
     };
-    Ok(Archive { files, stripped, main_file, more: Value::Null })
+    Ok(Archive { files, stripped, main_file, report: Vec::new() })
 }
 
 pub type Files = Vec<(String, Vec<u8>)>;
@@ -894,17 +894,18 @@ async fn import_zip(
     Query(q): Query<HashMap<String, String>>,
     body: Bytes,
 ) -> Result<(StatusCode, Json<Value>), AppError> {
-    Ok((StatusCode::CREATED, Json(import(state, headers, q, body, read_archive_counted).await?)))
+    let (project, _) = import(state, headers, q, body, read_archive_counted).await?;
+    Ok((StatusCode::CREATED, Json(project)))
 }
 
-/// Makes a project of what `read` finds in the body. Returns it with what `read` adds.
+/// Makes a project of what `read` finds in the body. Returns it with `read`'s report.
 pub async fn import(
     state: AppState,
     headers: HeaderMap,
     q: HashMap<String, String>,
     body: Bytes,
     read: impl FnOnce(&[u8], ImportLimits, &mut u64) -> Result<Archive, AppError> + Send + 'static,
-) -> Result<Value, AppError> {
+) -> Result<(Value, Vec<String>), AppError> {
     check_same_origin(&headers, &state.config.cors_origin)?;
     let s = require_auth(&state, &headers).await?;
     if !zip_content_type(&headers) {
@@ -982,11 +983,7 @@ pub async fn import(
     })
     .await?;
     state.thumbnails.notify_project_changed(&id);
-    let mut answer = project_value(&project)?;
-    if let (Value::Object(answer), Value::Object(more)) = (&mut answer, archive.more) {
-        answer.extend(more);
-    }
-    Ok(answer)
+    Ok((project_value(&project)?, archive.report))
 }
 
 #[cfg(test)]

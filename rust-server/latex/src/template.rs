@@ -7,13 +7,13 @@ const SOURCE: &str = include_str!("template.typ");
 
 /// What the parts are filled in with.
 #[derive(Default)]
-pub struct Fill {
-    pub headings: &'static str,
-    pub equation: &'static str,
+pub struct Fill<'a> {
+    pub headings: &'a str,
+    pub equation: &'a str,
     /// Selects every theorem-like block.
     pub theorems: String,
-    /// Counters that restart with each section, as Typst selectors.
-    pub resets: Vec<String>,
+    /// The counters that restart with each section, as a Typst array.
+    pub restart: &'a str,
 }
 
 pub fn build(uses: &HashSet<&str>, has: impl Fn(&str) -> bool, fill: &Fill) -> String {
@@ -27,9 +27,8 @@ pub fn build(uses: &HashSet<&str>, has: impl Fn(&str) -> bool, fill: &Fill) -> S
             out.push('\n');
         }
     }
-    let resets: Vec<String> = fill.resets.iter().map(|r| format!("    counter({r}).update(0)")).collect();
     out.replace("{HEADINGS}", fill.headings)
         .replace("{EQUATION}", fill.equation)
         .replace("{THEOREMS}", &fill.theorems)
-        .replace("{RESETS}", &resets.join("\n"))
+        .replace("{RESTART}", fill.restart)
 }

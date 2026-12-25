@@ -161,6 +161,7 @@ pub fn plain(tokens: &[Token]) -> String {
     s.trim().to_owned()
 }
 
+#[derive(Clone)]
 enum Src {
     File {
         id: u16,
@@ -173,7 +174,7 @@ enum Src {
 }
 
 /// A stack of files and token lists.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Reader {
     stack: Vec<Src>,
     names: HashMap<String, Rc<str>>,

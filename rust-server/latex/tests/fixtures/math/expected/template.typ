@@ -20,6 +20,9 @@
   columns: 1,
   title-page: false,
   size: 10pt,
+  section-numbering: "1.1",
+  // What starts again with each section.
+  restart: (math.equation,),
   body,
 ) = {
   set document(title: title)
@@ -44,17 +47,16 @@
   show figure: set block(breakable: true, above: 1.5em, below: 1.5em)
   show figure.where(kind: table): set figure.caption(position: top)
   show figure.caption: set text(size: 0.9em)
-  set heading(numbering: "1.1")
+  set heading(numbering: section-numbering)
   // An equation is numbered when it has a label.
-  set math.equation(numbering: equation-number)
+  set math.equation(numbering: if math.equation in restart { equation-number } else { "(1)" })
   show math.equation.where(block: true): it => {
     if it.numbering == none or it.has("label") { return it }
     counter(math.equation).update(n => n - 1)
     math.equation(block: true, numbering: none, it.body)
   }
-  // These counters restart with each section.
   show heading.where(level: 1): it => {
-    counter(math.equation).update(0)
+    for what in restart { counter(what).update(0) }
     it
   }
   show ref: it => {

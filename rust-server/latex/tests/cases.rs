@@ -1,6 +1,6 @@
 //! One rule at a time: a bit of LaTeX and the Typst it becomes.
 
-use latex_import::{convert, convert_document, Converted, Error, Limits};
+use latex_import::{convert, Converted, Limits};
 
 fn run(body: &str, more: &[(&str, &str)]) -> Converted {
     let tex = format!("\\documentclass{{article}}\n\\begin{{document}}\n{body}\n\\end{{document}}\n");
@@ -519,60 +519,12 @@ fn bibliography_fields() {
     }
 }
 
-/// Each of several documents finds its files next to it, then from the top.
-#[test]
-fn documents_in_folders() {
-    let doc = |body: &str| format!("\\documentclass{{article}}\\begin{{document}}{body}\\end{{document}}").into_bytes();
-    let files = vec![
-        ("main.tex".to_owned(), doc("Top \\input{intro} \\cite{a}")),
-        ("main.bbl".into(), b"\\begin{thebibliography}{1}\\bibitem{a} Work\\end{thebibliography}".to_vec()),
-        ("intro.tex".into(), b"top intro".to_vec()),
-        ("shared.tex".into(), b"shared".to_vec()),
-        ("v/paper.tex".into(), doc("\\input{intro} \\input{shared} \\input{../v/more}")),
-        ("v/intro.tex".into(), b"own intro".to_vec()),
-        ("v/more.tex".into(), b"more".to_vec()),
-        ("v/part.tex".into(), b"\\begin{document}".to_vec()),
-    ];
-    let of = |path: Option<&str>| convert_document(files.clone(), path.map(str::to_owned), Limits::default());
-    let main = of(None).unwrap();
-    assert!(text(&main).starts_with("Top top intro"), "{}", text(&main));
-    assert_eq!(main.documents, ["v/paper.tex", "v/part.tex"]);
-    let other = of(Some("v/paper.tex")).unwrap();
-    assert_eq!((text(&other).as_str(), &other.documents[0]), ("own intro shared more", &"main.tex".to_owned()));
-    for path in ["intro.tex", "paper.tex", "v/../v/paper.tex", ""] {
-        assert_eq!(of(Some(path)).unwrap_err(), Error::NotADocument, "{path}");
-    }
-}
-
-/// Pictures next to a document win over those at the top, and versions of a paper share a lone `.bbl`.
-#[test]
-fn versions_of_a_paper() {
-    let doc = |body: &str| format!("\\documentclass{{article}}\\begin{{document}}{body}\\end{{document}}").into_bytes();
-    let mut files = vec![
-        ("main.tex".to_owned(), doc("\\cite{a}\\bibliography{refs}")),
-        ("main.bbl".into(), b"\\begin{thebibliography}{1}\\bibitem{a} Work\\end{thebibliography}".to_vec()),
-        ("v/paper.tex".into(), doc("\\graphicspath{{figs/}}\\includegraphics{p}\\cite{a}\\bibliography{refs}")),
-        ("supplement.tex".into(), doc("More.")),
-        ("p.png".into(), Vec::new()),
-        ("v/figs/p.eps".into(), Vec::new()),
-    ];
-    let of = |path: &str| convert_document(files.clone(), Some(path.to_owned()), Limits::default()).unwrap();
-    let paper = of("v/paper.tex");
-    assert!(text(&paper).contains("v/figs/p.eps") && text(&paper).contains("Work] <a>"), "{}", text(&paper));
-    assert_eq!(text(&of("supplement.tex")), "More.");
-    // Whatever its name.
-    files[1].0 = "output.bbl".into();
-    let of = |path: &str| convert_document(files.clone(), Some(path.to_owned()), Limits::default()).unwrap();
-    assert!(text(&of("main.tex")).contains("Work] <a>"));
-    assert_eq!(text(&of("supplement.tex")), "More.");
-}
-
 /// What can't be converted stays where it was, marked, and is in the report with its line.
 #[test]
 fn leftovers() {
     let c = run(
         "a \\strange{b} $x \\odd y$\n\\begin{tikzpicture}\n\\draw (0,0);\n\\end{tikzpicture}\n\\includegraphics{no.png} \\ref{gone} \\input{lost}",
-        &[("extra.tex", "\\documentclass{article}\\begin{document}more\\end{document}")],
+        &[],
     );
     assert_eq!(text(&c), "a #unconverted(\"\\\\strange\")b $x #unconverted(\"\\\\odd\") y$\n\n#unconverted(```tex\n\\begin{tikzpicture}\n\\draw (0,0);\n\\end{tikzpicture}\n```)\n\n#unconverted(\"Image: no.png\") #unconverted(\"gone?\") #unconverted(\"\\\\input{lost}\")");
     let notes: Vec<String> = c.notes.iter().map(|n| format!("{} {:?} {}", n.kind, n.line, n.text)).collect();
@@ -584,7 +536,6 @@ fn leftovers() {
             "unconverted Some(4) The environment `tikzpicture`",
             "image Some(7) The image `no.png` can't be shown: no picture of this name is in the upload",
             "input Some(7) `lost` is not among the uploaded files",
-            "document None `extra.tex` is a document of its own and was not imported",
             "reference Some(7) The reference `gone` points to nothing in the document",
         ]
     );

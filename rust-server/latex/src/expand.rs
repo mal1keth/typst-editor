@@ -69,13 +69,14 @@ pub struct Theorem {
     pub style: String,
 }
 
+#[derive(Clone)]
 pub struct Expander<'a> {
     pub r: Reader,
     pub project: &'a Project,
     pub report: Report,
     pub limits: Limits,
     start: Instant,
-    expansions: u64,
+    pub expansions: u64,
     /// Set once a limit is hit; from then on the input is at its end.
     pub over: Option<&'static str>,
     macros: HashMap<Rc<str>, Meaning>,
@@ -167,7 +168,7 @@ impl<'a> Expander<'a> {
         } else if self.r.waiting > self.limits.waiting || self.expansions > self.limits.expansions {
             ENDLESS
         } else if self.r.read.is_multiple_of(1024) && self.late() {
-            "The conversion took too long"
+            crate::TOO_LONG
         } else {
             return true;
         };

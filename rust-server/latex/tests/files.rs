@@ -15,7 +15,7 @@ fn run(body: &str, more: &[(&str, &str)]) -> Converted {
 fn file<'a>(c: &'a Converted, name: &str) -> &'a str {
     let (_, bytes) = c.files.iter().find(|f| f.0 == name).unwrap_or_else(|| panic!("no {name} in {:?}", names(c)));
     let text = std::str::from_utf8(bytes).unwrap();
-    let text = text.split_once("template.typ\": *\n\n").map_or(text, |t| t.1);
+    let text = text.split_once("template.typ\": *\n").map_or(text, |t| t.1.trim_start());
     text.strip_prefix("#show: paper\n\n").unwrap_or(text).trim()
 }
 
@@ -78,9 +78,9 @@ fn files_that_stay_in_the_text() {
     ] {
         assert_eq!(file(&run(body, &more), "main.typ"), want, "{body}");
     }
-    let table = run("\\begin{tabular}{ll}\\input{row}\\end{tabular}", &more);
+    let table = run("\\begin{tabular}{ll}\\input{row}\\end{tabular}", &more[1..2]);
     assert_eq!((names(&table), table.notes.len()), (vec!["main.typ"], 0));
-    let c = run("\\begin{figure}\\input{long}\\caption{C}\\end{figure}", &more);
+    let c = run("\\begin{figure}\\input{long}\\caption{C}\\end{figure}", &more[2..3]);
     assert_eq!(names(&c), ["main.typ"]);
     assert_eq!(
         c.notes.iter().map(|n| &n.text[..]).collect::<Vec<_>>(),
@@ -141,4 +141,130 @@ fn a_file_called_template() {
     let text = |n: &str| String::from_utf8(c.files.iter().find(|f| f.0 == n).unwrap().1.clone()).unwrap();
     assert_eq!(text("template.typ"), "#import \"template-2.typ\": *\n\n= T\n");
     assert!(text("template-2.typ").contains("#let paper("));
+}
+
+fn doc(body: &str) -> String {
+    format!("\\documentclass{{article}}\\begin{{document}}{body}\\end{{document}}")
+}
+
+/// The report's lines about whole files.
+fn about(c: &Converted) -> Vec<&str> {
+    let kinds = ["document", "copy", "unread", "kept", "left out"];
+    c.notes.iter().filter(|n| kinds.contains(&n.kind)).map(|n| &n.text[..]).collect()
+}
+
+const OTHERS: &str = "The upload has other documents, which are in this project too. \
+    To see one, choose “Set as main file” from its menu in the file list: ";
+
+/// Each document finds its files next to it, then from the top, and shares what comes out the same.
+#[test]
+fn documents_in_folders() {
+    let c = run(
+        "\\newcommand{\\who}{main}\\input{intro}\n\n\\input{both}\n\n\\input{differs}",
+        &[
+            ("intro.tex", "\\section{Top}\\label{s}"),
+            ("both.tex", "\\section{Both}\nSection~\\ref{s}.\\begin{equation}x\\end{equation}"),
+            ("differs.tex", "\\section{For} \\who{} $\\rank$"),
+            ("S&P Copy/S&P_Main.tex", &doc("\\newcommand{\\who}{the copy}\\DeclareMathOperator{\\rank}{rank}\\input{the intro}\n\n\\input{both}\n\n\\input{differs}\n\n\\input{more}")),
+            ("S&P Copy/the intro.tex", "\\section{Copy}\\label{s}"),
+            ("S&P Copy/more.tex", "\\section{More}"),
+        ],
+    );
+    assert_eq!(file(&c, "main.typ"), "#include \"intro.typ\"\n\n#include \"both.typ\"\n\n#include \"differs.typ\"");
+    assert_eq!(file(&c, "both.typ"), "= Both\n\n@s.\n$ x $ <eq-both-1>");
+    assert_eq!(
+        file(&c, "S&P Copy/S&P_Main.typ"),
+        "#include \"the intro.typ\"\n\n#include \"../both.typ\"\n\n#include \"../differs-S&P_Main.typ\"\n\n#include \"more.typ\""
+    );
+    // The template has the main document's `rank`.
+    assert!(file(&c, "template.typ").contains("#let rank = math.op(\"rk\")"));
+    assert_eq!(file(&c, "differs-S&P_Main.typ"), "#let rank = math.op(\"rank\")\n\n= For\n\nthe copy $rank$");
+    let copies = "`S&P Copy/S&P_Main.typ` reads files of another document with a different result, and has its own copies: ";
+    assert_eq!(about(&c), [format!("{OTHERS}`S&P Copy/S&P_Main.typ`"), format!("{copies}`differs-S&P_Main.typ`")]);
+}
+
+/// One template for all: a document tells `paper` where it differs from the main one.
+#[test]
+fn documents_with_their_own_numbers() {
+    let ieee = "\\documentclass{IEEEtran}\\newtheorem{lemma}{Lemma}[section]\\begin{document}\\section{A}\\begin{lemma}L\\end{lemma}\\end{document}";
+    let c = run("\\section{A}\\begin{lemma}L\\end{lemma}", &[("b.tex", ieee)]);
+    assert_eq!(file(&c, "main.typ"), "= A\n\n#lemma[L]");
+    let other = file(&c, "b.typ");
+    assert!(other.starts_with("#let lemma = theorem-like(\"Lemma\", numbering: in-section)\n"), "{other}");
+    assert!(other.contains("  section-numbering: \"I.A.1\",\n  restart: (figure.where(kind: \"theorem\"),),\n"), "{other}");
+}
+
+/// One bibliography for all, unless they disagree. A lone `.bbl` is for the documents with references.
+#[test]
+fn bibliographies_of_several_documents() {
+    let bib = |title: &str| format!("@book{{a, title={{{title}}}}}\n@book{{b, title={{B}}}}\n@book{{c, title={{C}}}}");
+    let cites = |key: &str, bib: &str| doc(&format!("\\cite{{{key}}}\\bibliography{{{bib}}}"));
+    let (one, two, r, own) = (cites("b", "r"), cites("a", "own"), bib("A"), bib("Another"));
+    let more = [("one.tex", &one[..]), ("v/two.tex", &two[..]), ("r.bib", &r[..]), ("v/own.bib", &own[..])];
+    let c = run("\\cite{a}\\bibliography{r}", &more);
+    let entries = |c: &Converted, name: &str| file(c, name).matches("title = ").count();
+    assert_eq!((entries(&c, "references.bib"), entries(&c, "references-2.bib")), (2, 2));
+    assert!(file(&c, "one.typ").contains("bibliography(\"references.bib\""));
+    assert!(file(&c, "v/two.typ").contains("bibliography(\"../references-2.bib\""));
+
+    let bbl = "\\begin{thebibliography}{1}\\bibitem{a} Work\\end{thebibliography}";
+    let c = run("\\cite{a}\\bibliography{r}", &[("v/paper.tex", &two), ("s.tex", &doc("More.")), ("output.bbl", bbl)]);
+    assert!(file(&c, "main.typ").ends_with("Work] <a>") && file(&c, "v/paper.typ").ends_with("Work] <a>"));
+    assert_eq!(file(&c, "s.typ"), "More.");
+}
+
+/// What no document reads is converted as a part of the document next to it, and included nowhere.
+#[test]
+fn files_that_nothing_reads() {
+    let c = run(
+        "\\newcommand{\\R}{\\mathbb{R}}\\section{Main}\\label{s}\\section{M}\\label{m} \\ref{gone}",
+        &[
+            ("old/The Intro.tex", "\\section{Old}\\label{s} \\odd{x} $\\R$ \\ref{s} \\ref{m} \\ref{gone}\n\n\\input{old/part}"),
+            ("old/part.tex", "\\section{Part}\\label{gone}"),
+            ("old/macros.tex", "\\newcommand{\\x}{y}"),
+            ("old/abstract.tex", "\\begin{abstract}Short.\\end{abstract}"),
+            ("v/b.tex", &doc("\\newcommand{\\R}{real}B")),
+            ("v/left.tex", "\\R"),
+        ],
+    );
+    // A label that only such a file has is none of the document's.
+    assert_eq!(file(&c, "main.typ"), "= Main <s>\n\n= M <m>\n\n#unconverted(\"gone?\")");
+    assert_eq!(
+        file(&c, "old/The Intro.typ"),
+        "= Old <s>\n\n#unconverted(\"\\\\odd\")x $RR$ @s[] @m[] @gone[]\n\n#include \"part.typ\""
+    );
+    assert_eq!((file(&c, "old/abstract.typ"), file(&c, "v/left.typ")), ("Short.", "real"));
+    assert_eq!(file(&c, "old/macros.tex"), "\\newcommand{\\x}{y}");
+    let files = "`old/The Intro.typ`, `old/abstract.typ`, `v/left.typ`";
+    assert_eq!(
+        about(&c),
+        [
+            format!("{OTHERS}`v/b.typ`"),
+            format!("No document reads these files, so they are converted but not included anywhere: {files}"),
+            "Nothing in them is text, so these files are kept in LaTeX: `old/macros.tex`".to_owned(),
+        ]
+    );
+}
+
+/// The main document has the first of everything; what fails or finds no room after it stays in LaTeX.
+#[test]
+fn what_goes_wrong_stays_in_latex() {
+    let endless = "\\def\\a{\\a\\a}\\a";
+    let more = [("b.tex", &doc(endless)[..]), ("c.tex", &doc("C")), ("d.tex", endless), ("e.tex", "E")];
+    let c = run("Main", &more);
+    assert_eq!(names(&c), ["main.typ", "c.typ", "e.typ"]);
+    assert_eq!((file(&c, "b.tex"), file(&c, "d.tex")), (more[0].1, endless));
+    let why = "The document's macros expand without end, so these files are kept in LaTeX: `b.tex`, `d.tex`";
+    assert_eq!(about(&c)[2], why);
+
+    let files = |n: usize| -> Vec<(String, Vec<u8>)> {
+        let many = (0..n).map(|i| (format!("f{i:03}.tex"), b"Text".to_vec()));
+        [("main.tex".to_owned(), doc("Main").into_bytes())].into_iter().chain(many).collect()
+    };
+    let c = convert(files(20), Limits { files: 10, ..Limits::default() }).unwrap();
+    assert_eq!((names(&c).len(), about(&c).len()), (10, 2));
+    let start = std::time::Instant::now();
+    let c = convert(files(1900), Limits::default()).unwrap();
+    assert_eq!(names(&c).len(), 1901);
+    assert!(start.elapsed().as_secs() < 10, "{:?}", start.elapsed());
 }

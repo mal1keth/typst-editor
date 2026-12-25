@@ -9,11 +9,10 @@ import { AccountSettings } from "@/components/Auth/AccountSettings";
 import { ImportGitHubDialog } from "@/components/GitHub/ImportGitHubDialog";
 import { PublicNav, SkipLink } from "@/components/Templates/PublicNav";
 import { ActionErrorNotice } from "@/components/Templates/ActionErrorNotice";
-import { ConvertedNotice } from "@/components/Layout/ConvertedNotice";
 import { GuestBar } from "@/components/Layout/GuestBar";
 import { Button, ButtonLink } from "@/components/ui/Button";
 import { Field } from "@/components/ui/Field";
-import { Notice } from "@/components/ui/Notice";
+import { Notice, NoticeButton } from "@/components/ui/Notice";
 import { cx } from "@/components/ui/cx";
 
 interface Props {
@@ -193,7 +192,8 @@ export function ProjectList({ onOpenProject }: Props) {
   const [importError, setImportError] = useState<unknown>(null);
   const [importing, setImporting] = useState<"zip" | "latex" | null>(null);
   /** A LaTeX import with something to tell before the document opens. */
-  const [converted, setConverted] = useState<{ project: LatexImport; file: File; deleted?: boolean } | null>(null);
+  const [converted, setConverted] = useState<LatexImport | null>(null);
+  const reportId = useId();
   const mounted = useRef(false);
   const zipInput = useRef<HTMLInputElement>(null);
   const latexInput = useRef<HTMLInputElement>(null);
@@ -269,10 +269,10 @@ export function ProjectList({ onOpenProject }: Props) {
       const project = latex ?? (await api.projects.importZip(file, name));
       setNewName("");
       const listed = loadProjects();
-      if (latex && latex.report.length + latex.documents.length > 0) {
+      if (latex?.report.length) {
         // The first document moves this form, so the report waits for the list.
         await listed;
-        setConverted({ project: latex, file });
+        setConverted(latex);
       } else if (mounted.current) onOpenProject(project.id);
     } catch (err) {
       setImportError(err);
@@ -287,8 +287,7 @@ export function ProjectList({ onOpenProject }: Props) {
     setRowError(null);
     try {
       await deleteProject(p.id);
-      // The other documents in the upload can still be imported.
-      setConverted((c) => (c?.project.id !== p.id ? c : c.project.documents.length ? { ...c, deleted: true } : null));
+      setConverted((c) => (c?.id === p.id ? null : c));
     } catch {
       setRowError(`Could not delete “${p.name}”. Try again.`);
     }
@@ -309,8 +308,7 @@ export function ProjectList({ onOpenProject }: Props) {
   };
 
   const hasDocuments = ownedRows.length > 0 || sharedRows.length > 0;
-  // The form moves when this changes, which would end the imports of the notice in it.
-  const empty = loaded && !listError && !hasDocuments && !converted;
+  const empty = loaded && !listError && !hasDocuments;
   const multipleSections = [ownedRows, sharedRows, templateRows].filter((l) => l.length > 0).length > 1;
   const canImport = !isGuest && !!user?.hasGithub;
 
@@ -385,15 +383,21 @@ export function ProjectList({ onOpenProject }: Props) {
         </div>
       )}
       {converted && (
-        <ConvertedNotice
-          key={converted.project.id}
-          converted={converted.project}
-          file={converted.file}
-          busy={importing !== null}
-          setBusy={(busy) => setImporting(busy ? "latex" : null)}
-          onOpen={converted.deleted ? undefined : () => onOpenProject(converted.project.id)}
-          onImported={loadProjects}
-        />
+        // Takes the focus rather than being announced, since the list can be long.
+        <Notice tone="warning" className="mt-3 break-words" role="group" aria-live="off" aria-labelledby={reportId}>
+          <p id={reportId}>
+            “{converted.name}” was imported. This is what could not be converted or was changed, and what else is in
+            the project. The list is also in the document’s files, as import-report.md.
+          </p>
+          <NoticeButton autoFocus onClick={() => onOpenProject(converted.id)}>
+            Open document
+          </NoticeButton>
+          <ul tabIndex={0} aria-labelledby={reportId} className="mt-2 max-h-60 list-disc space-y-1 overflow-y-auto pl-4">
+            {converted.report.map((line) => (
+              <li key={line}>{line.split("`").map((part, i) => (i % 2 ? <code key={i}>{part}</code> : part))}</li>
+            ))}
+          </ul>
+        </Notice>
       )}
     </div>
   );
