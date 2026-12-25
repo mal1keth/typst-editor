@@ -1,8 +1,8 @@
 // A raw protocol v3 client of /ws/yjs (binary frames, D-223), shared by the v3 parity rows. The codec is
 // written from "Wire format v3" in docs/reconnect-duplication-2026-12-04.md; it uses no server code.
-import WebSocket from "ws";
 import * as Y from "yjs";
 import type { TestServer } from "./server.js";
+import { openSocket, type Socket, socketPath } from "./socket.js";
 
 /** A frame: one tag byte, then sections, each a u32 big-endian length and that many bytes. */
 export function frame(tag: number, sections: Uint8Array[]): Buffer {
@@ -47,7 +47,6 @@ export function updateV3(
 
 export const b64url = (bytes: Uint8Array): string => Buffer.from(bytes).toString("base64url");
 
-
 export type V3Msg =
   | {
       kind: "sync" | "update";
@@ -58,123 +57,65 @@ export type V3Msg =
     }
   | { kind: "text"; msg: { type: string; [k: string]: unknown } };
 
-export interface V3Conn {
-  readonly ws: WebSocket;
-  readonly messages: V3Msg[];
-  readonly closed: Promise<{ code: number; reason: string }>;
-  /** The first binary message of `kind` or text message of type `kind`, at index `after` or later. */
-  next(kind: string, opts?: { after?: number; ms?: number }): Promise<V3Msg>;
+/** `next(kind)` is the first binary message of `kind`, or text message of type `kind`. */
+export interface V3Conn extends Socket<V3Msg> {
   /** Binary messages received. */
   binaries(): V3Msg[];
   sendBinary(data: Uint8Array): void;
   sendText(data: string): void;
   close(code: number): void;
-  terminate(): void;
 }
 
 export interface V3Options {
   cookie?: string;
   shareToken?: string;
   session?: string;
+  /** `?v=`: "3" by default. */
   v?: string;
   lineage?: string;
   sv?: string;
-  /** X-Real-IP (loopback is a trusted proxy). SWARM-PATCH(D13): the v3 rows need one address per client. */
+  /** X-Real-IP (loopback is a trusted proxy). */
   realIp?: string;
 }
 
-export function connectV3(server: TestServer, projectId: string, file: string, o: V3Options = {}): V3Conn {
-  const q: string[] = [`v=${encodeURIComponent(o.v ?? "3")}`];
-  if (o.session !== undefined) q.push(`session=${encodeURIComponent(o.session)}`);
-  if (o.shareToken !== undefined) q.push(`shareToken=${encodeURIComponent(o.shareToken)}`);
-  if (o.lineage !== undefined) q.push(`lineage=${encodeURIComponent(o.lineage)}`);
-  if (o.sv !== undefined) q.push(`sv=${encodeURIComponent(o.sv)}`);
-  const url = `${server.wsBase}/ws/yjs/${projectId}/${encodeURIComponent(file)}?${q.join("&")}`;
-  const ws = new WebSocket(url, {
-    headers: {
-      ...(o.cookie === undefined ? {} : { Cookie: o.cookie }),
-      ...(o.realIp === undefined ? {} : { "X-Real-IP": o.realIp }),
-    },
-  });
-  const messages: V3Msg[] = [];
-  const waiting = new Set<() => void>();
-  let closeInfo: { code: number; reason: string } | null = null;
-  const wake = () => {
-    for (const w of [...waiting]) w();
-  };
-  const closed = new Promise<{ code: number; reason: string }>((resolve) => {
-    const done = (info: { code: number; reason: string }) => {
-      if (closeInfo) return;
-      closeInfo = info;
-      resolve(info);
-      wake();
-    };
-    ws.on("close", (code, reason) => done({ code, reason: reason.toString("utf-8") }));
-    ws.on("unexpected-response", (_req, res) => {
-      res.resume();
-      done({ code: 1006, reason: `HTTP ${res.statusCode}` });
-    });
-    ws.on("error", (err) => done({ code: 1006, reason: String(err.message) }));
-  });
-  ws.on("message", (data, isBinary) => {
-    const buf = Buffer.isBuffer(data) ? data : Buffer.concat(data as Buffer[]);
-    if (!isBinary) {
-      try {
-        messages.push({ kind: "text", msg: JSON.parse(buf.toString("utf-8")) });
-      } catch {
-        messages.push({ kind: "text", msg: { type: "<unparsed>", text: buf.toString("utf-8") } });
-      }
-      wake();
-      return;
+function readV3(data: Buffer, isBinary: boolean): V3Msg {
+  if (!isBinary) {
+    const text = data.toString("utf-8");
+    let msg: { type: string; [k: string]: unknown };
+    try {
+      msg = JSON.parse(text);
+    } catch {
+      msg = { type: "<unparsed>", text };
     }
-    const s = split(buf);
-    if (s === null || (s.tag !== 1 && s.tag !== 2) || s.sections.length < 1) {
-      throw new Error("the server sent a binary frame with a bad layout");
-    }
-    const headerText = Buffer.from(s.sections[0]).toString("utf-8");
-    messages.push({
-      kind: s.tag === 1 ? "sync" : "update",
-      header: JSON.parse(headerText) as Record<string, unknown>,
-      headerText,
-      update: s.sections[1] ?? new Uint8Array(0),
-      ...(s.tag === 1 ? { stateVector: s.sections[2] } : {}),
-    });
-    wake();
-  });
-  const matches = (m: V3Msg, kind: string) => (m.kind === "text" ? m.msg.type === kind : m.kind === kind);
+    // Text reaches a v3 tab only as binary frames; the web client ignores a JSON one, and shows the old text (#105).
+    if (msg.type === "sync" || msg.type === "update") throw new Error(`the server sent a v3 socket a JSON ${msg.type} frame`);
+    return { kind: "text", msg };
+  }
+  const s = split(data);
+  if (s === null || (s.tag !== 1 && s.tag !== 2) || s.sections.length < 1) {
+    throw new Error("the server sent a binary frame with a bad layout");
+  }
+  const headerText = Buffer.from(s.sections[0]).toString("utf-8");
   return {
-    ws,
-    messages,
-    closed,
-    next(kind, opts = {}) {
-      const after = opts.after ?? 0;
-      const ms = opts.ms ?? 3000;
-      return new Promise<V3Msg>((resolve, reject) => {
-        const finish = (fn: () => void) => {
-          clearTimeout(timer);
-          waiting.delete(check);
-          fn();
-        };
-        const check = () => {
-          for (let i = after; i < messages.length; i++) {
-            const m = messages[i];
-            if (matches(m, kind)) return finish(() => resolve(m));
-          }
-          if (closeInfo) {
-            const c = closeInfo;
-            return finish(() => reject(new Error(`closed with ${c.code} "${c.reason}" before a ${kind} message`)));
-          }
-        };
-        const timer = setTimeout(() => finish(() => reject(new Error(`timeout: no ${kind} message within ${ms} ms`))), ms);
-        waiting.add(check);
-        check();
-      });
-    },
-    binaries: () => messages.filter((m) => m.kind !== "text"),
-    sendBinary: (data) => ws.send(data, { binary: true }),
-    sendText: (data) => ws.send(data),
-    close: (code) => ws.close(code),
-    terminate: () => ws.terminate(),
+    kind: s.tag === 1 ? "sync" : "update",
+    header: JSON.parse(headerText) as Record<string, unknown>,
+    headerText,
+    update: s.sections[1] ?? new Uint8Array(0),
+    ...(s.tag === 1 ? { stateVector: s.sections[2] } : {}),
+  };
+}
+
+export function connectV3(server: TestServer, projectId: string, file: string, o: V3Options = {}): V3Conn {
+  const { session, shareToken, lineage, sv, cookie, realIp } = o;
+  const query = { v: o.v ?? "3", session, shareToken, lineage, sv };
+  const typeOf = (m: V3Msg) => (m.kind === "text" ? m.msg.type : m.kind);
+  const s = openSocket(server, { path: socketPath(projectId, file), query, cookie, realIp }, readV3, typeOf);
+  return {
+    ...s,
+    binaries: () => s.messages.filter((m) => m.kind !== "text"),
+    sendBinary: (data) => s.ws.send(data, { binary: true }),
+    sendText: (data) => s.ws.send(data),
+    close: (code) => s.ws.close(code),
   };
 }
 

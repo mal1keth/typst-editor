@@ -1,10 +1,10 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it } from "vitest";
 import { authCookie } from "../../src/auth.js";
 import { createProject, createUser, openDb, projectDir, type Db } from "../../src/db.js";
 import { request } from "../../src/http.js";
-import { startServer, stopAll, type TestServer } from "../../src/server.js";
+import { startServer, type TestServer } from "../../src/server.js";
 
 const BS = String.fromCharCode(92);
 const INVALID = { error: "Invalid path" };
@@ -23,11 +23,6 @@ beforeAll(async () => {
   P = createProject(server, db, owner, { "main.typ": "= P\n" }, { name: "Paths" });
   dir = projectDir(server, P);
   base = `/api/projects/${P}`;
-});
-
-afterAll(async () => {
-  db.close();
-  await stopAll();
 });
 
 async function cookie() {

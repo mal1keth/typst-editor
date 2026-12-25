@@ -1,76 +1,19 @@
-import {
-  existsSync,
-  lstatSync,
-  mkdirSync,
-  mkdtempSync,
-  readFileSync,
-  readdirSync,
-  realpathSync,
-  rmSync,
-  writeFileSync,
-} from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, writeFileSync } from "node:fs";
 import { isAbsolute, join, resolve } from "node:path";
-import { afterAll, describe, expect, it } from "vitest";
-import { createProject, createUser, openDb, projectDir, type Db } from "../../src/db.js";
-import { writeFakeTypst } from "../../src/fake-typst.js";
+import { describe, expect, it } from "vitest";
+import { createProject, createUser, openDb } from "../../src/db.js";
+import { callsFor, readCalls, writeFakeTypst } from "../../src/fake-typst.js";
 import { request } from "../../src/http.js";
-import { startServer, stopAll, type TestServer } from "../../src/server.js";
-import { REPO_ROOT } from "../../src/target.js";
-
-interface FakeTypstCall {
-  pid: number;
-  cwd: string;
-  args: string[];
-  env: Record<string, string | null>;
-  packagePathEntries: string[] | null;
-}
+import { scratchDir, startServer, type TestServer } from "../../src/server.js";
+import { REPO_ROOT, sleep } from "../../src/util.js";
+import { until } from "../../src/ws.js";
 
 interface TemplateEntry {
   manifest: Record<string, unknown>;
   files: Record<string, string>;
 }
 
-const T = mkdtempSync(join(tmpdir(), "parity-k3-"));
-const dbs: Db[] = [];
-
-function sleep(ms: number): Promise<void> {
-  return new Promise((r) => setTimeout(r, ms));
-}
-
-async function waitFor(
-  fn: () => boolean | Promise<boolean>,
-  timeoutMs: number,
-  label: string,
-): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  for (;;) {
-    if (await fn()) return;
-    if (Date.now() > deadline) throw new Error("timed out: " + label);
-    await sleep(100);
-  }
-}
-
-function readCalls(log: string): FakeTypstCall[] {
-  if (!existsSync(log)) return [];
-  return readFileSync(log, "utf-8")
-    .split("\n")
-    .filter((l) => l.trim() !== "")
-    .map((l) => JSON.parse(l) as FakeTypstCall);
-}
-
-function realpathOr(p: string): string {
-  try {
-    return realpathSync(p);
-  } catch {
-    return p;
-  }
-}
-
-function callsFor(s: TestServer, log: string, projectId: string): FakeTypstCall[] {
-  const dir = realpathSync(projectDir(s, projectId));
-  return readCalls(log).filter((c) => c.args.length >= 14 && realpathOr(c.args[2] ?? "") === dir);
-}
+const T = scratchDir("parity-k3-");
 
 function regularFiles(dir: string): string[] {
   if (!existsSync(dir)) return [];
@@ -101,12 +44,6 @@ async function thumbStatus(s: TestServer, slug: string): Promise<number> {
   return (await request(s, "GET", `/api/templates/${slug}/thumbnail.png`)).status;
 }
 
-afterAll(async () => {
-  for (const d of dbs) d.close();
-  await stopAll();
-  rmSync(T, { recursive: true, force: true });
-});
-
 describe("startup", () => {
   it("seeding renders new templates' thumbnails", async () => {
     const L1 = join(T, "l1.log");
@@ -135,11 +72,10 @@ describe("startup", () => {
       },
     });
     const s = await startServer({ env: { TEMPLATES_DIR: TD, TYPST_BIN: png1 } });
-    await waitFor(async () => (await thumbStatus(s, "alpha-doc")) === 200, 15000, "alpha thumb");
-    await waitFor(async () => (await thumbStatus(s, "beta-doc")) === 200, 15000, "beta thumb");
+    await until(async () => (await thumbStatus(s, "alpha-doc")) === 200, "alpha thumb", 15000);
+    await until(async () => (await thumbStatus(s, "beta-doc")) === 200, "beta thumb", 15000);
     await sleep(1000);
     const db = openDb(s);
-    dbs.push(db);
     const idOf = (slug: string): string => {
       const row = db.prepare("SELECT id FROM projects WHERE template_slug = ?").get(slug) as
         | { id: string }
@@ -191,12 +127,9 @@ describe("startup", () => {
       L2 = join(T, "l2.log");
       const png2 = bin("b2", L2);
       s2 = await startServer({ dataDir: s1.dataDir, env: { TYPST_BIN: png2 } });
-      const db2 = openDb(s2);
-      dbs.push(db2);
-      await waitFor(
+      await until(
         async () => (await thumbStatus(s2, "missing-tpl")) === 200,
-        15000,
-        "missing thumb",
+        "missing thumb", 15000,
       );
       await sleep(1500);
       expect(readCalls(L2)).toHaveLength(1);
@@ -207,7 +140,7 @@ describe("startup", () => {
     });
 
     it("startThumbnails removes temp files left by an interrupted render", async () => {
-      await waitFor(() => !existsSync(join(TH, ".old-doc.abcd1234.tmp.png")), 5000, "temp removed");
+      await until(() => !existsSync(join(TH, ".old-doc.abcd1234.tmp.png")), "temp removed", 5000);
       expect(readFileSync(join(TH, "kept.png"), "utf-8")).toBe("kept");
       expect(readFileSync(join(TH, "notes.tmp.png"), "utf-8")).toBe("kept too");
     });
@@ -227,7 +160,7 @@ describe("startup", () => {
     await startServer({
       env: { TEMPLATES_DIR: TD4, TYPST_BIN: png4, TYPST_FONT_DIR: undefined },
     });
-    await waitFor(() => readCalls(L4).length === 1, 15000, "one render");
+    await until(() => readCalls(L4).length === 1, "one render", 15000);
     const arg = readCalls(L4)[0]?.args[4] ?? "";
     const cwd = join(REPO_ROOT, "rust-server");
     expect(isAbsolute(arg)).toBe(true);

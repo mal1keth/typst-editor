@@ -9,6 +9,7 @@ import { createProject, createShareLink, createUser, openDb, type Db } from "../
 import { startServer, stopAll, type TestServer } from "../../src/server.js";
 import WebSocket from "ws";
 import { connect, docText, syncDoc, type WsConn } from "../../src/ws.js";
+import { sleep } from "../../src/util.js";
 
 const FILE = "main.typ";
 const MIB = 1024 * 1024;
@@ -16,7 +17,6 @@ const MIB = 1024 * 1024;
 const STALL_WINDOW_MS = 30_000;
 /** What the kernels may still be draining after the window (the client reads them on resume). */
 const KERNEL_SLACK_MS = 10_000;
-const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
 /** The server process's resident set in KiB (the process listening on `port`). */
 function rssKib(port: number): number {
@@ -28,7 +28,6 @@ describe("D-102: the write-stall rule (F4)", () => {
   let server: TestServer;
   let db: Db;
   let ownerId: string;
-  const sockets: WsConn[] = [];
 
   beforeAll(async () => {
     server = await startServer({ realBudgets: true /* D-224: this file tests budgets. */, env: { YJS_SAVE_DEBOUNCE_MS: "60000", YJS_GC_MS: "60000" } });
@@ -36,18 +35,12 @@ describe("D-102: the write-stall rule (F4)", () => {
     ownerId = createUser(db, "Owner");
   });
 
-  afterAll(async () => {
-    for (const s of sockets) s.terminate();
-    db?.close();
-    await server?.stop();
-    await stopAll();
-  });
+  afterAll(stopAll);
 
   /** A read-link socket that stops reading as soon as it is open. */
   function stalled(projectId: string, link: string, i: number): WsConn {
     const c = connect(server, projectId, FILE, { shareToken: link, session: `stall-${i}-0123456`, realIp: `10.44.0.${i}` });
     c.ws.once("open", () => c.pause());
-    sockets.push(c);
     return c;
   }
 
@@ -60,7 +53,6 @@ describe("D-102: the write-stall rule (F4)", () => {
     await Promise.all(stalls.map((c) => new Promise<void>((r) => c.ws.once("open", () => r()))));
 
     const honest = connect(server, projectId, FILE, { shareToken: link, session: "honest-0123456789", realIp: "10.44.1.1" });
-    sockets.push(honest);
     const sync = await honest.next("sync", { ms: 60_000 });
     expect(sync.readOnly).toBe(true);
     expect(docText(syncDoc(sync))).toBe(text);
@@ -81,7 +73,6 @@ describe("D-102: the write-stall rule (F4)", () => {
   function stalledWriter(projectId: string, link: string, i: number): WsConn {
     const c = connect(server, projectId, FILE, { shareToken: link, session: `wstall-${i}-012345`, realIp: "10.46.0.1" });
     c.ws.once("open", () => c.pause());
-    sockets.push(c);
     return c;
   }
 
@@ -96,7 +87,6 @@ describe("D-102: the write-stall rule (F4)", () => {
     await Promise.all(stalls.map((c) => new Promise<void>((r) => c.ws.once("open", () => r()))));
 
     const honest = connect(server, projectId, FILE, { shareToken: link, session: "whonest-0123456789", realIp: "10.46.1.1" });
-    sockets.push(honest);
     const sync = await honest.next("sync", { ms: 60_000 });
     expect(sync.type).toBe("sync");
     expect(sync.readOnly).toBeUndefined();
@@ -122,7 +112,6 @@ describe("D-102: the write-stall rule (F4)", () => {
       const projectId = createProject(server, db, ownerId, { [FILE]: text });
       const link = createShareLink(db, projectId, ownerId, { permission: "write" });
       const honest = connect(server, projectId, FILE, { shareToken: link, session: "rss-whonest-01234", realIp: "10.47.1.1" });
-      sockets.push(honest);
       await honest.next("sync", { ms: 60_000 });
       await sleep(1_000);
       const before = rssKib(server.port);
@@ -148,7 +137,6 @@ describe("D-102: the write-stall rule (F4)", () => {
       const projectId = createProject(server, db, ownerId, { [FILE]: text });
       const link = createShareLink(db, projectId, ownerId, { permission: "read" });
       const honest = connect(server, projectId, FILE, { shareToken: link, session: "rss-honest-012345", realIp: "10.45.1.1" });
-      sockets.push(honest);
       await honest.next("sync", { ms: 60_000 });
       await sleep(1_000);
       const before = rssKib(server.port);

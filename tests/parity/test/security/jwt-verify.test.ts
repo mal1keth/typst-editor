@@ -1,9 +1,9 @@
 import { SignJWT, UnsecuredJWT, decodeJwt, decodeProtectedHeader, jwtVerify } from "jose";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it } from "vitest";
 import { TEST_JWT_SECRET, authCookie, tokenFor } from "../../src/auth.js";
 import { createUser, openDb, type Db } from "../../src/db.js";
 import { cookies, request } from "../../src/http.js";
-import { startServer, stopAll, type TestServer } from "../../src/server.js";
+import { startServer, type TestServer } from "../../src/server.js";
 
 let server: TestServer;
 let db: Db | undefined;
@@ -40,11 +40,6 @@ beforeAll(async () => {
   server = await startServer();
   db = openDb(server);
   user = createUser(db, "U", { authProvider: "local" });
-});
-
-afterAll(async () => {
-  db?.close();
-  await stopAll();
 });
 
 describe("session token sources", () => {

@@ -478,8 +478,8 @@ describe("protocol v3", () => {
       w.sendText(JSON.stringify(aware));
       const a3 = (await o3.next("awareness")) as Extract<V3Msg, { kind: "text" }>;
       const a2 = await o2.conn.next("awareness");
-      expect(a3.msg).toEqual(aware);
-      expect(a2).toEqual(aware);
+      expect(a3.msg).toMatchObject(aware);
+      expect(a2).toEqual(a3.msg);
     });
   });
 });

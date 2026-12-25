@@ -1,10 +1,9 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it } from "vitest";
 import { createProject, createUser, openDb, type Db } from "../../src/db.js";
 import { request, type Res } from "../../src/http.js";
-import { startServer, stopAll, type TestServer } from "../../src/server.js";
+import { scratchDir, startServer, type TestServer } from "../../src/server.js";
 
 interface Meta {
   title: string;
@@ -70,7 +69,7 @@ function expected(meta: Meta, html: string = INDEX_HTML): string {
   return re.test(w) ? w.replace(re, () => desc) : w.replace(/<\/head>/i, () => "  " + desc + "\n  </head>");
 }
 
-const T = mkdtempSync(join(tmpdir(), "parity-k3-"));
+const T = scratchDir("parity-k3-");
 
 function web(name: string, files: Record<string, string>): string {
   const dir = join(T, name);
@@ -168,12 +167,6 @@ beforeAll(async () => {
     templateDescription: "",
     templateOrder: 4,
   });
-});
-
-afterAll(async () => {
-  db?.close();
-  await stopAll();
-  rmSync(T, { recursive: true, force: true });
 });
 
 describe("metaForPath", () => {

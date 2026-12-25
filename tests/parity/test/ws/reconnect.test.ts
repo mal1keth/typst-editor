@@ -8,22 +8,13 @@
 //   margin, with no socket open; the next sync's lineage then shows it.
 // - The web client speaks protocol v3 (binary sync, relay and update frames, D-211);
 //   web-client.ts flattens binary frames into the JSON shapes the rows read. Rows on raw sockets (src/ws.ts) keep protocol v2.
-import { readFileSync, rmSync, writeFileSync } from "node:fs";
+import { rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import WsWebSocket from "ws";
 import { authCookie } from "../../src/auth.js";
-import {
-  addCollaborator,
-  createGuest,
-  createProject,
-  createShareLink,
-  createUser,
-  openDb,
-  projectDir,
-  type Db,
-} from "../../src/db.js";
-import { startServer, stopAll, type TestServer } from "../../src/server.js";
+import { addCollaborator, createGuest, createProject, createShareLink, createUser, projectDir } from "../../src/db.js";
+import { stopAll } from "../../src/server.js";
 import {
   buildFrame,
   closeClients,
@@ -39,17 +30,11 @@ import {
   type TestSocket,
 } from "../../src/web-client.js";
 import { connect, serverText as rawServerText, settle, until, type WsConn } from "../../src/ws.js";
+import { disk, FAST, SLOW, startWorld, timerEnv, type Timers, type World } from "../../src/world.js";
+import { sleep } from "../../src/util.js";
 
 const FILE = "main.typ";
 const INITIAL = "Hello world";
-interface Timers {
-  saveMs: number;
-  gcMs: number;
-}
-/** Short save and GC delays, so a test need not wait 5 s or 60 s. */
-const FAST: Timers = { saveMs: 200, gcMs: 200 };
-/** Long enough that nothing is saved or dropped during a test. */
-const SLOW: Timers = { saveMs: 60_000, gcMs: 60_000 };
 /** The web client reconnects 2 s (± 20 %) after a socket closes; allow for that. */
 const RECONNECT_WAIT_MS = 5000;
 /**
@@ -61,35 +46,20 @@ const OUT_OF_DATE_REASON = "This page is out of date. Reload it to keep editing.
 const MALFORMED_UPDATE_REASON = "Update could not be read";
 const GUEST_DOCUMENT_TOO_LARGE = "Document too large. Sign in to store larger documents.";
 
-const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
-
 let client: ClientModule;
 
 // ── The server side ───────────────────────────────────────────────────
 
-interface Running {
-  server: TestServer;
-  db: Db;
-  ownerId: string;
-  ownerCookie: string;
+/** A world, and the timers its server runs with. */
+interface Running extends World {
   timers: Timers;
-}
-const running: Running[] = [];
-const rawSockets: WsConn[] = [];
-
-function timerEnv(t: Timers, extra: Record<string, string> = {}): Record<string, string> {
-  return { YJS_SAVE_DEBOUNCE_MS: String(t.saveMs), YJS_GC_MS: String(t.gcMs), ...extra };
 }
 
 /** Starts a server with these timers, with an owner. */
-async function startWith(timers: Timers, extra: Record<string, string> = {}): Promise<Running> {
-  const server = await startServer({ env: timerEnv(timers, extra) });
-  const db = openDb(server);
-  const ownerId = createUser(db, "Owner");
-  const r = { server, db, ownerId, ownerCookie: await authCookie(ownerId), timers };
-  running.push(r);
-  return r;
-}
+const startWith = async (timers: Timers, env: Record<string, string> = {}): Promise<Running> => ({
+  ...(await startWorld({ env: { ...timerEnv(timers), ...env } })),
+  timers,
+});
 
 /**
  * A crash and restart: every socket drops, and the documents in memory go with the process,
@@ -114,14 +84,6 @@ afterEach(async () => {
   closeClients();
   shim.reset();
   heldReset();
-  for (const s of rawSockets.splice(0)) s.terminate();
-  for (const r of running.splice(0)) {
-    r.db.close();
-    await r.server.stop();
-  }
-});
-
-afterAll(async () => {
   await stopAll();
 });
 
@@ -130,22 +92,13 @@ const project = (r: Running, files: Record<string, string> = { [FILE]: INITIAL }
 
 const filePath = (r: Running, projectId: string) => join(projectDir(r.server, projectId), FILE);
 
-function disk(r: Running, projectId: string): string | null {
-  try {
-    return readFileSync(filePath(r, projectId), "utf8");
-  } catch {
-    return null;
-  }
-}
-
 /** The server's current text, as a new socket's sync shows it. */
 const serverText = (r: Running, projectId: string) =>
-  rawServerText(r.server, projectId, FILE, { cookie: r.ownerCookie });
+  rawServerText(r.server, projectId, FILE, { cookie: r.cookie });
 
 /** A bare socket that keeps the document in memory while no tab is connected. */
 async function holdDocument(r: Running, projectId: string): Promise<WsConn> {
-  const raw = connect(r.server, projectId, FILE, { cookie: r.ownerCookie });
-  rawSockets.push(raw);
+  const raw = connect(r.server, projectId, FILE, { cookie: r.cookie });
   await raw.next("sync");
   return raw;
 }
@@ -161,7 +114,7 @@ function openClient(
   return openWebClient(r.server, projectId, {
     file: FILE,
     ...opts,
-    cookie: opts.shareToken === undefined ? (opts.cookie ?? r.ownerCookie) : undefined,
+    cookie: opts.shareToken === undefined ? (opts.cookie ?? r.cookie) : undefined,
   });
 }
 
@@ -940,7 +893,7 @@ describe("reconnect (the web client, protocol v3)", () => {
       const r = await startWith(FAST);
       const projectId = project(r);
       const ws = new WsWebSocket(`${r.server.wsBase}/ws/yjs/${projectId}/${FILE}${query}`, {
-        headers: { Cookie: r.ownerCookie },
+        headers: { Cookie: r.cookie },
       });
       const messages: unknown[] = [];
       ws.on("message", (data) => messages.push(String(data)));

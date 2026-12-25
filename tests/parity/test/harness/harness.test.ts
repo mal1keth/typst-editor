@@ -1,35 +1,36 @@
 import { execFile, spawn } from "node:child_process";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync } from "node:fs";
 import net from "node:net";
-import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { promisify } from "node:util";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { REPO_ROOT } from "../../src/target.js";
+import { beforeAll, describe, expect, it } from "vitest";
+import { REPO_ROOT } from "../../src/util.js";
 import { authCookie, tokenFor } from "../../src/auth.js";
 import { createProject, createUser, openDb, type Db } from "../../src/db.js";
 import { writeFakeTypst } from "../../src/fake-typst.js";
 import { startGithubMock } from "../../src/github-mock.js";
 import { cookies, request, type Res } from "../../src/http.js";
-import { AddrInUseError, retryOnAddrInUse, startServer, stopAll, type TestServer } from "../../src/server.js";
+import {
+  AddrInUseError,
+  retryOnAddrInUse,
+  scratchDir,
+  startServer,
+  stopAll,
+  type TestServer,
+} from "../../src/server.js";
 
 const execFileP = promisify(execFile);
 const PNG_SIG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 
 let server: TestServer;
-let db: Db | undefined;
+let db!: Db;
 let scratch: string;
 
 beforeAll(async () => {
-  scratch = mkdtempSync(join(tmpdir(), "parity-selftest-"));
+  scratch = scratchDir("parity-selftest-");
   server = await startServer();
   db = openDb(server);
 });
-
-function theDb(): Db {
-  if (!db) throw new Error("db not opened");
-  return db;
-}
 
 const aliveCheck = (pid: number): boolean => {
   try {
@@ -40,12 +41,6 @@ const aliveCheck = (pid: number): boolean => {
   }
 };
 
-afterAll(async () => {
-  db?.close();
-  await stopAll();
-  rmSync(scratch, { recursive: true, force: true });
-});
-
 describe("server", () => {
   it("starts and answers /api/health", async () => {
     const res = await request(server, "GET", "/api/health");
@@ -55,8 +50,8 @@ describe("server", () => {
   });
 
   it("lists a seeded project for its owner", async () => {
-    const userId = createUser(theDb(), "Owner");
-    const projectId = createProject(server, theDb(), userId, { "main.typ": "= Hi" });
+    const userId = createUser(db, "Owner");
+    const projectId = createProject(server, db, userId, { "main.typ": "= Hi" });
     const res = await request(server, "GET", "/api/projects", { cookie: await authCookie(userId) });
     expect(res.status).toBe(200);
     const body = res.json<{ owned: { id: string }[]; collaborated: { id: string }[] }>();
@@ -64,7 +59,7 @@ describe("server", () => {
   });
 
   it("rejects a token signed with another secret", async () => {
-    const userId = createUser(theDb());
+    const userId = createUser(db);
     const token = await tokenFor(userId, { secret: "some-other-secret-value-entirely" });
     const res = await request(server, "GET", "/api/auth/me", { cookie: `token=${token}` });
     expect(res.status).toBe(401);
@@ -292,7 +287,7 @@ describe("github mock paths and errors", () => {
 
 describe("createUser defaults", () => {
   it("derives authProviderId and stores the github token", () => {
-    const d = theDb();
+    const d = db;
     const row = (id: string) =>
       d.prepare("SELECT auth_provider, auth_provider_id, github_access_token FROM users WHERE id = ?").get(id) as {
         auth_provider: string;

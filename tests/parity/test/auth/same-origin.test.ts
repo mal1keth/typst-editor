@@ -1,9 +1,10 @@
 import { randomUUID } from "node:crypto";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it } from "vitest";
 import { authCookie } from "../../src/auth.js";
 import { createGuest, createProject, createUser, openDb, type Db } from "../../src/db.js";
 import { request } from "../../src/http.js";
-import { startServer, stopAll, type TestServer } from "../../src/server.js";
+import { startServer, type TestServer } from "../../src/server.js";
+import { newIp } from "../../src/util.js";
 
 const REFUSED = { error: "Cross-site request refused" };
 
@@ -37,11 +38,6 @@ const registerRoute: Route = {
 const logoutRoute: Route = { name: "logout", path: "/api/auth/logout", body: () => ({}), allowed: 200 };
 const routes = [guestRoute, loginRoute, registerRoute, logoutRoute];
 
-let ipSeq = 0;
-function newIp(): string {
-  ipSeq += 1;
-  return `198.18.${ipSeq >> 8}.${ipSeq & 255}`;
-}
 
 let A: TestServer;
 let db: Db;
@@ -71,11 +67,6 @@ beforeAll(async () => {
   guestId = createGuest(db);
   guestProject = createProject(A, db, guestId, { "main.typ": "= G" });
   guestCookie = await authCookie(guestId);
-});
-
-afterAll(async () => {
-  db?.close();
-  await stopAll();
 });
 
 describe("same-origin rule on auth routes", () => {

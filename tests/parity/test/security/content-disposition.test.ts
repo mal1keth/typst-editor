@@ -1,10 +1,10 @@
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it } from "vitest";
 import { authCookie } from "../../src/auth.js";
 import { createProject, createUser, openDb, projectDir, type Db } from "../../src/db.js";
 import { request, type Res } from "../../src/http.js";
-import { startServer, stopAll, type TestServer } from "../../src/server.js";
+import { startServer, type TestServer } from "../../src/server.js";
 
 let server: TestServer;
 let db: Db | undefined;
@@ -17,11 +17,6 @@ beforeAll(async () => {
   const owner = createUser(db, "Owner", { authProvider: "local" });
   P = createProject(server, db, owner, { "main.typ": "= Hello" });
   cookie = await authCookie(owner);
-});
-
-afterAll(async () => {
-  db?.close();
-  await stopAll();
 });
 
 function put(name: string, data: string | Buffer): void {

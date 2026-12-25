@@ -1,4 +1,5 @@
 import http from "node:http";
+import { expect } from "vitest";
 import type { TestServer } from "./server.js";
 
 export interface Res {
@@ -31,6 +32,19 @@ export function cookies(
     out.set(name, { value, attrs });
   }
   return out;
+}
+
+/** The first session cookie a response sets, as a Cookie header; null when it sets none (clearing it is none). */
+export function sessionCookie(res: Res): string | null {
+  return res.setCookies.map((line) => line.split(";")[0]!).find((c) => /^token=./.test(c)) ?? null;
+}
+
+/** The response signs the user in for `seconds`; returns the token. */
+export function expectSession(res: Res, seconds: number): string {
+  const t = cookies(res).get("token");
+  expect(t?.value).toBeTruthy();
+  expect(t?.attrs).toEqual({ "max-age": String(seconds), path: "/", httponly: true, samesite: "Lax" });
+  return t!.value;
 }
 
 export function request(

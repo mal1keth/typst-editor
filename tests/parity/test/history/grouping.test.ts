@@ -1,8 +1,9 @@
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it } from "vitest";
 import { authCookie } from "../../src/auth.js";
 import { addCollaborator, createProject, createUser, openDb, type Db } from "../../src/db.js";
 import { request } from "../../src/http.js";
-import { startServer, stopAll, type TestServer } from "../../src/server.js";
+import { startServer, type TestServer } from "../../src/server.js";
+import { waitForHistory, patch } from "../../src/history.js";
 
 let server: TestServer;
 let db: Db;
@@ -27,23 +28,6 @@ interface DbRow {
   created_at: string;
 }
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-async function waitForHistory(P: string, n: number): Promise<void> {
-  const start = Date.now();
-  const stmt = db.prepare("SELECT COUNT(*) AS n FROM edit_history WHERE project_id = ?");
-  for (;;) {
-    const row = stmt.get(P) as { n: number };
-    if (row.n >= n) return;
-    if (Date.now() - start > 2000) {
-      throw new Error(`history for ${P} never reached ${n} rows (has ${row.n})`);
-    }
-    await sleep(25);
-  }
-}
-
 function shift(P: string, minutes: number): void {
   db.prepare(
     "UPDATE edit_history SET created_at = datetime(created_at, ?) WHERE project_id = ?",
@@ -66,10 +50,6 @@ function rowCount(P: string): number {
   ).n;
 }
 
-function patch(p: string, hunks: string): string {
-  return "Index: " + p + "\n" + "=".repeat(67) + "\n--- " + p + "\t\n+++ " + p + "\t\n" + hunks;
-}
-
 async function put(P: string, path: string, content: string, user = U): Promise<void> {
   const before = rowCount(P);
   const res = await request(server, "PUT", `/api/projects/${P}/files/${path}`, {
@@ -77,7 +57,7 @@ async function put(P: string, path: string, content: string, user = U): Promise<
     json: { content },
   });
   expect(res.status).toBe(200);
-  await waitForHistory(P, before + 1);
+  await waitForHistory(db, P, before + 1);
 }
 
 async function history(P: string, query = ""): Promise<Group[]> {
@@ -103,11 +83,6 @@ beforeAll(async () => {
   db = openDb(server);
   U = createUser(db, "Hist User", { avatarUrl: "https://example.test/u.png" });
   W = createUser(db, "Writer");
-});
-
-afterAll(async () => {
-  db.close();
-  await stopAll();
 });
 
 describe("history grouping", () => {
@@ -199,7 +174,7 @@ describe("history grouping", () => {
       json: { path: "c.typ", content: "see\n" },
     });
     expect(created.status).toBe(201);
-    await waitForHistory(P, 2);
+    await waitForHistory(db, P, 2);
     shift(P, 1);
     await put(P, "a.typ", "one\nTWO\n");
     shift(P, 1);
@@ -207,7 +182,7 @@ describe("history grouping", () => {
       cookie: await authCookie(U),
     });
     expect(deleted.status).toBe(200);
-    await waitForHistory(P, 4);
+    await waitForHistory(db, P, 4);
     const h = await history(P);
     expect(h).toHaveLength(3);
     expect(h[0]!.source).toBe("file_delete");

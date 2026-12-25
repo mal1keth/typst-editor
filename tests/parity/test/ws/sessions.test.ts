@@ -1,5 +1,5 @@
 // Sessions and save acknowledgements, over raw sockets.
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it } from "vitest";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import * as Y from "yjs";
@@ -14,9 +14,10 @@ import {
   projectDir,
   type Db,
 } from "../../src/db.js";
-import { startServer, stopAll, type TestServer } from "../../src/server.js";
+import { startServer, type TestServer } from "../../src/server.js";
 import { restart } from "../../src/web-client.js";
-import { connect, docText, settle, syncDoc, textHash, until, updateFrame, type ConnectOptions, type WsConn } from "../../src/ws.js";
+import { connect, docText, settle, syncDoc, textHash, until, updateFrame, type ConnectOptions, type WsConn, insertAndSend } from "../../src/ws.js";
+import { sleep } from "../../src/util.js";
 
 const GUEST_MAX_FILE_BYTES = 5 * 1024 * 1024;
 const FILE = "main.typ";
@@ -29,7 +30,6 @@ let srv: TestServer;
 let keep: TestServer;
 let timer: TestServer;
 const dbs = new Map<TestServer, Db>();
-const conns: WsConn[] = [];
 
 beforeAll(async () => {
   [srv, keep, timer] = await Promise.all([
@@ -38,12 +38,6 @@ beforeAll(async () => {
     startServer({ env: { YJS_SAVE_DEBOUNCE_MS: "1000", YJS_GC_MS: "60000" } }),
   ]);
 }, 90_000);
-
-afterAll(async () => {
-  for (const c of conns) c.terminate();
-  for (const d of dbs.values()) d.close();
-  await stopAll();
-});
 
 function dbOf(server: TestServer): Db {
   let d = dbs.get(server);
@@ -60,12 +54,8 @@ const ownerCookies = new Map<string, string>();
 function open(server: TestServer, projectId: string, opts: ConnectOptions = {}, file = FILE): WsConn {
   const withDefault =
     opts.cookie === undefined && opts.shareToken === undefined ? { ...opts, cookie: ownerCookies.get(projectId) } : opts;
-  const c = connect(server, projectId, file, withDefault);
-  conns.push(c);
-  return c;
+  return connect(server, projectId, file, withDefault);
 }
-
-const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
 /** A real user who owns a project with `files`, and the cookie. */
 async function owned(
@@ -306,9 +296,7 @@ describe("C7: seq", () => {
     const { projectId } = await owned(timer);
     const raw = open(timer, projectId, { session: "tab-dirty-01234" });
     const doc = syncDoc(await raw.next("sync"));
-    const before = Y.encodeStateVector(doc);
-    doc.getText("content").insert(0, "A");
-    raw.sendRaw(updateFrame(Y.encodeStateAsUpdate(doc, before), { seq: 1 }));
+    insertAndSend(raw, doc, 0, "A", { seq: 1 });
     raw.sendRaw(updateFrame(noop(), { seq: 2 }));
     await sleep(300);
     expect(raw.count("saved")).toBe(0);
@@ -341,9 +329,7 @@ describe("S3: diskHash and saved (ws-review.test.ts)", () => {
     await Promise.all([idle, noSession, viewer].map((s) => s.next("sync")));
 
     const doc = syncDoc(sync);
-    const before = Y.encodeStateVector(doc);
-    doc.getText("content").insert(11, "!");
-    writer.sendRaw(updateFrame(Y.encodeStateAsUpdate(doc, before), { seq: 1 }));
+    insertAndSend(writer, doc, 11, "!", { seq: 1 });
     await until(() => disk(keep, projectId) === "Hello world!", "saved");
     const saved = { type: "saved", lineage: sync.lineage, diskHash: textHash("Hello world!") };
     expect(await writer.next("saved")).toEqual({ ...saved, seq: 1 });
@@ -409,9 +395,7 @@ describe("S3: diskHash and saved (ws-review.test.ts)", () => {
     expect((await viewer.next("sync")).readOnly).toBe(true);
     const writer = open(keep, projectId, { cookie });
     const doc = syncDoc(await writer.next("sync"));
-    const before = Y.encodeStateVector(doc);
-    doc.getText("content").insert(0, ">");
-    writer.sendRaw(updateFrame(Y.encodeStateAsUpdate(doc, before)));
+    insertAndSend(writer, doc, 0, ">");
     expect((await viewer.next("saved", { ms: 5000 })).diskHash).toBe(textHash(">Hello world"));
     expect(docText(doc)).toBe(">Hello world");
   });
@@ -426,9 +410,7 @@ describe("applied seqs", () => {
     await b.next("sync");
     b.sendRaw(updateFrame(noop(), { seq: 1 }));
     await b.next("saved"); // acknowledged at once: the document is clean
-    const before = Y.encodeStateVector(doc);
-    doc.getText("content").insert(0, "A");
-    a.sendRaw(updateFrame(Y.encodeStateAsUpdate(doc, before), { seq: 1 }));
+    insertAndSend(a, doc, 0, "A", { seq: 1 });
     await b.next("update"); // the server has applied A's edit
     a.terminate();
     await sleep(100);

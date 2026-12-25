@@ -10,22 +10,13 @@
 // chunked list its merge moves (about 1.5e8) are under max_merge_moves (1.8e8).
 import { execFileSync } from "node:child_process";
 import { join } from "node:path";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it } from "vitest";
 import * as Y from "yjs";
 import { authCookie } from "../../src/auth.js";
-import { addCollaborator, createProject, createUser, openDb, type Db } from "../../src/db.js";
-import { startServer, stopAll, type TestServer } from "../../src/server.js";
-import { REPO_ROOT } from "../../src/target.js";
-import {
-  connect,
-  docText,
-  serverText,
-  syncDoc,
-  until,
-  updateFrame,
-  type ServerMsg,
-  type WsConn,
-} from "../../src/ws.js";
+import { addCollaborator, createProject, createUser, openDb } from "../../src/db.js";
+import { startServer, type TestServer } from "../../src/server.js";
+import { REPO_ROOT } from "../../src/util.js";
+import { connect, docText, restoreOf, type ServerMsg, serverText, syncDoc, until, updateFrame, type WsConn, insertAndSend } from "../../src/ws.js";
 
 /**
  * WS-14 (D-091.3): the kill tests need the debug-only YJS_TEST_APPLY_DELAY_MS hook, which a release build does not
@@ -60,8 +51,6 @@ let kill1: TestServer;
 let soft: TestServer;
 /** killLarge: the kill server's limits with a single small apply process and the default large_frame_ms (D-093.2), so the attack is applied, and killed, in LARGE. */
 let killLarge: TestServer;
-const dbs: Db[] = [];
-const conns: WsConn[] = [];
 
 beforeAll(async () => {
   shapes = (await import(/* @vite-ignore */ SHAPES_MODULE)) as Shapes;
@@ -106,22 +95,13 @@ beforeAll(async () => {
   ]);
 }, 120_000);
 
-afterAll(async () => {
-  for (const c of conns) c.terminate();
-  for (const db of dbs) db.close();
-  await stopAll();
-});
-
 function open(server: TestServer, projectId: string, cookie: string, file = "main.typ"): WsConn {
-  const c = connect(server, projectId, file, { cookie });
-  conns.push(c);
-  return c;
+  return connect(server, projectId, file, { cookie });
 }
 
 /** A project of `files` owned by a new user, plus a new collaborator: their cookies. */
 async function setup(server: TestServer, files: Record<string, string>) {
   const db = openDb(server);
-  dbs.push(db);
   const owner = createUser(db, "Owner");
   const attacker = createUser(db, "Attacker");
   const projectId = createProject(server, db, owner, files);
@@ -139,9 +119,7 @@ function attackBase(): Uint8Array {
 
 /** Sends `text` typed at `at` on `doc` (kept in step) as one frame with `seq`. */
 function typeFrame(conn: WsConn, doc: Y.Doc, at: number, text: string, seq: number): void {
-  const before = Y.encodeStateVector(doc);
-  doc.getText("content").insert(at, text);
-  conn.sendRaw(updateFrame(Y.encodeStateAsUpdate(doc, before), { seq }));
+  insertAndSend(conn, doc, at, text, { seq });
 }
 
 /** The attacker installs the base, waits until it is applied, then sends `mergePairs(150_002)`. */
@@ -401,17 +379,3 @@ describe("the apply process", () => {
   }, 120_000);
 });
 
-/** A restore as the web client's replaceText builds it: one minimal replace over the sync's document. */
-function restoreOf(sync: ServerMsg, text: string, seq: number) {
-  const doc = syncDoc(sync);
-  const base = Y.encodeStateVector(doc);
-  const ytext = doc.getText("content");
-  const old = ytext.toString();
-  let start = 0;
-  while (start < old.length && start < text.length && old[start] === text[start]) start++;
-  let end = 0;
-  while (end < old.length - start && end < text.length - start && old.at(-1 - end) === text.at(-1 - end)) end++;
-  ytext.delete(start, old.length - start - end);
-  ytext.insert(start, text.slice(start, text.length - end));
-  return { type: "update", base: Array.from(base), data: Array.from(Y.encodeStateAsUpdate(doc, base)), seq };
-}

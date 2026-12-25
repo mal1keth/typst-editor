@@ -4,20 +4,18 @@
 // document that is already unloading (GC) when SIGTERM arrives (N2).
 import { afterAll, describe, expect, it } from "vitest";
 import { createServer, type Server } from "node:http";
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import * as Y from "yjs";
 import { authCookie } from "../../src/auth.js";
 import { createProject, createUser, openDb, projectDir } from "../../src/db.js";
 import { request } from "../../src/http.js";
 import { startServer, stopAll, type TestServer } from "../../src/server.js";
-import { connect, docText, syncDoc, updateFrame, type WsConn } from "../../src/ws.js";
+import { connect, docText, syncDoc, insertAndSend } from "../../src/ws.js";
+import { filesUnder } from "../../src/util.js";
 
-const conns: WsConn[] = [];
 const fakes: Server[] = [];
 
 afterAll(async () => {
-  for (const c of conns) c.terminate();
   await stopAll();
   for (const f of fakes) {
     f.closeAllConnections();
@@ -43,20 +41,9 @@ async function hangingGithub(seen: string[]): Promise<string> {
   return `http://127.0.0.1:${addr.port}`;
 }
 
-function walk(dir: string): string[] {
-  if (!existsSync(dir)) return [];
-  const out: string[] = [];
-  for (const e of readdirSync(dir, { withFileTypes: true })) {
-    const p = join(dir, e.name);
-    if (e.isDirectory()) out.push(...walk(p));
-    else out.push(p);
-  }
-  return out;
-}
-
 /** The recovery files (`*.typ`) under DATA_DIR/recovery. */
 function recoveryFiles(server: TestServer): string[] {
-  return walk(join(server.dataDir, "recovery")).filter((f) => f.endsWith(".typ"));
+  return filesUnder(join(server.dataDir, "recovery")).filter((f) => f.endsWith(".typ"));
 }
 
 /**
@@ -80,10 +67,8 @@ async function dirtyUnderAHeldGuard(gcMs: string, name: string) {
   db.close();
   const cookie = await authCookie(user);
   const writer = connect(server, projectId, "main.typ", { cookie });
-  conns.push(writer);
   const doc = syncDoc(await writer.next("sync", { ms: 15_000 }));
   const watcher = connect(server, projectId, "main.typ", { cookie });
-  conns.push(watcher);
   await watcher.next("sync", { ms: 15_000 });
   // The pull takes the guard, then hangs on GitHub. It flushes the open documents right after
   // taking the guard (D-301), so the edit below is made once the pull is past that flush: its first
@@ -95,9 +80,7 @@ async function dirtyUnderAHeldGuard(gcMs: string, name: string) {
     await new Promise((r) => setTimeout(r, 50));
   }
 
-  const before = Y.encodeStateVector(doc);
-  doc.getText("content").insert(docText(doc).length, "\nunsaved line");
-  writer.sendRaw(updateFrame(Y.encodeStateAsUpdate(doc, before)));
+  insertAndSend(writer, doc, docText(doc).length, "\nunsaved line");
   await watcher.next("update", { ms: 5000 });
   return { server, projectId, writer, watcher, cookie };
 }
@@ -125,7 +108,6 @@ describe("SIGTERM with the project guard held by a GitHub pull", () => {
     expect(stamp).not.toBeNull();
     const at = Number(stamp![1]);
     const owner = connect(again, projectId, "main.typ", { cookie });
-    conns.push(owner);
     const sync = await owner.next("sync", { ms: 15_000 });
     expect(sync.recovery).toEqual([at]);
     owner.sendRaw(JSON.stringify({ type: "recovery", op: "get", at }));
@@ -136,9 +118,8 @@ describe("SIGTERM with the project guard held by a GitHub pull", () => {
     const gone = await owner.next("recovery", { after: mark, ms: 5000 });
     expect(gone).toMatchObject({ type: "recovery", at, gone: true });
     expect(recoveryFiles(again)).toEqual([]);
-    expect(walk(join(again.dataDir, "recovery")).filter((f) => !f.endsWith("/"))).toEqual([]);
+    expect(filesUnder(join(again.dataDir, "recovery"))).toEqual([]);
     const second = connect(again, projectId, "main.typ", { cookie });
-    conns.push(second);
     expect((await second.next("sync", { ms: 15_000 })).recovery).toBeUndefined();
     await again.stop("SIGTERM");
   }, 120_000);

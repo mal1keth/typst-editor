@@ -1,10 +1,10 @@
 import { decodeJwt, decodeProtectedHeader } from "jose";
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { authCookie, tokenFor } from "../../src/auth.js";
 import { createGuest, createUser, openDb, type Db } from "../../src/db.js";
 import { startGithubMock, type GithubMock } from "../../src/github-mock.js";
 import { cookies, request, type Res } from "../../src/http.js";
-import { startServer, stopAll, type TestServer } from "../../src/server.js";
+import { startServer, type TestServer } from "../../src/server.js";
 
 type Row = Record<string, unknown>;
 type Cookie = { value: string; attrs: Record<string, string | true> };
@@ -13,21 +13,11 @@ const INVALID_STATE = { error: "Invalid OAuth state" };
 const INVALID_CONNECT = { error: "Invalid connect request" };
 
 let server: TestServer;
-let db: Db | undefined;
-let mock: GithubMock | undefined;
+let db!: Db;
+let mock!: GithubMock;
 let ghUser: Record<string, unknown> = {};
 let nextGithubId = 1000;
 let mark = 0;
-
-function theDb(): Db {
-  if (!db) throw new Error("db not opened");
-  return db;
-}
-
-function theMock(): GithubMock {
-  if (!mock) throw new Error("mock not started");
-  return mock;
-}
 
 beforeAll(async () => {
   mock = await startGithubMock();
@@ -41,12 +31,6 @@ beforeAll(async () => {
   db = openDb(server);
 });
 
-afterAll(async () => {
-  db?.close();
-  await mock?.close();
-  await stopAll();
-});
-
 beforeEach(() => {
   ghUser = {
     id: nextGithubId,
@@ -56,11 +40,11 @@ beforeEach(() => {
     email: null,
   };
   nextGithubId++;
-  mark = theMock().requests.length;
+  mark = mock.requests.length;
 });
 
 function notContacted(): void {
-  expect(theMock().requests.length).toBe(mark);
+  expect(mock.requests.length).toBe(mark);
 }
 
 function callback(state: string, jar: Record<string, string>): Promise<Res> {
@@ -76,7 +60,7 @@ function callback(state: string, jar: Record<string, string>): Promise<Res> {
 }
 
 function userRow(id: string): Row | undefined {
-  return theDb().prepare("SELECT * FROM users WHERE id = ?").get(id) as
+  return db.prepare("SELECT * FROM users WHERE id = ?").get(id) as
     | Row
     | undefined;
 }
@@ -108,7 +92,7 @@ function expectAuthorize(location: string | undefined, state: string): void {
   if (!location) throw new Error("no location header");
   const u = new URL(location);
   expect(u.origin + u.pathname).toBe(
-    theMock().oauthUrl + "/login/oauth/authorize",
+    mock.oauthUrl + "/login/oauth/authorize",
   );
   expect([...u.searchParams.keys()].sort()).toEqual([
     "client_id",
@@ -132,7 +116,7 @@ function connectToken(userId: string, state: string): Promise<string> {
 }
 
 function localUser(name: string): string {
-  return createUser(theDb(), name, { authProvider: "local" });
+  return createUser(db, name, { authProvider: "local" });
 }
 
 describe("GitHub callback state check", () => {
@@ -160,7 +144,7 @@ describe("GitHub callback state check", () => {
   it("accepts a matching state, logs in, and clears oauth_state", async () => {
     const res = await callback("good-state", { oauth_state: "good-state" });
     expect(res.status).toBe(302);
-    expect(theMock().requests.length).toBe(mark + 2);
+    expect(mock.requests.length).toBe(mark + 2);
     const jar = cookies(res);
     expectCleared(jar, "oauth_state");
     const token = need(jar, "token");
@@ -301,7 +285,7 @@ describe("starting the OAuth flow", () => {
     expect(anon.status).toBe(401);
     expect(anon.json()).toEqual({ error: "Unauthorized" });
     const guest = await request(server, "GET", "/api/auth/connect-github", {
-      cookie: await authCookie(createGuest(theDb())),
+      cookie: await authCookie(createGuest(db)),
     });
     expect(guest.status).toBe(403);
     expect(guest.json()).toEqual({
