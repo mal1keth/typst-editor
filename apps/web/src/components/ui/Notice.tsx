@@ -1,4 +1,4 @@
-import { forwardRef, type HTMLAttributes, type ReactNode } from "react";
+import { forwardRef, type ButtonHTMLAttributes, type HTMLAttributes, type ReactNode } from "react";
 import { cx } from "./cx";
 
 export type NoticeTone = "info" | "success" | "warning" | "danger";
@@ -40,3 +40,10 @@ export const Notice = forwardRef<HTMLDivElement, NoticeProps>(function Notice(
     </div>
   );
 });
+
+/** The look of a link or button in a Notice's sentence. */
+export const noticeActionClasses = "rounded-control font-medium text-accent underline underline-offset-2";
+
+export function NoticeButton(props: ButtonHTMLAttributes<HTMLButtonElement>) {
+  return <button type="button" className={noticeActionClasses} {...props} />;
+}

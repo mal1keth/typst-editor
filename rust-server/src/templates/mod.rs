@@ -4,14 +4,16 @@ pub mod seed;
 
 pub use seed::{seed_templates, SeedReport};
 
-use rusqlite::{params, OptionalExtension, TransactionBehavior};
+use rusqlite::{params, OptionalExtension};
 use serde::Serialize;
 
 use crate::config::Config;
 use crate::db::models::{ProjectRow, PROJECT_COLUMNS};
 use crate::db::Db;
 use crate::error::AppError;
+use crate::new_project::{insert_project, FileRow, NewProject};
 use crate::state::AppState;
+use crate::storage::blocking;
 use crate::time::now_iso;
 
 pub const TEMPLATE_CATEGORIES: [&str; 4] = ["accounting", "legal", "internal", "personal"];
@@ -58,16 +60,14 @@ pub fn to_template_summary(row: &ProjectRow) -> TemplateSummary {
 /// Visible templates (`is_template = 1`), ordered by template_order, template_slug.
 pub async fn list_templates(db: &Db) -> Result<Vec<TemplateSummary>, AppError> {
     db.call(|conn| {
-        let mut stmt = conn.prepare(&format!(
+        let sql = format!(
             "SELECT {PROJECT_COLUMNS} FROM projects WHERE is_template = 1 AND template_slug IS NOT NULL \
              ORDER BY template_order ASC, template_slug ASC"
-        ))?;
-        let rows = stmt.query_map([], ProjectRow::from_row)?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(to_template_summary(&row?));
-        }
-        Ok(out)
+        );
+        Ok(conn
+            .prepare(&sql)?
+            .query_map([], |r| Ok(to_template_summary(&ProjectRow::from_row(r)?)))?
+            .collect::<rusqlite::Result<_>>()?)
     })
     .await
 }
@@ -123,34 +123,6 @@ pub async fn copy_template_for(
         .map_err(|e| CopyError::Other(AppError::internal(format!("template copy task failed: {e}"))))?
 }
 
-/// D-444.9: the registered-account project count, run inside the INSERT's IMMEDIATE transaction.
-/// Skipped for guests and when `limit` is 0; templates are not counted.
-pub fn project_limit_in_tx(
-    conn: &rusqlite::Connection,
-    owner_id: &str,
-    guest: bool,
-    limit: u64,
-) -> Result<(), AppError> {
-    if guest || limit == 0 {
-        return Ok(());
-    }
-    let provider: Option<String> = conn
-        .query_row("SELECT auth_provider FROM users WHERE id = ?1", [owner_id], |r| r.get(0))
-        .optional()?;
-    if provider.as_deref() == Some("guest") {
-        return Ok(());
-    }
-    let count: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM projects WHERE owner_id = ?1 AND is_template = 0",
-        [owner_id],
-        |r| r.get(0),
-    )?;
-    if (count.max(0) as u64) >= limit {
-        return Err(crate::quota::Refusal::ProjectLimit { limit }.into_error());
-    }
-    Ok(())
-}
-
 #[allow(clippy::result_large_err)] // AppError is large; boxing would touch every caller
 async fn copy_template_inner(
     state: &AppState,
@@ -161,10 +133,7 @@ async fn copy_template_inner(
     let template = find_template(&state.db, slug).await?.ok_or(CopyError::NotFound)?;
     let storage = state.storage.clone();
     crate::quota::ensure(crate::quota::check_project_count(&state.db, &storage, owner_id, 1).await?)?;
-    let slug = slug.to_string();
-    let owner_id = owner_id.to_string();
     let project_id = nanoid::nanoid!();
-    let pid = project_id.clone();
     let template_id = template.id.clone();
     // D-043: the template's guard covers the file-row read and the directory copy, never the
     // insert into the new project. No other project's guard is awaited while it is held.
@@ -172,64 +141,33 @@ async fn copy_template_inner(
     let template_guard = std::sync::Arc::new(state.project_locks.lock(&template.id).await);
     state.collab.flush_locked(&template_guard, &template.id, None).await;
     // D-440: the copy counts against the new owner's account quota and the free-disk guard.
-    let template_bytes = {
-        let (st, id) = (storage.clone(), template.id.clone());
-        tokio::task::spawn_blocking(move || st.project_dir_size(&id))
-            .await
-            .map_err(|e| CopyError::Other(AppError::internal(format!("template copy task failed: {e}"))))??
-    };
-    crate::quota::ensure(crate::quota::check_owner_write(&state.db, &storage, &owner_id, template_bytes, 0).await?)?;
-    let file_rows: Vec<(String, bool, Option<i64>)> = state
+    let (st, id) = (storage.clone(), template.id.clone());
+    let template_bytes = blocking(move || st.project_dir_size(&id)).await?;
+    crate::quota::ensure(crate::quota::check_owner_write(&state.db, &storage, owner_id, template_bytes, 0).await?)?;
+    let files: Vec<FileRow> = state
         .db
         .call(move |conn| {
-            let mut stmt =
-                conn.prepare("SELECT path, is_directory, size_bytes FROM project_files WHERE project_id = ?1")?;
-            let rows = stmt.query_map([&template_id], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, Option<bool>>(1)?.unwrap_or(false), r.get(2)?))
-            })?;
-            Ok(rows.collect::<rusqlite::Result<_>>()?)
+            Ok(conn
+                .prepare("SELECT path, is_directory, size_bytes FROM project_files WHERE project_id = ?1")?
+                .query_map([&template_id], |r| Ok((r.get(0)?, r.get::<_, Option<bool>>(1)?.unwrap_or(false), r.get(2)?)))?
+                .collect::<rusqlite::Result<_>>()?)
         })
         .await?;
     // Copy the directory on a blocking thread, outside the DB mutex.
-    {
-        let (storage, from, to) = (storage.clone(), template.id.clone(), pid.clone());
-        tokio::task::spawn_blocking(move || storage.copy_project_dir(&from, &to))
-            .await
-            .map_err(|e| CopyError::Other(AppError::internal(format!("template copy task failed: {e}"))))??;
-    }
+    let (st, from, to) = (storage.clone(), template.id.clone(), project_id.clone());
+    blocking(move || st.copy_project_dir(&from, &to)).await?;
     drop(template_guard);
-    let max_projects = storage.quota().max_projects();
-    let result = state
-        .db
-        .call(move |conn| {
-            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            project_limit_in_tx(&tx, &owner_id, guest, max_projects)?;
-            if guest {
-                let owned: i64 =
-                    tx.query_row("SELECT count(*) FROM projects WHERE owner_id = ?1", [&owner_id], |r| r.get(0))?;
-                if owned >= crate::guests::GUEST_PROJECT_LIMIT {
-                    return Err(crate::guests::guest_limit_error());
-                }
-            }
-            tx.execute(
-                "INSERT INTO projects (id, name, owner_id, main_file, copied_from_template) \
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![pid, template.name, owner_id, template.main_file, slug],
-            )?;
-            for (path, is_dir, size) in &file_rows {
-                tx.execute(
-                    "INSERT INTO project_files (id, project_id, path, is_directory, size_bytes) \
-                     VALUES (?1, ?2, ?3, ?4, ?5)",
-                    params![nanoid::nanoid!(), pid, path, is_dir, size],
-                )?;
-            }
-            tx.commit()?;
-            crate::db::models::get_project(conn, &pid)?.ok_or_else(|| AppError::internal("copied project vanished"))
-        })
-        .await;
+    let new = NewProject {
+        id: project_id.clone(),
+        name: template.name,
+        owner_id: owner_id.to_string(),
+        main_file: template.main_file,
+        copied_from_template: Some(slug.to_string()),
+        files,
+    };
+    let result = insert_project(state, guest, new).await;
     if result.is_err() {
-        // Blocking removal of the partial copy stays off the async runtime.
-        let _ = tokio::task::spawn_blocking(move || storage.delete_project_dir(&project_id)).await;
+        let _ = blocking(move || storage.delete_project_dir(&project_id)).await;
     }
     result.map_err(CopyError::Other)
 }

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type { PagePoint } from "@/components/Preview/previewPoint";
 import type { JumpTarget, PreviewPosition } from "@/lib/jump";
 import { useProjectStore } from "@/stores/projectStore";
@@ -32,7 +32,7 @@ export function useSourceJump({ jumpFromClick, locateCursor, allFiles, activeFil
   const [pendingJump, setPendingJump] = useState<PendingJump | null>(null);
   const [reveal, setReveal] = useState<Reveal | null>(null);
   const seqRef = useRef(0);
-  const lastJumpRef = useRef<{ path: string; offset: number; compiledText: string; focus: boolean; at: number } | null>(null);
+  const lastJumpRef = useRef<{ jump: Omit<PendingJump, "seq">; at: number } | null>(null);
   const revealSeqRef = useRef(0);
   const cursorSeqRef = useRef(0);
   const cursorTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -47,6 +47,10 @@ export function useSourceJump({ jumpFromClick, locateCursor, allFiles, activeFil
     activityRef.current++;
   }, []);
 
+  const showAt = useCallback(({ page, x, y }: PreviewPosition) => {
+    setReveal({ page, x, y, seq: ++revealSeqRef.current });
+  }, []);
+
   const onPageClick = useCallback(
     (p: PagePoint, pointerType: string, artifactId: number) => {
       const seq = ++seqRef.current;
@@ -58,18 +62,19 @@ export function useSourceJump({ jumpFromClick, locateCursor, allFiles, activeFil
         // Stale: the user switched file or touched the editor since the click.
         if (latest.current.activeFilePath !== clickPath || activityRef.current !== clickActivity || useProjectStore.getState().openSeq !== clickOpenSeq) return;
         if (t.kind === "position") {
-          setReveal({ page: t.page, x: t.x, y: t.y, seq: ++revealSeqRef.current });
+          showAt(t);
           return;
         }
         if (t.kind !== "file") return;
         const cur = latest.current;
         if (!cur.allFiles.some((f) => f.path === t.path)) return;
-        lastJumpRef.current = { path: t.path, offset: t.offset, compiledText: t.compiledText, focus: pointerType === "mouse", at: Date.now() };
+        const jump = { path: t.path, offset: t.offset, compiledText: t.compiledText, focus: pointerType === "mouse" };
+        lastJumpRef.current = { jump, at: Date.now() };
         if (t.path !== cur.activeFilePath) cur.handleOpenFile(t.path, t.compiledText);
-        setPendingJump({ path: t.path, offset: t.offset, compiledText: t.compiledText, seq, focus: pointerType === "mouse" });
+        setPendingJump({ ...jump, seq });
       });
     },
-    [jumpFromClick],
+    [jumpFromClick, showAt],
   );
 
   const onCursorActivity = useCallback((offset: number, getText: () => string) => {
@@ -82,11 +87,10 @@ export function useSourceJump({ jumpFromClick, locateCursor, allFiles, activeFil
       if (!path) return;
       void locateRef.current(path, offset, getText()).then((positions) => {
         const p = positions[0];
-        if (seq !== cursorSeqRef.current || !p) return;
-        setReveal({ page: p.page, x: p.x, y: p.y, seq: ++revealSeqRef.current });
+        if (seq === cursorSeqRef.current && p) showAt(p);
       }, () => {});
     }, 150);
-  }, []);
+  }, [showAt]);
 
   useEffect(
     () => () => {
@@ -103,25 +107,16 @@ export function useSourceJump({ jumpFromClick, locateCursor, allFiles, activeFil
   // Sets the last jump pending again (new seq) so a remounted editor places it.
   const reapply = useCallback((path: string) => {
     const last = lastJumpRef.current;
-    if (!last || last.path !== path || Date.now() - last.at >= 10_000) return;
-    setPendingJump({ path, offset: last.offset, compiledText: last.compiledText, seq: ++seqRef.current, focus: last.focus });
+    if (!last || last.jump.path !== path || Date.now() - last.at >= 10_000) return;
+    setPendingJump({ ...last.jump, seq: ++seqRef.current });
   }, []);
-
-  const jumpTo = useMemo(
-    () =>
-      pendingJump && pendingJump.path === activeFilePath
-        ? { offset: pendingJump.offset, compiledText: pendingJump.compiledText, seq: pendingJump.seq, focus: pendingJump.focus }
-        : null,
-    [pendingJump, activeFilePath],
-  );
 
   // A pending jump expires 10 s after it was created.
   useEffect(() => {
     if (!pendingJump) return;
-    const seq = pendingJump.seq;
-    const t = setTimeout(() => setPendingJump((j) => (j && j.seq === seq ? null : j)), 10_000);
+    const t = setTimeout(() => onJumpApplied(pendingJump.seq), 10_000);
     return () => clearTimeout(t);
-  }, [pendingJump]);
+  }, [pendingJump, onJumpApplied]);
 
   // Dropped when the active file becomes another path than its own, or the history view opens.
   useEffect(() => {
@@ -133,7 +128,7 @@ export function useSourceJump({ jumpFromClick, locateCursor, allFiles, activeFil
     onPageClick: enabled ? onPageClick : undefined,
     onCursorActivity: enabled ? onCursorActivity : undefined,
     reveal: enabled ? reveal : null,
-    jumpTo,
+    jumpTo: pendingJump?.path === activeFilePath ? pendingJump : null,
     onJumpApplied,
     noteEditorActivity,
     reapply,

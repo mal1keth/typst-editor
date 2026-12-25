@@ -27,12 +27,15 @@ pub fn guest_limit_error() -> AppError {
 }
 
 /// Whether this guest already owns GUEST_PROJECT_LIMIT projects.
+pub fn at_project_limit(conn: &rusqlite::Connection, user_id: &str) -> rusqlite::Result<bool> {
+    let owned: i64 = conn.query_row("SELECT count(*) FROM projects WHERE owner_id = ?1", [user_id], |r| r.get(0))?;
+    Ok(owned >= GUEST_PROJECT_LIMIT)
+}
+
+/// `at_project_limit` outside a transaction, to refuse early.
 pub async fn guest_at_project_limit(db: &Db, user_id: &str) -> Result<bool, AppError> {
     let id = user_id.to_owned();
-    let owned: i64 = db
-        .call(move |c| Ok(c.query_row("SELECT count(*) FROM projects WHERE owner_id = ?1", [id], |r| r.get(0))?))
-        .await?;
-    Ok(owned >= GUEST_PROJECT_LIMIT)
+    db.call(move |c| Ok(at_project_limit(c, &id)?)).await
 }
 
 /// The 413 to send if a guest's write of `new_bytes` to `file_path` breaks a storage limit.
