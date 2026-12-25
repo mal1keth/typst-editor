@@ -21,9 +21,13 @@ export function isImagePath(path: string): boolean {
   return IMAGE_EXTS.includes(extOf(path));
 }
 
+export function isPdfPath(path: string): boolean {
+  return extOf(path) === ".pdf";
+}
+
 /** Files Typst's image() reads. */
 export function isTypstImagePath(path: string): boolean {
-  return isImagePath(path) || extOf(path) === ".pdf";
+  return isImagePath(path) || isPdfPath(path);
 }
 
 const MIME_EXT: Record<string, string> = {
