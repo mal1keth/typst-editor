@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::time::Instant;
 
-use super::{kind_selector, placed, words, Scope, Settings, Writer, LONG};
+use super::{in_order, kind_selector, label_name, placed, Scope, Settings, Writer, LONG};
 use crate::project::Project;
 use crate::template::{build, Fill};
 use crate::text::{plain_text, Document};
@@ -20,6 +20,7 @@ pub struct Output<'a> {
     size: usize,
     /// The Typst paths that the LaTeX files and the template take.
     sources: HashSet<String>,
+    /// Its path.
     pub(super) template: String,
     /// What the template has for all of them.
     uses: HashSet<&'static str>,
@@ -90,6 +91,10 @@ impl<'a> Output<'a> {
 
     /// `name.typ`, or `name-2.typ` and so on: not the path of a LaTeX file, nor one with another text.
     pub(super) fn free(&self, name: &str, text: &str) -> String {
+        // A file's name has at most 255 bytes.
+        let most = name.rfind('/').map_or(0, |i| i + 1) + 240;
+        let end = (0..=most.min(name.len())).rev().find(|i| name.is_char_boundary(*i));
+        let name = &name[..end.unwrap_or(0)];
         let mut names = std::iter::once(format!("{name}.typ")).chain((2..).map(|i| format!("{name}-{i}.typ")));
         let free = |n: &String| !self.sources.contains(n) && self.files.get(n).is_none_or(|t| t == text.as_bytes());
         names.find(free).expect("endless")
@@ -114,7 +119,26 @@ impl<'a> Output<'a> {
             let entry = |e: &crate::bib::Entry| (w.keys[&e.key].clone(), crate::bib::write(e, &w.keys[&e.key]));
             bib.entries = doc.bib.iter().map(entry).collect();
         }
-        let shared = self.bibs.iter().position(|b| b.takes(&bib, limits.output_bytes));
+        let shared = match scope {
+            Some(scope) => self.bibs.iter().position(|b| b.path == scope.bib),
+            None => self.bibs.iter().position(|b| b.takes(&bib, limits.output_bytes)),
+        };
+        // What only this file cites goes to the document's entries, if it changes nothing in the document.
+        if let Some(b) = shared.map(|i| &self.bibs[i]).filter(|b| !b.full && !doc.more_bib.is_empty()) {
+            let have: HashMap<&String, &String> = b.entries.iter().map(|(k, v)| (k, v)).collect();
+            let mut size: usize = b.entries.iter().map(|e| e.1.len()).sum();
+            for e in &doc.more_bib {
+                let name = label_name(&e.key);
+                let text = crate::bib::write(e, &name);
+                let free = !w.taken.contains_key(&name) && !b.labels.contains(&name);
+                size += text.len();
+                if free && have.get(&name).is_none_or(|t| **t == text) && size < limits.output_bytes {
+                    w.taken.insert(name.clone(), 1);
+                    w.keys.insert(e.key.clone(), name.clone());
+                    bib.entries.push((name, text));
+                }
+            }
+        }
         w.bib = match (scope, shared, self.bibs.len()) {
             (Some(scope), ..) => scope.bib.clone(),
             (_, Some(i), _) => self.bibs[i].path.clone(),
@@ -125,21 +149,26 @@ impl<'a> Output<'a> {
         if let Some(why) = w.over {
             return Err(Error::Limit(why));
         }
-        let Writer { main, mut now, operators, main_counter, first, bib: path, .. } = w;
         let project = self.project;
         let own_size = text.len();
-        now.files.insert(main.clone(), text);
-        let used: HashSet<&str> = now.files.values().flat_map(|s| words(s)).collect();
-        let operators = operators.into_iter().filter(|(name, _)| used.contains(&name[..]));
-        let definitions: Vec<(String, String)> = operators.chain(now.theorems).collect();
+        w.now.files.insert(w.main.clone(), text);
+        let operators = w.needed(w.now.files.values().map(|s| &s[..])).into_iter().filter(|o| !o.local);
+        let mut definitions: BTreeMap<String, String> = operators.map(|o| (o.name.clone(), o.def.clone())).collect();
+        let Writer { main, now, main_counter, first, bib: path, .. } = w;
+        definitions.extend(now.theorems);
+        definitions.retain(|name, _| !self.definitions.contains_key(name));
         let pictures = doc.pictures.iter().map(|id| (project.path(*id).to_owned(), project.bytes(*id).to_vec()));
         let mut files: Vec<(String, Vec<u8>)> = now.files.into_iter().map(|(p, t)| (p, t.into_bytes())).collect();
         files.extend(pictures);
         // What another document has too is the same.
         files.retain(|f| !self.files.contains_key(&f.0));
-        let size: usize = files.iter().map(|f| f.1.len()).chain(bib.entries.iter().map(|e| e.1.len())).sum();
+        let size_of = |all: &BTreeMap<String, String>| all.iter().map(|(name, def)| name.len() + def.len() + 10).sum::<usize>();
+        let defined = size_of(&definitions);
+        let entries = bib.entries.iter().map(|e| e.1.len());
+        let size = files.iter().map(|f| f.1.len()).chain(entries).sum::<usize>() + defined;
         let main_document = self.documents.is_empty();
         let too_much = own_size > limits.output_bytes
+            || size_of(&self.definitions) + defined > limits.output_bytes
             || self.size + size > limits.total_bytes
             || self.files.len() + files.len() > limits.files;
         // The caller says what is too large in the main document.
@@ -151,9 +180,7 @@ impl<'a> Output<'a> {
         self.files.extend(files);
         self.uses.extend(now.uses);
         self.kinds.extend(now.kinds.into_keys());
-        for (name, def) in definitions {
-            self.definitions.entry(name).or_insert(def);
-        }
+        self.definitions.extend(definitions);
         self.settings.get_or_insert(settings);
         match shared {
             _ if bib.entries.is_empty() => {}
@@ -187,9 +214,9 @@ impl<'a> Output<'a> {
             if main_document {
                 self.title = plain_text(&doc.front.title).trim().to_owned();
             }
-            self.documents.push(main);
+            self.documents.push(main.clone());
         }
-        Ok(Scope { first, main_counter, bib: path })
+        Ok(Scope { path: main, first, main_counter, bib: path })
     }
 
     /// Keeps LaTeX files as they are, because of `why`.
@@ -215,11 +242,9 @@ impl<'a> Output<'a> {
         }
     }
 
-    /// Tells that the files `ids`, which no document reads, are there.
-    pub fn tell_unread(&mut self, mut ids: Vec<u16>) {
-        ids.sort_unstable();
-        let paths: Vec<String> = ids.iter().filter_map(|id| self.project.typ(*id)).collect();
-        if !paths.is_empty() {
+    /// Tells that these files, which no document reads, are there.
+    pub fn tell_unread<'p>(&mut self, paths: impl ExactSizeIterator<Item = &'p String>) {
+        if paths.len() > 0 {
             let what = "No document reads these files, so they are converted but not included anywhere";
             self.tell("unread", format!("{what}: {}", list(paths)));
         }
@@ -257,7 +282,8 @@ impl<'a> Output<'a> {
 
     /// The template with the parts that the files need, and the documents' own definitions.
     fn template(&self) -> String {
-        let own: String = self.definitions.iter().map(|(name, def)| format!("#let {name} = {def}\n")).collect();
+        let own = in_order(&self.definitions).into_iter();
+        let own: String = own.map(|name| format!("#let {name} = {}\n", self.definitions[name])).collect();
         let mut uses = self.uses.clone();
         let within = uses.contains("within");
         if !within {
@@ -274,9 +300,7 @@ impl<'a> Output<'a> {
             },
             restart: settings.map_or("", |s| &s.restart),
         };
-        let typst = self.files.iter().filter(|f| f.0.ends_with(".typ"));
-        let texts: Vec<&str> = typst.filter_map(|f| std::str::from_utf8(f.1).ok()).chain([&own[..]]).collect();
-        let template = build(&uses, |text| texts.iter().any(|t| t.contains(text)), &fill);
+        let template = build(&uses, &fill);
         if own.is_empty() {
             return template;
         }

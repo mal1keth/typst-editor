@@ -217,6 +217,8 @@ pub struct Document {
     /// The files of the pictures in the document.
     pub pictures: Vec<u16>,
     pub bib: Rc<[crate::bib::Entry]>,
+    /// The entries that only this file cites, when no document reads it.
+    pub more_bib: Vec<crate::bib::Entry>,
     pub listed: Vec<(String, bool)>,
     pub main: u16,
     /// Files with text that are read where they can't be files of their own.

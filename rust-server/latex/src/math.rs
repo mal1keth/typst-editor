@@ -11,6 +11,7 @@ mod command;
 mod piece;
 mod rows;
 
+pub use command::reserved;
 use piece::*;
 
 /// One numbered or unnumbered display formula.

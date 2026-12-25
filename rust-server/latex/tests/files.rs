@@ -203,7 +203,7 @@ fn bibliographies_of_several_documents() {
     let more = [("one.tex", &one[..]), ("v/two.tex", &two[..]), ("r.bib", &r[..]), ("v/own.bib", &own[..])];
     let c = run("\\cite{a}\\bibliography{r}", &more);
     let entries = |c: &Converted, name: &str| file(c, name).matches("title = ").count();
-    assert_eq!((entries(&c, "references.bib"), entries(&c, "references-2.bib")), (2, 2));
+    assert_eq!((entries(&c, "references.bib"), entries(&c, "references-2.bib")), (2, 1));
     assert!(file(&c, "one.typ").contains("bibliography(\"references.bib\""));
     assert!(file(&c, "v/two.typ").contains("bibliography(\"../references-2.bib\""));
 
@@ -267,4 +267,66 @@ fn what_goes_wrong_stays_in_latex() {
     let c = convert(files(1900), Limits::default()).unwrap();
     assert_eq!(names(&c).len(), 1901);
     assert!(start.elapsed().as_secs() < 10, "{:?}", start.elapsed());
+}
+
+/// What an unread file cites is in the bibliography, unless that would change the document.
+#[test]
+fn citations_in_files_that_nothing_reads() {
+    let bib = "@book{a, title={A}}\n@book{b, title={B}}\n@book{c, title={C}}";
+    let old = "\\cite{a} \\cite{b} \\cite{c} \\cite{d}";
+    let entries = |c: &Converted| file(c, "references.bib").matches("title = ").count();
+    let c = run("\\section{S}\\label{c}\\cite{a}\\bibliography{r}", &[("old.tex", old), ("older.tex", old), ("r.bib", bib)]);
+    assert_eq!((entries(&c), file(&c, "old.typ")), (2, "@a @b #unconverted(\"[c?]\") #unconverted(\"[d?]\")"));
+    // A document with no references gets none.
+    let c = run("Text\\bibliography{r}", &[("old.tex", old), ("r.bib", bib)]);
+    assert!(!c.files.iter().any(|f| f.0 == "references.bib") && !file(&c, "main.typ").contains("bibliography"));
+}
+
+/// Operators that use others stand after them, and a document that changes one has its own of both.
+#[test]
+fn operators_in_operators() {
+    let ops = |inner: &str| {
+        format!("\\DeclareMathOperator{{\\zin}}{{{inner}}}\\DeclareMathOperator{{\\aout}}{{\\zin^2}}\\DeclareMathOperator{{\\id}}{{id}}")
+    };
+    let document =
+        |inner: &str| format!("\\documentclass{{article}}{}\\begin{{document}}$\\aout$ $\\id$\\end{{document}}", ops(inner));
+    let id = "\\documentclass{article}\\DeclareMathOperator{\\id}{Id}\\begin{document}$\\id$\\end{document}";
+    let more =
+        [("main.tex", &document("in")[..]), ("v/same.tex", &document("in")), ("w/other.tex", &document("on")), ("x/id.tex", id)];
+    let c = convert(more.map(|(p, s)| (p.to_owned(), s.as_bytes().to_vec())).into(), Limits::default()).unwrap();
+    let template = file(&c, "template.typ");
+    assert!(template.ends_with("#let zin = math.op(\"in\")\n#let aout = math.op($zin^2$)"), "{template}");
+    assert_eq!((file(&c, "main.typ"), file(&c, "v/same.typ")), ("$aout$ $id$", "$aout$ $id$"));
+    assert!(file(&c, "w/other.typ").starts_with("#let zin = math.op(\"on\")\n#let aout = math.op($zin^2$)\n"));
+    // Typst has an `id` of its own, which the others mean.
+    assert_eq!(file(&c, "x/id.typ"), "$op(\"Id\")$");
+}
+
+/// A statement's function has no name that means something in a formula.
+#[test]
+fn names_of_statements() {
+    let c = run(
+        "\\newtheorem{prop}{Proposition}\\newtheorem{note}{Note}\\begin{prop}$a \\propto b$\\end{prop}\\begin{note}N\\end{note}",
+        &[],
+    );
+    assert_eq!(file(&c, "main.typ"), "#prop-block[$a prop b$]\n\n#note[N]");
+}
+
+#[test]
+fn files_kept_for_what_they_are() {
+    let subfile = "\\documentclass[main.tex]{subfiles}\\begin{document}\\section{S} $\\rank$\\end{document}";
+    let mut files = vec![("main.tex".to_owned(), format!("{HEAD}Main\\end{{document}}").into_bytes())];
+    files.push(("s.tex".into(), subfile.into()));
+    files.push(("utf16.tex".into(), b"\xff\xfeA\0b\0".to_vec()));
+    files.push((format!("{}.tex", "n".repeat(251)), doc("\\input{x}").into()));
+    files.push(("x.tex".into(), b"\\section{X}\\ifdefined\\y y\\fi".to_vec()));
+    let c = convert(files, Limits::default()).unwrap();
+    assert_eq!(file(&c, "s.typ"), "= S\n\n$rank$");
+    assert!(c.files.iter().any(|f| f.0 == "utf16.tex"));
+    assert!(
+        about(&c).contains(&"They could not be read as text, so these files are kept in LaTeX: `utf16.tex`"),
+        "{:?}",
+        about(&c)
+    );
+    assert!(c.files.iter().all(|f| f.0.len() <= 255));
 }

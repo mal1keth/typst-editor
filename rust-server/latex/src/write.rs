@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 use std::time::Instant;
 
-use crate::names;
+use crate::math::reserved;
 use crate::text::{plain_text, Blk, Document, Inl, Item, ListKind, Reference, Style, TargetKind};
 use crate::token::Pos;
 use crate::Limits;
@@ -51,7 +51,7 @@ struct Pass {
     /// Sections after `\\appendix`.
     in_appendix: HashSet<usize>,
     appendix: bool,
-    /// Parts of the template that the text itself doesn't show a need for.
+    /// Parts of the template that the text needs.
     uses: HashSet<&'static str>,
     notes: Vec<(&'static str, String, Pos)>,
     /// Equations that got a label here, by the file they are in.
@@ -73,6 +73,13 @@ struct Pass {
     files: BTreeMap<String, String>,
 }
 
+struct Operator {
+    name: String,
+    def: String,
+    /// The template has another by this name, or by the name of one that it uses.
+    local: bool,
+}
+
 struct Writer<'a> {
     /// What is there already.
     out: &'a Output<'a>,
@@ -91,8 +98,8 @@ struct Writer<'a> {
     /// The whole document is written twice: which labels are there and which are used is known only then.
     first: Rc<Pass>,
     now: Pass,
-    /// The document's operators and their definitions.
-    operators: BTreeMap<String, String>,
+    /// The document's operators, each after those that it uses.
+    operators: Vec<Operator>,
     /// The theorem counter used most.
     main_counter: Option<String>,
     /// How many columns share the line where the writer is.
@@ -221,8 +228,7 @@ fn theorem_function(env: &str) -> String {
     let s = s.trim_matches('-').to_owned();
     let s = if env.ends_with('*') { format!("{s}-unnumbered") } else { s };
     let first = s.chars().next().is_some_and(|c| c.is_ascii_alphabetic());
-    let clash = names::is("typst", &s);
-    if !first || clash || s.is_empty() {
+    if !first || reserved(&s) || s.is_empty() {
         format!("{}-block", if first { s } else { format!("theorem-{s}").trim_end_matches('-').to_owned() })
     } else {
         s
@@ -231,6 +237,8 @@ fn theorem_function(env: &str) -> String {
 
 /// What a file that no document reads takes over from the document it is converted with.
 pub struct Scope {
+    /// Where the document is.
+    pub path: String,
     first: Rc<Pass>,
     main_counter: Option<String>,
     bib: String,
@@ -247,6 +255,23 @@ struct Settings {
 /// The words in Typst source that can be names; `rank-1` is itself and also `rank` less one.
 pub(crate) fn words(s: &str) -> impl Iterator<Item = &str> {
     s.split(|c: char| !(c.is_alphanumeric() || c == '-')).flat_map(|w| [w, w.split('-').next().unwrap_or(w)])
+}
+
+/// The names of `all`, each after those that its definition uses.
+fn in_order(all: &BTreeMap<String, String>) -> Vec<&String> {
+    fn add<'d>(name: &str, all: &'d BTreeMap<String, String>, seen: &mut HashSet<&'d str>, out: &mut Vec<&'d String>) {
+        let Some((name, def)) = all.get_key_value(name).filter(|d| seen.insert(d.0)) else { return };
+        names_in(def).for_each(|n| add(n, all, seen, out));
+        out.push(name);
+    }
+    let (mut seen, mut out) = (HashSet::new(), Vec::new());
+    all.keys().for_each(|name| add(name, all, &mut seen, &mut out));
+    out
+}
+
+/// The names that a definition uses.
+fn names_in(def: &str) -> impl Iterator<Item = &str> {
+    def.split('"').step_by(2).flat_map(words)
 }
 
 impl<'a> Writer<'a> {
@@ -276,7 +301,7 @@ impl<'a> Writer<'a> {
             author_year: doc.class.author_year && (doc.listed.is_empty() || with_author * 2 > doc.listed.len()),
             first: Rc::default(),
             now: Pass::default(),
-            operators: BTreeMap::new(),
+            operators: Vec::new(),
             main_counter: None,
             share: 1,
             start,
@@ -307,9 +332,9 @@ impl<'a> Writer<'a> {
             self.keys.retain(|k, _| first.entries.contains(k));
         }
         self.first = Rc::new(first);
-        self.operators = doc.operators.iter().map(|(name, def)| (name.clone(), self.fill(def))).collect();
         self.now = Pass::default();
         self.size = 0;
+        self.write_operators();
         let mut front = self.write_front();
         let mut body = self.blocks(&doc.blocks, at);
         let settings = self.settings();
@@ -336,6 +361,35 @@ impl<'a> Writer<'a> {
             self.over = Some("Nothing in them is text");
         }
         (self.file(&self.main, &body), settings)
+    }
+
+    fn write_operators(&mut self) {
+        let (doc, there) = (self.doc, &self.out.definitions);
+        let all: BTreeMap<String, String> = doc.operators.iter().map(|(name, def)| (name.clone(), self.fill(def))).collect();
+        let mut local: HashSet<&str> = HashSet::new();
+        for name in in_order(&all) {
+            let def = &all[name];
+            let differs = there.get(name).is_some_and(|d| d != def);
+            if differs || names_in(def).any(|n| n != name && local.contains(n)) {
+                local.insert(name);
+            }
+            self.operators.push(Operator { name: name.clone(), def: def.clone(), local: local.contains(&name[..]) });
+        }
+        self.now.function_names = all.into_keys().map(|name| (name, 1)).collect();
+    }
+
+    /// The operators that `texts` use, and those that these use.
+    fn needed<'s>(&'s self, texts: impl Iterator<Item = &'s str>) -> Vec<&'s Operator> {
+        let mut used: HashSet<&str> = texts.flat_map(words).collect();
+        let mut out: Vec<&Operator> = Vec::new();
+        for o in self.operators.iter().rev() {
+            if used.contains(&o.name[..]) {
+                used.extend(names_in(&o.def));
+                out.push(o);
+            }
+        }
+        out.reverse();
+        out
     }
 
     /// Asks the template for the parts that the document's numbers need.
@@ -503,10 +557,14 @@ impl<'a> Writer<'a> {
                     name
                 };
                 self.now.theorems.insert(name.clone(), def);
+                self.now.uses.insert("theorems");
                 let title = self.title(title.as_ref());
                 format!("#{name}{title}{}{}", self.content(body, at), self.label(*target))
             }
-            Blk::Proof { title, body } => format!("#proof{}{}", self.title(title.as_ref()), self.content(body, at)),
+            Blk::Proof { title, body } => {
+                self.now.uses.insert("proof");
+                format!("#proof{}{}", self.title(title.as_ref()), self.content(body, at))
+            }
             Blk::Aligned(how, v) => {
                 // A formula or a figure is centered already.
                 let own = v.iter().all(|b| matches!(b, Blk::Table(_) | Blk::Float { .. }))
@@ -535,7 +593,7 @@ impl<'a> Writer<'a> {
             Blk::References(v) => self.references(v),
             Blk::Appendix => {
                 self.now.appendix = true;
-                self.now.uses.insert("headings");
+                self.now.uses.extend(["headings", "appendix"]);
                 "#show: appendix".into()
             }
             Blk::Outline => "#outline()".into(),
@@ -546,11 +604,15 @@ impl<'a> Writer<'a> {
     /// The text of the file at `path`.
     fn file(&self, path: &str, body: &str) -> String {
         // What the template has for another document by the same name.
-        let own = self.operators.iter().chain(&self.now.theorems);
-        let own = own.filter(|(name, def)| self.out.definitions.get(*name).is_some_and(|d| d != *def));
-        let mut own = own.peekable();
-        let used: HashSet<&str> = if own.peek().is_some() { words(body).collect() } else { HashSet::new() };
-        let own: String = own.filter(|d| used.contains(&d.0[..])).map(|(name, def)| format!("#let {name} = {def}\n")).collect();
+        let differs = |t: &(&String, &String)| self.out.definitions.get(t.0).is_some_and(|d| d != t.1);
+        let theorems: Vec<_> = self.now.theorems.iter().filter(differs).collect();
+        let mut own = String::new();
+        if !theorems.is_empty() || self.operators.iter().any(|o| o.local) {
+            let used: HashSet<&str> = words(body).collect();
+            let operators = self.needed([body].into_iter()).into_iter().filter(|o| o.local).map(|o| (&o.name, &o.def));
+            let theorems = theorems.into_iter().filter(|t| used.contains(&t.0[..]));
+            own.extend(operators.chain(theorems).map(|(name, def)| format!("#let {name} = {def}\n")));
+        }
         placed(&format!("#import {}: *\n{own}\n{body}\n", self::path(&self.out.template)), path)
     }
 
@@ -590,7 +652,7 @@ impl<'a> Writer<'a> {
     }
 
     fn references(&mut self, v: &[Reference]) -> String {
-        self.now.uses.insert("refs");
+        self.now.uses.extend(["refs", "references"]);
         let mut out = vec!["#heading(numbering: none)[References]".to_owned()];
         for r in v {
             let mut s = "#reference".to_owned();
@@ -654,6 +716,7 @@ impl<'a> Writer<'a> {
     }
 
     fn steps(&mut self, v: &[Blk]) -> String {
+        self.now.uses.insert("steps");
         // What stands before the first line, then the lines with their depths.
         let mut parts: Vec<(usize, Vec<String>)> = vec![(0, Vec::new())];
         for b in v {

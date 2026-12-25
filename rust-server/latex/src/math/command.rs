@@ -16,13 +16,16 @@ const WITH_LIMITS: &[&str] = &["det", "gcd", "lcm", "inf", "lim", "liminf", "lim
 static SIGNS: LazyLock<HashSet<&str>> =
     LazyLock::new(|| crate::symbols::SYMBOLS.values().filter_map(|(t, _)| t.split(['.', '(']).next()).collect());
 
-/// Names a `#let` for an operator must not take: they mean something in Typst's formulas.
+/// Whether the name means something in Typst's formulas.
+pub fn reserved(name: &str) -> bool {
+    SIGNS.contains(name) || BUILT_IN.contains(&name) || names::is("taken", name) || names::is("typst", name)
+}
+
+/// Names a `#let` for an operator must not take.
 fn taken(name: &str) -> bool {
     name.chars().count() < 2
         || !name.chars().all(|c| c.is_ascii_alphabetic())
-        || SIGNS.contains(name)
-        || names::is("taken", name)
-        || names::is("typst", name)
+        || reserved(name)
         || (name.len() == 2 && name.chars().all(|c| c.is_ascii_uppercase()) && name.as_bytes()[0] == name.as_bytes()[1])
 }
 

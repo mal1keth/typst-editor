@@ -73,9 +73,11 @@ impl Limits {
         Limits { tokens: self.tokens / 2, expansions: self.expansions / 2, time, ..self }
     }
 
-    fn take(&mut self, tokens: u64, expansions: u64) {
-        self.tokens = self.tokens.saturating_sub(tokens);
-        self.expansions = self.expansions.saturating_sub(expansions);
+    /// Takes off what a document or file has read; one that failed may have used all of its `share`.
+    fn charge(&mut self, parsed: &Result<(text::Parser, text::Document), Error>, share: Limits) {
+        let used = parsed.as_ref().map_or((share.tokens, share.expansions), |(p, _)| (p.x.r.read, p.x.expansions));
+        self.tokens = self.tokens.saturating_sub(used.0);
+        self.expansions = self.expansions.saturating_sub(used.1);
     }
 }
 
@@ -203,26 +205,22 @@ fn convert_here(files: Vec<(String, Vec<u8>)>, limits: Limits) -> Result<Convert
             continue;
         }
         let share = if done.is_empty() { limits } else { left.half(start) };
-        let result = attempt(|| {
-            let (parser, doc) = text::parse(view, id, share, start)?;
-            let scope = out.add(&doc, None, share, start)?;
-            Ok((parser, scope))
-        });
-        match result {
+        let parsed = attempt(|| text::parse(view, id, share, start));
+        left.charge(&parsed, share);
+        match parsed.and_then(|(parser, doc)| Ok((parser, attempt(|| out.add(&doc, None, share, start))?))) {
             Ok((parser, scope)) => {
-                left.take(parser.x.r.read, parser.x.expansions);
                 read.extend(&parser.x.r.opened);
                 done.push((view, parser, scope));
             }
             Err(e) if done.is_empty() => return Err(e),
             Err(e) => {
-                left.take(share.tokens, share.expansions);
                 failed.entry(e.why()).or_default().push(id);
                 read.insert(id);
             }
         }
     }
-    let mut unread = Vec::new();
+    // In the order of the upload.
+    let mut unread = BTreeMap::new();
     for &id in project.sources.iter() {
         if read.contains(&id) {
             continue;
@@ -231,28 +229,24 @@ fn convert_here(files: Vec<(String, Vec<u8>)>, limits: Limits) -> Result<Convert
         let near = done.iter().rev().max_by_key(|(view, ..)| view.holds(project.path(id)));
         let (_, parser, scope) = near.filter(|n| n.0.holds(project.path(id)).is_some()).unwrap_or(&done[0]);
         let share = left.half(start);
-        let result = attempt(|| {
+        let parsed = attempt(|| {
             // Before the document's state is copied, which could take long too.
             if start.elapsed() >= limits.time {
                 return Err(Error::Limit(TOO_LONG));
             }
-            let (parser, doc) = parser.unread(id, share)?;
-            out.add(&doc, Some(scope), share, start)?;
-            Ok(parser)
+            parser.unread(id, share)
         });
-        match result {
-            Ok(parser) => {
-                left.take(parser.x.r.read, parser.x.expansions);
+        left.charge(&parsed, share);
+        match parsed.and_then(|(parser, doc)| Ok((parser, attempt(|| out.add(&doc, Some(scope), share, start))?))) {
+            Ok((parser, own)) => {
                 read.extend(&parser.x.r.opened);
-                unread.push(id);
+                unread.insert(id, own.path);
             }
-            Err(e) => {
-                left.take(share.tokens, share.expansions);
-                failed.entry(e.why()).or_default().push(id);
-            }
+            Err(e) => failed.entry(e.why()).or_default().push(id),
         }
     }
-    out.tell_unread(unread);
+    out.tell_unread(unread.values());
+    failed.entry("They could not be read as text").or_default().extend(project.unreadable());
     for (why, ids) in failed {
         out.keep(ids, why);
     }

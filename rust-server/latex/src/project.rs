@@ -32,8 +32,6 @@ pub struct Project {
     pub documents: Rc<[u16]>,
     /// The files that are LaTeX by their names, in the same order.
     pub sources: Rc<[u16]>,
-    /// What the sources cite.
-    pub cited: Rc<HashSet<String>>,
 }
 
 pub fn ext(path: &str) -> &str {
@@ -87,17 +85,10 @@ fn uncommented(text: &str) -> String {
     text.lines().flat_map(|l| [&l[..comment(l)], "\n"]).collect()
 }
 
-/// The keys in the text's `\cite{...}`, `\citep[p.~1]{...}` and so on.
-fn cited(text: &str) -> impl Iterator<Item = String> + '_ {
-    let keys = |after: &str| {
-        let mut rest = after.trim_start_matches(|c: char| c.is_ascii_alphabetic() || c == '*').trim_start();
-        while let Some(option) = rest.strip_prefix('[') {
-            rest = option.split_once(']')?.1.trim_start();
-        }
-        Some(rest.strip_prefix('{')?.split_once('}')?.0.to_owned())
-    };
-    let lists: Vec<String> = text.split("cite").skip(1).filter_map(keys).collect();
-    lists.into_iter().flat_map(|l| l.split(',').map(|k| k.trim().to_owned()).collect::<Vec<_>>())
+/// Whether the text is a part of another document that can also be read alone.
+fn is_subfile(text: &str) -> bool {
+    let class = text.split_once("\\documentclass").and_then(|(_, t)| t.split_once('{'));
+    class.is_some_and(|(_, c)| c.trim_start().starts_with("subfiles"))
 }
 
 impl Project {
@@ -187,8 +178,14 @@ impl Project {
         self.is_text(id) && matches!(&ext(self.path(id)).to_ascii_lowercase()[..], "tex" | "ltx" | "latex" | "txt" | "")
     }
 
+    /// Whether the file is LaTeX by its name.
     fn is_latex(&self, id: u16) -> bool {
-        self.is_source(id) && !matches!(&ext(self.path(id)).to_ascii_lowercase()[..], "txt" | "")
+        matches!(&ext(self.path(id)).to_ascii_lowercase()[..], "tex" | "ltx" | "latex")
+    }
+
+    /// LaTeX files that hold something else than text.
+    pub fn unreadable(&self) -> Vec<u16> {
+        self.ids().filter(|id| self.is_latex(*id) && !self.is_text(*id)).collect()
     }
 
     pub fn bytes(&self, id: u16) -> &[u8] {
@@ -250,12 +247,12 @@ impl Project {
         let mut found: Vec<(i32, u16)> = texts.iter().map(|t| (-score(t), t.0)).collect();
         found.sort_unstable();
         let main = found.first().filter(|f| f.0 < 500).ok_or(Error::NoDocument)?.1;
-        let whole: HashSet<u16> = texts.iter().filter(|t| t.1.contains("\\begin{document}")).map(|t| t.0).collect();
+        let whole = texts.iter().filter(|t| t.1.contains("\\begin{document}") && !is_subfile(&t.1));
+        let whole: HashSet<u16> = whole.map(|t| t.0).collect();
         let others = found.iter().map(|f| f.1).filter(|id| *id != main && self.is_latex(*id) && whole.contains(id));
         let documents = std::iter::once(main).chain(others).collect();
-        let cited = texts.iter().flat_map(|(_, t)| cited(t)).collect();
         let sources = found.iter().map(|f| f.1).filter(|id| self.is_latex(*id)).collect();
-        (self.documents, self.sources, self.cited) = (documents, sources, Rc::new(cited));
+        (self.documents, self.sources) = (documents, sources);
         Ok(())
     }
 }

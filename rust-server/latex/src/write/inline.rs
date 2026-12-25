@@ -395,7 +395,7 @@ impl Writer<'_> {
     /// What stands for a reference or citation that has no target.
     fn missing(&mut self, kind: &'static str, why: String, shown: &str, pos: Pos) -> String {
         self.now.notes.push((kind, why, pos));
-        format!("#unconverted({})", string(shown))
+        self.unconverted(shown)
     }
 
     fn cite(&mut self, keys: &[String], form: &str, notes: &[Vec<Inl>; 2], pos: Pos, next: Option<char>) -> String {
@@ -505,6 +505,7 @@ impl Writer<'_> {
 
     pub(super) fn image(&mut self, im: &Image, width: Option<&str>) -> String {
         if im.problem.is_some() {
+            self.now.uses.insert("unconverted");
             return format!("unconverted({})", string(&format!("Image: {}", im.path)));
         }
         let mut s = format!("image({}", path(&im.path));
@@ -602,6 +603,7 @@ impl Writer<'_> {
                     // The brackets come with the number.
                     let inner = tag.trim().strip_prefix('(').and_then(|t| t.strip_suffix(')'));
                     let tag = inner.filter(|t| !t.contains(['(', ')'])).unwrap_or(tag.trim());
+                    self.now.uses.insert("tagged");
                     s = format!("#tagged[{tag}][{s}]");
                 }
             }
@@ -611,6 +613,7 @@ impl Writer<'_> {
     }
 
     fn unconverted(&mut self, src: &str) -> String {
+        self.now.uses.insert("unconverted");
         let src = src.trim();
         if !src.contains('\n') && src.len() < 200 {
             return format!("#unconverted({})", string(src));

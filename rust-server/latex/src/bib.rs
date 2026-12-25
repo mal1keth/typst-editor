@@ -164,7 +164,7 @@ impl Parser<'_> {
             return Vec::new();
         }
         // Only what is cited is kept: a shared bibliography has tens of thousands of entries.
-        let mut found = std::mem::take(&mut self.bib_own);
+        let mut found = self.bib_own.clone();
         let mut keys = HashSet::new();
         found.retain(|e| keys.insert(e.key.clone()));
         let mut wanted: HashSet<String> = cited.iter().map(|k| k.to_lowercase()).collect();

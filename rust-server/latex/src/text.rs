@@ -538,16 +538,22 @@ impl<'a> Parser<'a> {
                 });
             }
         }
-        let files = std::mem::take(&mut self.bib_files);
+        let mut files = self.bib_files.clone();
         let mut cited = std::mem::take(&mut self.cited);
+        let mut more_bib = Vec::new();
         let bib = match self.bib.take() {
-            Some(bib) => bib,
-            None if !self.listed.is_empty() => Rc::default(),
-            None => {
-                // The rest of the upload shares the entries.
-                cited.extend(self.x.project.cited.iter().cloned());
-                self.bibliography(&files, &cited, self.cite_all).into()
+            Some(bib) => {
+                if !bib.is_empty() {
+                    bib.iter().for_each(|e| _ = cited.remove(&e.key));
+                    files.retain(|f| self.x.project.find(f, &["bib", "bbl"]).is_some());
+                    if !cited.is_empty() {
+                        more_bib = self.bibliography(&files, &cited, false);
+                    }
+                }
+                bib
             }
+            None if !self.listed.is_empty() => Rc::default(),
+            None => self.bibliography(&files, &cited, self.cite_all).into(),
         };
         self.bib = Some(bib.clone());
         let mut pictures: Vec<u16> = std::mem::take(&mut self.images).into_keys().collect();
@@ -566,6 +572,7 @@ impl<'a> Parser<'a> {
             theorems,
             report: std::mem::take(&mut self.x.report),
             bib,
+            more_bib,
             listed: self.listed.clone(),
             main,
             inside,

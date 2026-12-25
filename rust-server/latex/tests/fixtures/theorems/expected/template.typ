@@ -130,7 +130,7 @@
 }
 
 // The document's operators and statements.
+#let theorem = theorem-like("Theorem", numbering: in-section)
 #let definition = theorem-like("Definition", kind: "theorem-definition", upright: true)
 #let lemma = theorem-like("Lemma", numbering: in-section)
 #let note = theorem-like("Note", numbering: none, upright: true)
-#let theorem = theorem-like("Theorem", numbering: in-section)
