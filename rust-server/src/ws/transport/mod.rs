@@ -357,7 +357,6 @@ mod tests {
         // A masked 70 KiB frame: 70 KiB of payload, 8 bytes of length and 4 of mask, 2 of header.
         assert_eq!(counters.read(), 70 * 1024 + 14);
         assert_eq!(counters.partial(), 0);
-        // SWARM-PATCH(R6-S): `WsSocket` sinks `Outbound` now (D-121.4's shared sync).
         server.send(sink::Outbound::Msg(axum::extract::ws::Message::Text("hi".into()))).await.unwrap();
         assert_eq!(client.next().await.unwrap().unwrap(), TsMessage::text("hi"));
         assert_eq!(counters.written(), 4);

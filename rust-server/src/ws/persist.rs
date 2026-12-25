@@ -509,8 +509,7 @@ mod tests {
 
     fn setup(provider: &str) -> (tempfile::TempDir, AppState) {
         let dir = tempfile::tempdir().unwrap();
-        let data = dir.path().to_string_lossy().into_owned();
-        let st = AppState::new(Config::from_lookup(move |k| (k == "DATA_DIR").then(|| data.clone())).unwrap()).unwrap();
+        let st = crate::state::tests::test_state(dir.path());
         let prov = provider.to_owned();
         st.db
             .call_blocking(move |c| {
@@ -596,8 +595,8 @@ mod tests {
     async fn account_quota_on_saves() {
         let (dir, st) = setup("local");
         let mut d = deps(&st);
-        // SWARM-PATCH(EF2): D-444 costs a text save twice plus a block for a new file, and a save is never
-        // refused by the disk guard; the numbers and the last expectation follow that (EF3 owns this test).
+        // D-444 costs a text save twice plus a block for a new file, and a save is never
+        // refused by the disk guard; the numbers and the last expectation follow that.
         d.storage = st.storage.clone().with_quota(crate::quota::Quota::new(20_000, 0, 0, dir.path()));
         assert_eq!(run(&d, job("a.typ", "x".repeat(3000), false)).await, PersistResult::Written);
         assert_eq!(run(&d, job("b.typ", "y".repeat(8000), false)).await, PersistResult::OverQuota);

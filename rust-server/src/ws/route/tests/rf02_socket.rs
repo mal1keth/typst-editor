@@ -45,14 +45,12 @@ async fn rf02_dot_segment_alias_is_the_same_document() {
     assert_eq!(w.disk(), None, "the file stays deleted");
 
     // prepare maps aliases to one canonical path; ".." is still refused.
-    let mut headers = HeaderMap::new();
-    headers.insert(COOKIE, format!("token={}", jwt(&w.state, "owner")).parse().unwrap());
     for (raw, want) in [("%2E/main.typ", "main.typ"), ("main.typ/", "main.typ"), ("a//b.typ", "a/b.typ"), ("./a/./b.typ", "a/b.typ")] {
-        let d = prepare(&w.state, &format!("/ws/yjs/{PROJECT}/{raw}"), Some("v=2"), &headers, None).await.unwrap();
+        let d = decide(&w.state, &format!("/ws/yjs/{PROJECT}/{raw}"), V2, Some("owner")).await.unwrap();
         assert_eq!(d.file_path, want, "{raw}");
     }
     for raw in ["a/../b", "a/..%2Fb", "%2E%2E/main.typ"] {
-        let d = prepare(&w.state, &format!("/ws/yjs/{PROJECT}/{raw}"), Some("v=2"), &headers, None).await;
+        let d = decide(&w.state, &format!("/ws/yjs/{PROJECT}/{raw}"), V2, Some("owner")).await;
         assert_eq!(d.map(|_| ()), Err((CLOSE_POLICY, UNAUTHORIZED)), "{raw}");
     }
 }
@@ -142,49 +140,21 @@ pub(super) fn holding_actor(spawn: ActorSpawn, mode: Mode, seen: Arc<Seen>) {
 }
 
 pub(super) async fn fake(test_limits: &str, mode: Mode) -> Fake {
-    let dir = tempfile::tempdir().unwrap();
-    let data = dir.path().to_string_lossy().into_owned();
-    let limits = test_limits.to_owned();
-    let config = crate::config::Config::from_lookup(move |k| match k {
-        "DATA_DIR" => Some(data.clone()),
-        "YJS_TEST_LIMITS" => Some(limits.clone()),
-        _ => None,
-    })
-    .unwrap();
-    let state = AppState::new(config).unwrap();
-    seed(&state).await;
-    let root = state.storage.projects_dir().join(PROJECT);
-    std::fs::create_dir_all(&root).unwrap();
-    std::fs::write(root.join("main.typ"), "hello").unwrap();
-    std::fs::write(root.join("other.typ"), "other").unwrap();
-    let deps = CollabDeps {
-        config: state.config.clone(),
-        db: state.db.clone(),
-        storage: state.storage.clone(),
-        thumbnails: state.thumbnails.clone(),
-        locks: state.project_locks.clone(),
-        shutdown: state.shutdown.clone(),
-        pool: None,
-    };
+    let (dir, state) = limited_state(5_000, test_limits).await;
+    std::fs::write(state.storage.projects_dir().join(PROJECT).join("other.typ"), "other").unwrap();
     let seen: Arc<Seen> = Arc::default();
     let s = seen.clone();
-    let collab = Collab::with_spawner(deps, Arc::new(move |spawn: ActorSpawn| holding_actor(spawn, mode, s.clone())));
+    let collab = Collab::with_spawner(collab_deps(&state), Arc::new(move |spawn: ActorSpawn| holding_actor(spawn, mode, s.clone())));
     Fake { _dir: dir, state, collab, seen }
 }
 
 impl Fake {
     pub(super) async fn open(&self, file: &str, user: &str) -> Client {
-        let mut headers = HeaderMap::new();
-        headers.insert(COOKIE, format!("token={}", jwt(&self.state, user)).parse().unwrap());
-        let d = prepare(&self.state, &format!("/ws/yjs/{PROJECT}/{file}"), Some(V2), &headers, None).await;
-        start(&self.collab, d)
+        self.open_with(V2, file, user).await
     }
-    /// Like `open`, speaking v3.
-    pub(super) async fn open_v3(&self, file: &str, user: &str) -> Client {
-        let mut headers = HeaderMap::new();
-        headers.insert(COOKIE, format!("token={}", jwt(&self.state, user)).parse().unwrap());
-        let d = prepare(&self.state, &format!("/ws/yjs/{PROJECT}/{file}"), Some("v=3"), &headers, None).await;
-        start(&self.collab, d)
+    /// Like `open`, with the raw `query`.
+    pub(super) async fn open_with(&self, query: &str, file: &str, user: &str) -> Client {
+        start(&self.collab, decide(&self.state, &format!("/ws/yjs/{PROJECT}/{file}"), query, Some(user)).await)
     }
     /// Opens `file` and reads its sync and presence.
     pub(super) async fn attached(&self, file: &str, user: &str) -> Client {
@@ -211,11 +181,16 @@ impl Fake {
     }
 }
 
-/// A frame of exactly 600 bytes (over `FRAME_MIN_PERMITS`, so it takes its length).
-pub(super) fn frame600() -> String {
-    let f = format!(r#"{{"type":"x","p":"{}"}}"#, "a".repeat(600 - 19));
-    assert_eq!(f.len(), 600);
+/// A JSON frame of exactly `len` bytes.
+pub(super) fn frame_of(len: usize) -> String {
+    let f = format!(r#"{{"type":"x","p":"{}"}}"#, "a".repeat(len - 19));
+    assert_eq!(f.len(), len);
     f
+}
+
+/// Over `FRAME_MIN_PERMITS`, so it takes its length.
+fn frame600() -> String {
+    frame_of(600)
 }
 
 /// D-071.1: with `limits`, sockets `a` and `b` (on `files`) send `per` frames each; three are

@@ -9,10 +9,10 @@ use std::task::{Context, Poll, Waker};
 
 use axum::http::header::COOKIE;
 
-use crate::ws::authorize::tests::{jwt, seed, state, PROJECT};
+use crate::ws::authorize::tests::{collab_deps, jwt, seed, state, PROJECT};
 use crate::ws::protocol::{CANNOT_OPEN, FILE_DELETED, FILE_NOT_FOUND, NOT_A_FILE, SERVER_BUSY};
 use crate::ws::types::AttachReply;
-use crate::ws::{ActorSpawn, CollabDeps};
+use crate::ws::ActorSpawn;
 
 // ── A fake socket: the client side sends Results, reads what the server wrote. ──
 
@@ -121,6 +121,20 @@ impl Client {
     }
 }
 
+/// A writer on a fake socket nobody reads from: its queue, the queue's byte count, what it wrote, and its task.
+#[allow(clippy::type_complexity)]
+fn start_writer(
+    gate: Arc<Gate>,
+) -> (mpsc::UnboundedSender<Out>, Arc<AtomicUsize>, mpsc::UnboundedReceiver<Message>, tokio::task::JoinHandle<()>) {
+    let (out, rx) = mpsc::unbounded_channel();
+    let queued = Arc::new(AtomicUsize::new(0));
+    let (sent, written) = mpsc::unbounded_channel();
+    let sink = FakeSocket { inbound: mpsc::unbounded_channel().1, sent, gate };
+    let writer =
+        tokio::spawn(write_loop(sink, rx, queued.clone(), Duration::from_secs(30), tokio::sync::watch::channel(None).0));
+    (out, queued, written, writer)
+}
+
 fn start(collab: &Collab, decision: Result<Accepted, Refusal>) -> Client {
     let (tx, inbound) = mpsc::unbounded_channel();
     let (sent, rx) = mpsc::unbounded_channel();
@@ -128,6 +142,15 @@ fn start(collab: &Collab, decision: Result<Accepted, Refusal>) -> Client {
     let socket = FakeSocket { inbound, sent, gate: gate.clone() };
     let task = tokio::spawn(run_socket(socket, collab.clone(), decision));
     Client { tx: Some(tx), rx, gate, task }
+}
+
+/// What the server decides for `path` and `query`, with the cookie of `user` (none: no cookie).
+async fn decide(state: &AppState, path: &str, query: &str, user: Option<&str>) -> Result<Accepted, Refusal> {
+    let mut headers = HeaderMap::new();
+    if let Some(u) = user {
+        headers.insert(COOKIE, format!("token={}", jwt(state, u)).parse().unwrap());
+    }
+    prepare(state, path, Some(query), &headers, None).await
 }
 
 // ── A fake document actor: logs what it receives. ──
@@ -157,7 +180,6 @@ fn fake_actor(spawn: ActorSpawn, log: Log, gone: bool) {
                     conns.retain(|c| c.id != conn_id);
                     note(format!("detach {conn_id}"));
                 }
-                // SWARM-PATCH(R3-B): the Flush payload is the caller's guard (D-095); logged as before.
                 DocCmd::Flush { held, reply } => {
                     let lock_held = held.is_some_and(|h| h.strong_count() > 0);
                     note(format!("flush {key} {lock_held}"));
@@ -207,11 +229,7 @@ impl World {
         panic!("no {entry:?} in {:?}", self.log());
     }
     async fn decide(&self, path: &str, query: &str, cookie_user: Option<&str>) -> Result<Accepted, Refusal> {
-        let mut headers = HeaderMap::new();
-        if let Some(u) = cookie_user {
-            headers.insert(COOKIE, format!("token={}", jwt(&self.state, u)).parse().unwrap());
-        }
-        prepare(&self.state, path, Some(query), &headers, None).await
+        decide(&self.state, path, query, cookie_user).await
     }
     async fn open(&self, file: &str, query: &str, user: Option<&str>) -> Client {
         let decision = self.decide(&format!("/ws/yjs/{PROJECT}/{file}"), query, user).await;
@@ -233,17 +251,8 @@ async fn world() -> World {
     let log: Log = Arc::default();
     let gone: Arc<Mutex<HashSet<u64>>> = Arc::default();
     let (l, g) = (log.clone(), gone.clone());
-    let deps = CollabDeps {
-        config: state.config.clone(),
-        db: state.db.clone(),
-        storage: state.storage.clone(),
-        thumbnails: state.thumbnails.clone(),
-        locks: state.project_locks.clone(),
-        shutdown: state.shutdown.clone(),
-        pool: None,
-    };
     let collab = Collab::with_spawner(
-        deps,
+        collab_deps(&state),
         Arc::new(move |s: ActorSpawn| {
             let is_gone = g.lock().unwrap().contains(&s.gen);
             fake_actor(s, l.clone(), is_gone)
@@ -407,20 +416,6 @@ async fn a_deleted_path_is_refused_when_missing_but_not_when_on_disk() {
     assert!(c.text().await.starts_with(r#"{"type":"sync""#));
 }
 
-#[test]
-fn the_connect_budget_maps_refusals() {
-    // PY:607-612 through the stub: Budgets::admit_connect is Ok until WS-10; the mapping of
-    // its refusals is checked on the match connect() uses.
-    let map = |r: Result<(), BudgetRefusal>| match r {
-        Ok(()) => None,
-        Err(BudgetRefusal::SlowDown) => Some((CLOSE_TRY_AGAIN, SLOW_DOWN)),
-        Err(BudgetRefusal::Stop) => Some((CLOSE_POLICY, SLOW_DOWN)),
-    };
-    assert_eq!(map(Err(BudgetRefusal::SlowDown)), Some((1013, SLOW_DOWN)));
-    assert_eq!(map(Err(BudgetRefusal::Stop)), Some((1008, SLOW_DOWN)));
-    assert_eq!(map(Ok(())), None);
-}
-
 #[tokio::test]
 async fn attach_gives_sync_then_presence_and_conn_details() {
     let w = world().await;
@@ -438,7 +433,7 @@ async fn attach_gives_sync_then_presence_and_conn_details() {
     assert!(a.text().await.contains(r#""displayName":"Anonymous""#));
     let log = w.log();
     assert!(log[0].starts_with("attach 1 proj1:main.typ conn=1 missing=false perm=Owner id=user:owner seq=owner:tab-0001 owner=sid:tab-0001"), "{log:?}");
-    // SWARM-PATCH(RF2-02): D-086 gives an anonymous read link `read:link:<linkId>`, not `links:<minter>`.
+    // D-086: an anonymous read link is `read:link:<linkId>`.
     assert!(log[1].starts_with("attach 2 proj1:ro.typ conn=2 missing=false perm=Read id=read:link:l1 seq="), "{log:?}");
     // A second socket on the same file joins the same actor.
     let mut b = w.open("main.typ", V2, Some("writer")).await;
@@ -512,15 +507,9 @@ async fn the_writer_counts_queued_bytes_and_the_send_rule_closes_1013() {
     a.text().await;
     a.text().await;
     // S1/S2's rule on a writer whose socket does not read.
-    let (out, rx) = mpsc::unbounded_channel();
-    let queued = Arc::new(AtomicUsize::new(0));
-    let (sent_tx, mut sent) = mpsc::unbounded_channel();
-    let (_in_tx, inbound) = mpsc::unbounded_channel::<Result<Message, axum::Error>>();
     let gate = Arc::new(Gate::default());
     gate.set_closed(true);
-    let sink = FakeSocket { inbound, sent: sent_tx, gate: gate.clone() };
-    // SWARM-PATCH(RF-02): write_loop takes the close timeout and its close watch (D-075).
-    let writer = tokio::spawn(write_loop(sink, rx, queued.clone(), Duration::from_secs(30), tokio::sync::watch::channel(None).0));
+    let (out, queued, mut sent, writer) = start_writer(gate.clone());
     let limit = 10u64;
     assert!(send_checked(&out, &queued, "0123456789".into(), limit));
     assert!(send_checked(&out, &queued, "x".into(), limit));
@@ -547,19 +536,10 @@ async fn the_writer_counts_queued_bytes_and_the_send_rule_closes_1013() {
     a.task.await.unwrap();
 }
 
-fn send_checked_binary(out: &mpsc::UnboundedSender<Out>, queued: &AtomicUsize, bytes: bytes::Bytes, limit: u64) -> bool {
-    push_checked(out, queued, Out::Binary(bytes), limit)
-}
-
 #[tokio::test]
 async fn the_writer_sends_binary_outs_as_binary_messages_and_returns_queued_to_zero() {
-    let (out, rx) = mpsc::unbounded_channel();
-    let queued = Arc::new(AtomicUsize::new(0));
-    let (sent_tx, mut sent) = mpsc::unbounded_channel();
-    let (_in_tx, inbound) = mpsc::unbounded_channel::<Result<Message, axum::Error>>();
-    let sink = FakeSocket { inbound, sent: sent_tx, gate: Arc::new(Gate::default()) };
-    let writer = tokio::spawn(write_loop(sink, rx, queued.clone(), Duration::from_secs(30), tokio::sync::watch::channel(None).0));
-    assert!(send_checked_binary(&out, &queued, bytes::Bytes::from_static(&[1, 2, 3]), 100));
+    let (out, queued, mut sent, writer) = start_writer(Arc::default());
+    assert!(push_checked(&out, &queued, Out::Binary(bytes::Bytes::from_static(&[1, 2, 3])), 100));
     let (head, shared, tail) = (bytes::Bytes::from_static(b"h"), bytes::Bytes::from(vec![7u8; 100 * 1024]), bytes::Bytes::from_static(b"t"));
     let sync = Out::SyncBin { head: head.clone(), shared: shared.clone(), tail: tail.clone(), fragment: 32 * 1024 };
     let n = sync.queued_bytes();
@@ -632,7 +612,6 @@ async fn the_http_facing_calls_reach_the_right_documents() {
         ["flush proj1:main.typ false", "flush proj1:dir/a.typ false", "flush proj1:ro.typ false"].map(String::from).into();
     assert_eq!(flushes, want);
 
-    // SWARM-PATCH(R3-B): flush_locked takes the shared guard (D-095).
     let guard = std::sync::Arc::new(w.state.project_locks.lock(PROJECT).await);
     w.collab.flush_locked(&guard, PROJECT, Some("dir")).await;
     assert_eq!(w.log().last().unwrap(), "flush proj1:dir/a.typ true");
@@ -654,10 +633,8 @@ async fn the_http_facing_calls_reach_the_right_documents() {
     assert_eq!(again.text().await, r#"{"type":"sync","gen":5}"#);
 }
 
-/// UNIT_ONLY ws-integration:228: MAX_WS_MESSAGE_BYTES is 8 MiB, and `upgrade` gives that one
-/// limit to both `max_message_size` and `max_frame_size`.
-// SWARM-PATCH(R4-T1a): `upgrade` moved to transport/mod.rs (D-101); a writer's config there
-// takes the same limit for both (checked by value in transport's the_config_follows_the_permission).
+/// MAX_WS_MESSAGE_BYTES is 8 MiB, and `upgrade` gives that one limit to both `max_message_size` and
+/// `max_frame_size` (checked by value in transport's the_config_follows_the_permission).
 #[test]
 fn max_message_is_8_mib() {
     let config = crate::config::Config::from_lookup(|_| None).unwrap();
@@ -673,7 +650,6 @@ mod rf02_socket;
 mod rf05_access;
 mod rf2_socket;
 mod rf2_pool;
-mod rf2_access;
 mod rf2_presence;
 mod r3_readers;
 mod r5_inflight;

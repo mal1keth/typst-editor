@@ -7,7 +7,6 @@ use serde_json::Value;
 use yrs::updates::encoder::Encode;
 
 use super::*;
-use crate::config::Config;
 use crate::state::AppState;
 use crate::ws::persist::text_hash;
 use crate::ws::protocol::bytes_json;
@@ -39,35 +38,43 @@ struct World {
     reg: Arc<Reg>,
 }
 
-fn world() -> World {
+/// `project`, owned by the account `u` (with a second account `v`) or by the guest `g`, holding `files`.
+fn world_at(project: &str, guest_owner: bool, files: &[(&str, &[u8])]) -> World {
+    logs::install();
     let dir = tempfile::tempdir().unwrap();
-    let data = dir.path().to_string_lossy().into_owned();
-    let st = AppState::new(Config::from_lookup(move |k| (k == "DATA_DIR").then(|| data.clone())).unwrap()).unwrap();
+    let st = crate::state::tests::test_state(dir.path());
+    let (p, owner) = (project.to_owned(), if guest_owner { "g" } else { "u" });
     st.db
-        .call_blocking(|c| {
-            c.execute(
-                "INSERT INTO users (id, auth_provider, auth_provider_id, display_name) VALUES ('u', 'github', 'u', 'U')",
-                [],
-            )?;
-            c.execute(
-                "INSERT INTO users (id, auth_provider, auth_provider_id, display_name) VALUES ('v', 'github', 'v', 'V')",
-                [],
-            )?;
-            c.execute("INSERT INTO projects (id, name, owner_id) VALUES ('p', 'P', 'u')", [])?;
+        .call_blocking(move |c| {
+            for (id, provider) in [("u", "github"), ("v", "github"), ("g", "guest")] {
+                c.execute(
+                    "INSERT INTO users (id, auth_provider, auth_provider_id, display_name) VALUES (?1, ?2, ?1, upper(?1))",
+                    [id, provider],
+                )?;
+            }
+            c.execute("INSERT INTO projects (id, name, owner_id) VALUES (?1, 'P', ?2)", [p.as_str(), owner])?;
             Ok(())
         })
         .unwrap();
-    st.storage.ensure_project_dir("p").unwrap();
-    st.storage.write_file("p", "main.typ", b"Hello").unwrap();
+    st.storage.ensure_project_dir(project).unwrap();
+    for (f, content) in files {
+        st.storage.write_file(project, f, content).unwrap();
+    }
     let reg = Arc::new(Reg { released: Mutex::default(), resets: Mutex::default(), window: Duration::from_secs(10) });
     World { _dir: dir, st, reg }
 }
 
-fn spawn_doc(w: &World, gen: u64, save_ms: u64, gc_ms: u64, limits: &str) -> mpsc::UnboundedSender<DocCmd> {
+fn world() -> World {
+    world_at("p", false, &[("main.typ", b"Hello")])
+}
+
+type Tx = mpsc::UnboundedSender<DocCmd>;
+
+/// What an actor runs with: budgets and a memory ledger of its own, no apply processes.
+fn deps(w: &World, save_ms: u64, gc_ms: u64, limits: &str) -> DocDeps {
     let mut l = Limits::from_config(&w.st.config);
     l.apply_overrides(limits);
-    let (tx, rx) = mpsc::unbounded_channel();
-    let deps = DocDeps {
+    DocDeps {
         save_debounce: Duration::from_millis(save_ms),
         gc_delay: Duration::from_millis(gc_ms),
         budgets: Budgets::new(&l),
@@ -83,8 +90,23 @@ fn spawn_doc(w: &World, gen: u64, save_ms: u64, gc_ms: u64, limits: &str) -> mps
         ledger: MemoryLedger::new(1 << 30),
         pool: None,
         handle: Handle::current(),
-    };
-    start("p:main.typ".into(), "p".into(), "main.typ".into(), gen, rx, deps, w.reg.clone()).unwrap();
+    }
+}
+
+/// Starts the actor of `p:main.typ`.
+fn start_main(gen: u64, deps: DocDeps, reg: Arc<dyn DocRegistry>) -> Tx {
+    let (tx, rx) = mpsc::unbounded_channel();
+    start("p:main.typ".into(), "p".into(), "main.typ".into(), gen, rx, deps, reg).unwrap();
+    tx
+}
+
+fn spawn_doc(w: &World, gen: u64, save_ms: u64, gc_ms: u64, limits: &str) -> Tx {
+    start_main(gen, deps(w, save_ms, gc_ms, limits), w.reg.clone())
+}
+
+fn spawn_at(w: &World, project: &str, file: &str, save_ms: u64, limits: &str) -> Tx {
+    let (tx, rx) = mpsc::unbounded_channel();
+    start(doc_key(project, file), project.into(), file.into(), 1, rx, deps(w, save_ms, 60_000, limits), w.reg.clone()).unwrap();
     tx
 }
 
@@ -94,36 +116,104 @@ struct Sock {
     seen: Vec<Out>,
 }
 
-async fn attach(tx: &mpsc::UnboundedSender<DocCmd>, id: u64, user: Option<&str>, perm: Permission) -> Sock {
+async fn attach(tx: &Tx, id: u64, user: Option<&str>, perm: Permission) -> Sock {
     attach_wire(tx, id, user, perm, crate::ws::wire::Wire::V2, None).await
 }
 
 async fn attach_wire(
-    tx: &mpsc::UnboundedSender<DocCmd>,
+    tx: &Tx,
     id: u64,
     user: Option<&str>,
     perm: Permission,
     wire: crate::ws::wire::Wire,
     resume: Option<crate::ws::wire::Resume>,
 ) -> Sock {
+    let (conn, rx) = conn(id, user, perm);
+    attach_conn(tx, ConnInit { wire, resume, ..conn }, rx).await
+}
+
+/// A v2 connection for `Attach`, and the receiver of what the actor sends it.
+fn conn(id: u64, user: Option<&str>, permission: Permission) -> (ConnInit, mpsc::UnboundedReceiver<Out>) {
     let (out, rx) = mpsc::unbounded_channel();
     let conn = ConnInit {
         id,
         out,
         queued: Arc::new(AtomicUsize::new(0)),
-        permission: perm,
+        permission,
         user: user.map(|u| WsUser { user_id: u.into(), display_name: u.into(), avatar_url: None }),
         identity: format!("user:{}", user.unwrap_or("x")),
         seq_key: format!("{}:session{id:04}", user.unwrap_or("anon")),
         owner_sid: format!("sid:session{id:04}"),
         revoke: Default::default(),
-        wire,
-        resume,
+        wire: crate::ws::wire::Wire::V2,
+        resume: None,
     };
+    (conn, rx)
+}
+
+async fn attach_reply(tx: &Tx, conn: ConnInit) -> AttachReply {
     let (reply, r) = oneshot::channel();
     tx.send(DocCmd::Attach { conn, missing: false, reply }).unwrap();
-    assert_eq!(r.await.unwrap(), AttachReply::Attached);
+    r.await.unwrap()
+}
+
+async fn attach_conn(tx: &Tx, conn: ConnInit, rx: mpsc::UnboundedReceiver<Out>) -> Sock {
+    let id = conn.id;
+    assert_eq!(attach_reply(tx, conn).await, AttachReply::Attached);
     Sock { id, rx, seen: Vec::new() }
+}
+
+/// A socket of `identity` whose session is `seq_key`.
+async fn attach_as(tx: &Tx, id: u64, identity: &str, seq_key: &str, perm: Permission) -> Sock {
+    let (conn, rx) = conn(id, None, perm);
+    let conn =
+        ConnInit { identity: identity.into(), seq_key: seq_key.into(), owner_sid: format!("sid:{seq_key}"), ..conn };
+    attach_conn(tx, conn, rx).await
+}
+
+/// A writer's tab: its socket, the sync it was sent, and its copy of the document.
+struct Tab {
+    sock: Sock,
+    sync: Value,
+    d: Doc,
+    t: TextRef,
+}
+
+impl std::ops::Deref for Tab {
+    type Target = Sock;
+    fn deref(&self) -> &Sock {
+        &self.sock
+    }
+}
+
+impl std::ops::DerefMut for Tab {
+    fn deref_mut(&mut self) -> &mut Sock {
+        &mut self.sock
+    }
+}
+
+/// Attaches a writer, whose copy has the yrs client id `client_id`.
+async fn open(tx: &Tx, id: u64, user: &str, client_id: u64) -> Tab {
+    Tab::of(attach(tx, id, Some(user), Permission::Write).await, client_id).await
+}
+
+impl Tab {
+    async fn of(mut sock: Sock, client_id: u64) -> Tab {
+        let sync = sock.next_of("sync").await.unwrap();
+        let (d, t) = client(&sync, client_id);
+        Tab { sock, sync, d, t }
+    }
+    /// Types `s` at `at` and sends the whole state, as v2 does.
+    fn edit(&self, tx: &Tx, at: u32, s: &str, seq: u32) {
+        self.t.insert(&mut self.d.transact_mut(), at, s);
+        self.send_state(tx, seq);
+    }
+    fn send_state(&self, tx: &Tx, seq: u32) {
+        send(tx, self, frame(&whole(&self.d), Some(seq), None, None));
+    }
+    fn text(&self) -> String {
+        text(&self.d, &self.t)
+    }
 }
 
 impl Sock {
@@ -138,7 +228,7 @@ impl Sock {
             match self.next().await {
                 Out::Close(c, r) => return Err((c, r)),
                 Out::Binary(_) => {}
-                // SWARM-PATCH(C4): a v3 connect sync is `Out::SyncBin` now; shown as the v2 sync JSON
+                // A v3 connect sync, shown as the v2 sync JSON
                 // (header fields, `type`, `data`) so v3 tests read it like a v2 sync.
                 Out::SyncBin { head, shared, .. } => {
                     let hlen = u32::from_be_bytes(head[1..5].try_into().unwrap()) as usize;
@@ -149,8 +239,6 @@ impl Sock {
                         return Ok(v);
                     }
                 }
-                // SWARM-PATCH(R3-C1): C7's ack is `Out::Saved` now (D-096), a text on the wire.
-                // SWARM-PATCH(R6-S): the connect sync is `Out::Sync` (D-121.4), one text on the wire.
                 o @ (Out::Text(_) | Out::Saved(_) | Out::Applied(_) | Out::Sync { .. }) => {
                     let t = match o {
                         Out::Text(t) | Out::Saved(t) | Out::Applied(t) => t.to_string(),
@@ -177,7 +265,7 @@ fn data(v: &Value) -> Vec<u8> {
 /// A yrs client that synced `sync`.
 fn client(sync: &Value, id: u64) -> (Doc, TextRef) {
     let (d, t) = new_doc(id);
-    d.transact_mut().apply_update(Update::decode_v1(&data(sync)).unwrap()).unwrap();
+    apply(&d, sync);
     (d, t)
 }
 
@@ -207,7 +295,7 @@ fn frame(update: &[u8], seq: Option<u32>, base: Option<&[u8]>, ref_: Option<&str
     s + "}"
 }
 
-fn send(tx: &mpsc::UnboundedSender<DocCmd>, s: &Sock, text: String) {
+fn send(tx: &Tx, s: &Sock, text: String) {
     tx.send(DocCmd::Frame { conn_id: s.id, text, permit: Default::default() }).unwrap();
 }
 
@@ -215,13 +303,13 @@ fn disk(w: &World) -> Option<String> {
     w.st.storage.read_text("p", "main.typ").unwrap()
 }
 
-async fn live_text(tx: &mpsc::UnboundedSender<DocCmd>) -> Option<String> {
+async fn live_text(tx: &Tx) -> Option<String> {
     let (reply, r) = oneshot::channel();
     tx.send(DocCmd::LiveText { reply }).unwrap();
     r.await.unwrap()
 }
 
-async fn shutdown(tx: &mpsc::UnboundedSender<DocCmd>) {
+async fn shutdown(tx: &Tx) {
     let (reply, r) = oneshot::channel();
     if tx.send(DocCmd::Shutdown { reply }).is_ok() {
         let _ = r.await;
@@ -242,28 +330,24 @@ async fn until(mut f: impl FnMut() -> bool) {
 async fn two_writers_converge() {
     let w = world();
     let tx = spawn_doc(&w, 1, 60_000, 60_000, "");
-    let mut a = attach(&tx, 1, Some("u"), Permission::Write).await;
-    let mut b = attach(&tx, 2, Some("v"), Permission::Write).await;
-    let sa = a.next_of("sync").await.unwrap();
-    let sb = b.next_of("sync").await.unwrap();
-    assert_eq!(sa["lineage"], sb["lineage"]);
-    assert_eq!(sa["diskHash"], text_hash("Hello"));
-    let (da, ta) = client(&sa, 11);
-    let (db, tb) = client(&sb, 12);
-    ta.insert(&mut da.transact_mut(), 0, "A");
-    tb.insert(&mut db.transact_mut(), 5, "B");
+    let mut a = open(&tx, 1, "u", 11).await;
+    let mut b = open(&tx, 2, "v", 12).await;
+    assert_eq!(a.sync["lineage"], b.sync["lineage"]);
+    assert_eq!(a.sync["diskHash"], text_hash("Hello"));
+    a.t.insert(&mut a.d.transact_mut(), 0, "A");
+    b.t.insert(&mut b.d.transact_mut(), 5, "B");
     // v2 frames carry the whole state.
-    send(&tx, &a, frame(&whole(&da), Some(1), None, None));
-    send(&tx, &b, frame(&whole(&db), Some(1), None, None));
+    a.send_state(&tx, 1);
+    b.send_state(&tx, 1);
     let ub = b.next_of("update").await.unwrap();
-    db.transact_mut().apply_update(Update::decode_v1(&data(&ub)).unwrap()).unwrap();
+    apply(&b.d, &ub);
     let ua = a.next_of("update").await.unwrap();
-    da.transact_mut().apply_update(Update::decode_v1(&data(&ua)).unwrap()).unwrap();
-    assert_eq!(text(&da, &ta), text(&db, &tb));
-    assert_eq!(live_text(&tx).await.as_deref(), Some(text(&da, &ta).as_str()));
-    assert_eq!(text(&da, &ta), "AHelloB");
+    apply(&a.d, &ua);
+    assert_eq!(a.text(), b.text());
+    assert_eq!(live_text(&tx).await.as_deref(), Some(a.text().as_str()));
+    assert_eq!(a.text(), "AHelloB");
     // A repeated full state relays nothing.
-    send(&tx, &a, frame(&whole(&da), None, None, None));
+    send(&tx, &a, frame(&whole(&a.d), None, None, None));
     // D-203: b's own `applied` (seq 1) is still queued; then nothing.
     b.next_of("applied").await.unwrap();
     assert!(b.quiet(150).await.is_none());
@@ -319,32 +403,28 @@ async fn restores_outside_the_window_are_served() {
 async fn based_restore_is_applied_relayed_and_labelled() {
     let w = world();
     let tx = spawn_doc(&w, 1, 60_000, 60_000, "");
-    let mut a = attach(&tx, 1, Some("u"), Permission::Write).await;
-    let mut b = attach(&tx, 2, Some("v"), Permission::Write).await;
-    let sa = a.next_of("sync").await.unwrap();
-    let sb = b.next_of("sync").await.unwrap();
+    let mut a = open(&tx, 1, "u", 21).await;
+    let mut b = open(&tx, 2, "v", 22).await;
     // With the ref of the text it last saw: an ordinary edit.
-    let (da, ta) = client(&sa, 21);
-    let base = sv(&da);
+    let base = sv(&a.d);
     {
-        let mut t = da.transact_mut();
-        ta.remove_range(&mut t, 0, 5);
-        ta.insert(&mut t, 0, "Restored");
+        let mut t = a.d.transact_mut();
+        a.t.remove_range(&mut t, 0, 5);
+        a.t.insert(&mut t, 0, "Restored");
     }
-    send(&tx, &a, frame(&whole(&da), Some(1), Some(&base), Some(&text_hash("Hello"))));
+    send(&tx, &a, frame(&whole(&a.d), Some(1), Some(&base), Some(&text_hash("Hello"))));
     let u = b.next_of("update").await.unwrap();
-    let (db, tb) = client(&sb, 22);
-    db.transact_mut().apply_update(Update::decode_v1(&data(&u)).unwrap()).unwrap();
-    assert_eq!(text(&db, &tb), "Restored");
+    apply(&b.d, &u);
+    assert_eq!(b.text(), "Restored");
     assert_eq!(a.next_of("restored").await.unwrap()["replaced"], false);
     // Without a ref, over text it did not see: replaced.
-    let base = sv(&db);
+    let base = sv(&b.d);
     {
-        let mut t = db.transact_mut();
-        tb.remove_range(&mut t, 0, 8);
-        tb.insert(&mut t, 0, "Mine");
+        let mut t = b.d.transact_mut();
+        b.t.remove_range(&mut t, 0, 8);
+        b.t.insert(&mut t, 0, "Mine");
     }
-    send(&tx, &b, frame(&whole(&db), Some(1), Some(&base), None));
+    send(&tx, &b, frame(&whole(&b.d), Some(1), Some(&base), None));
     assert_eq!(b.next_of("restored").await.unwrap()["replaced"], true);
     assert_eq!(live_text(&tx).await.as_deref(), Some("Mine"));
     // History: the first restore (no unsaved part), then the second.
@@ -370,26 +450,23 @@ async fn save_debounce_and_ack_order() {
     let w = world();
     let debounce = Duration::from_secs(3);
     let tx = spawn_doc(&w, 1, 3_000, 60_000, "");
-    let mut a = attach(&tx, 1, Some("u"), Permission::Write).await;
-    let sa = a.next_of("sync").await.unwrap();
-    let (da, ta) = client(&sa, 31);
+    let mut a = open(&tx, 1, "u", 31).await;
     let first = Instant::now();
-    ta.insert(&mut da.transact_mut(), 5, "1");
-    send(&tx, &a, frame(&whole(&da), Some(1), None, None));
+    a.edit(&tx, 5, "1", 1);
     tokio::time::sleep(debounce / 2).await;
-    ta.insert(&mut da.transact_mut(), 6, "2");
+    a.t.insert(&mut a.d.transact_mut(), 6, "2");
     let second = Instant::now();
-    send(&tx, &a, frame(&whole(&da), Some(2), None, None));
+    a.send_state(&tx, 2);
     // One timer, armed by the first change and not restarted by the second (that save would come
     // `debounce` after it). Half the debounce is left on each side for a busy machine.
     let saved = a.next_of("saved").await.unwrap();
     assert!(first.elapsed() >= debounce && second.elapsed() < debounce, "{:?}, {:?}", first.elapsed(), second.elapsed());
     assert_eq!(saved["seq"], 2);
-    assert_eq!(saved["lineage"], sa["lineage"]);
+    assert_eq!(saved["lineage"], a.sync["lineage"]);
     assert_eq!(saved["diskHash"], text_hash("Hello12"));
     assert_eq!(disk(&w).as_deref(), Some("Hello12"));
     // A frame that changes nothing while clean is acknowledged at once (C7).
-    send(&tx, &a, frame(&whole(&da), Some(3), None, None));
+    a.send_state(&tx, 3);
     let saved = a.next_of("saved").await.unwrap();
     assert_eq!(saved["seq"], 3);
     assert_eq!(live_text(&tx).await, None);
@@ -403,16 +480,13 @@ async fn save_debounce_and_ack_order() {
 async fn unload_after_the_gc_delay_saves_and_releases() {
     let w = world();
     let tx = spawn_doc(&w, 7, 60_000, 150, "");
-    let mut a = attach(&tx, 1, Some("u"), Permission::Write).await;
-    let sa = a.next_of("sync").await.unwrap();
-    let (da, ta) = client(&sa, 41);
-    ta.insert(&mut da.transact_mut(), 0, "G");
-    send(&tx, &a, frame(&whole(&da), Some(1), None, None));
+    let a = open(&tx, 1, "u", 41).await;
+    a.edit(&tx, 0, "G", 1);
     until(|| disk(&w).as_deref() == Some("Hello") && !tx.is_closed()).await;
     // A new socket within the delay keeps the document.
     tx.send(DocCmd::Detach { conn_id: 1 }).unwrap();
     let mut b = attach(&tx, 2, Some("u"), Permission::Write).await;
-    assert_eq!(b.next_of("sync").await.unwrap()["lineage"], sa["lineage"]);
+    assert_eq!(b.next_of("sync").await.unwrap()["lineage"], a.sync["lineage"]);
     tokio::time::sleep(Duration::from_millis(250)).await;
     assert!(w.reg.released.lock().unwrap().is_empty());
     tx.send(DocCmd::Detach { conn_id: 2 }).unwrap();
@@ -425,11 +499,8 @@ async fn unload_after_the_gc_delay_saves_and_releases() {
 async fn shutdown_flushes_and_closes_1001() {
     let w = world();
     let tx = spawn_doc(&w, 1, 60_000, 60_000, "");
-    let mut a = attach(&tx, 1, Some("u"), Permission::Write).await;
-    let sa = a.next_of("sync").await.unwrap();
-    let (da, ta) = client(&sa, 51);
-    ta.insert(&mut da.transact_mut(), 5, "!");
-    send(&tx, &a, frame(&whole(&da), Some(1), None, None));
+    let mut a = open(&tx, 1, "u", 51).await;
+    a.edit(&tx, 5, "!", 1);
     assert_eq!(live_text(&tx).await.as_deref(), Some("Hello!"));
     shutdown(&tx).await;
     assert_eq!(disk(&w).as_deref(), Some("Hello!"));
@@ -444,22 +515,19 @@ async fn a_reset_gives_every_socket_a_new_lineage() {
     let w = world();
     // At most one new struct per frame: a frame of two text inserts is too costly (§3.5).
     let tx = spawn_doc(&w, 1, 60_000, 60_000, "max_new_structs=1");
-    let mut a = attach(&tx, 1, Some("u"), Permission::Write).await;
+    let mut a = open(&tx, 1, "u", 61).await;
     let mut b = attach(&tx, 2, Some("v"), Permission::Write).await;
-    let sa = a.next_of("sync").await.unwrap();
     b.next_of("sync").await.unwrap();
-    let (da, ta) = client(&sa, 61);
-    ta.insert(&mut da.transact_mut(), 5, " world");
-    send(&tx, &a, frame(&whole(&da), Some(1), None, None));
+    a.edit(&tx, 5, " world", 1);
     b.next_of("update").await.unwrap();
     // A frame that changes only the text but is refused as too costly: the first refusal in the
     // reset window resets the document (§3.5, PY:540-552).
     {
-        let mut txn = da.transact_mut();
-        ta.insert(&mut txn, 0, "x");
-        ta.insert(&mut txn, 12, "y");
+        let mut txn = a.d.transact_mut();
+        a.t.insert(&mut txn, 0, "x");
+        a.t.insert(&mut txn, 12, "y");
     }
-    send(&tx, &a, frame(&whole(&da), Some(2), None, None));
+    a.send_state(&tx, 2);
     let reset = Err((1013, proto::DOC_RESET.to_owned()));
     // D-133: the sender of the resetting frame gets its own reason.
     assert_eq!(a.next_of("never").await, Err((1013, proto::TOO_COSTLY_RESET.to_owned())));
@@ -468,13 +536,11 @@ async fn a_reset_gives_every_socket_a_new_lineage() {
     assert_eq!(disk(&w).as_deref(), Some("Hello world"));
     assert_eq!(*w.reg.released.lock().unwrap(), vec![("p:main.typ".to_owned(), 1)]);
     let tx2 = spawn_doc(&w, 2, 60_000, 60_000, "");
-    let mut a2 = attach(&tx2, 3, Some("u"), Permission::Write).await;
+    let a2 = open(&tx2, 3, "u", 63).await;
     let mut b2 = attach(&tx2, 4, Some("v"), Permission::Write).await;
-    let s2a = a2.next_of("sync").await.unwrap();
-    assert_eq!(s2a["lineage"], b2.next_of("sync").await.unwrap()["lineage"]);
-    assert_ne!(s2a["lineage"], sa["lineage"]);
-    let (d2, t2) = client(&s2a, 63);
-    assert_eq!(text(&d2, &t2), "Hello world");
+    assert_eq!(a2.sync["lineage"], b2.next_of("sync").await.unwrap()["lineage"]);
+    assert_ne!(a2.sync["lineage"], a.sync["lineage"]);
+    assert_eq!(a2.text(), "Hello world");
     shutdown(&tx2).await;
 }
 
@@ -482,24 +548,22 @@ async fn a_reset_gives_every_socket_a_new_lineage() {
 async fn incomplete_and_malformed_updates_close_1008() {
     let w = world();
     let tx = spawn_doc(&w, 1, 60_000, 60_000, "");
-    let mut a = attach(&tx, 1, Some("u"), Permission::Write).await;
+    let mut a = open(&tx, 1, "u", 71).await;
     let mut b = attach(&tx, 2, Some("u"), Permission::Write).await;
     let mut r = attach(&tx, 3, None, Permission::Read).await;
-    let sa = a.next_of("sync").await.unwrap();
     b.next_of("sync").await.unwrap();
     assert_eq!(r.next_of("sync").await.unwrap()["readOnly"], true);
-    let (da, ta) = client(&sa, 71);
-    ta.insert(&mut da.transact_mut(), 0, "a");
-    let first = sv(&da);
-    ta.insert(&mut da.transact_mut(), 1, "b");
-    let gap = da.transact().encode_state_as_update_v1(&StateVector::decode_v1(&first).unwrap());
+    a.t.insert(&mut a.d.transact_mut(), 0, "a");
+    let first = sv(&a.d);
+    a.t.insert(&mut a.d.transact_mut(), 1, "b");
+    let gap = a.d.transact().encode_state_as_update_v1(&StateVector::decode_v1(&first).unwrap());
     // A read-only socket's frames are dropped.
     send(&tx, &r, frame(&gap, Some(1), None, None));
     assert!(r.quiet(100).await.is_none());
     send(&tx, &a, frame(&gap, Some(1), None, None));
     assert_eq!(a.next_of("saved").await, Err((1008, proto::INCOMPLETE.to_owned())));
     // Its later frames are dropped.
-    send(&tx, &a, frame(&whole(&da), Some(2), None, None));
+    a.send_state(&tx, 2);
     assert!(b.quiet(100).await.is_none());
     send(&tx, &b, frame(&[1, 2, 3], Some(1), None, None));
     assert_eq!(b.next_of("saved").await, Err((1008, proto::MALFORMED.to_owned())));
@@ -511,11 +575,8 @@ async fn incomplete_and_malformed_updates_close_1008() {
 async fn discard_saves_nothing_and_closes_1008() {
     let w = world();
     let tx = spawn_doc(&w, 1, 60_000, 60_000, "");
-    let mut a = attach(&tx, 1, Some("u"), Permission::Write).await;
-    let sa = a.next_of("sync").await.unwrap();
-    let (da, ta) = client(&sa, 81);
-    ta.insert(&mut da.transact_mut(), 0, "D");
-    send(&tx, &a, frame(&whole(&da), Some(1), None, None));
+    let mut a = open(&tx, 1, "u", 81).await;
+    a.edit(&tx, 0, "D", 1);
     until(|| true).await;
     let (reply, r) = oneshot::channel();
     tx.send(DocCmd::Discard { reply }).unwrap();
@@ -530,12 +591,10 @@ async fn discard_saves_nothing_and_closes_1008() {
 async fn a_save_after_the_project_was_deleted_brings_nothing_back() {
     let w = world();
     let tx = spawn_doc(&w, 1, 50, 60_000, "");
-    let mut a = attach(&tx, 1, Some("u"), Permission::Write).await;
-    let (da, ta) = client(&a.next_of("sync").await.unwrap(), 82);
+    let mut a = open(&tx, 1, "u", 82).await;
     w.st.db.call_blocking(|c| Ok(c.execute("DELETE FROM projects WHERE id = 'p'", [])?)).unwrap();
     w.st.storage.delete_project_dir("p").unwrap();
-    ta.insert(&mut da.transact_mut(), 0, "D");
-    send(&tx, &a, frame(&whole(&da), Some(1), None, None));
+    a.edit(&tx, 0, "D", 1);
     assert_eq!(a.next_of("saved").await, Err((1008, proto::FILE_DELETED.to_owned())));
     until(|| tx.is_closed()).await;
     assert!(!w.st.storage.project_dir("p").unwrap().exists());
@@ -545,16 +604,12 @@ async fn a_save_after_the_project_was_deleted_brings_nothing_back() {
 async fn a_flush_under_the_callers_guard_writes_without_waiting() {
     let w = world();
     let tx = spawn_doc(&w, 1, 50, 60_000, "");
-    let mut a = attach(&tx, 1, Some("u"), Permission::Write).await;
-    let sa = a.next_of("sync").await.unwrap();
+    let mut a = open(&tx, 1, "u", 91).await;
     // The caller holds the guard: the debounced save waits for it and is cancelled by the flush.
     let guard = w.st.project_locks.lock("p").await;
-    let (da, ta) = client(&sa, 91);
-    ta.insert(&mut da.transact_mut(), 0, "F");
-    send(&tx, &a, frame(&whole(&da), Some(1), None, None));
+    a.edit(&tx, 0, "F", 1);
     tokio::time::sleep(Duration::from_millis(150)).await;
     let (reply, r) = oneshot::channel();
-    // SWARM-PATCH(R3-B): the Flush payload is the caller's guard (D-095).
     let guard = Arc::new(guard);
     tx.send(DocCmd::Flush { held: Some(Arc::downgrade(&guard)), reply }).unwrap();
     tokio::time::timeout(Duration::from_secs(5), r).await.expect("flush answered").unwrap();
@@ -564,7 +619,7 @@ async fn a_flush_under_the_callers_guard_writes_without_waiting() {
     shutdown(&tx).await;
 }
 
-// ── UNIT_ONLY rows (tests/parity/UNIT_ONLY.md, WS-08c) ─────────────
+// ── What the parity suite cannot reach ──
 
 /// Every WARN and ERROR event of the process, one formatted record each, so tests can check the
 /// log lines of actor threads and runtime workers alike (a thread-local subscriber sees neither).
@@ -603,59 +658,6 @@ mod logs {
     }
 }
 
-/// A world with a real user `u` and a guest `g`; `project` is owned by one of them and holds `files`.
-fn world_at(project: &str, guest_owner: bool, files: &[(&str, &[u8])]) -> World {
-    logs::install();
-    let dir = tempfile::tempdir().unwrap();
-    let data = dir.path().to_string_lossy().into_owned();
-    let st = AppState::new(Config::from_lookup(move |k| (k == "DATA_DIR").then(|| data.clone())).unwrap()).unwrap();
-    let (p, owner) = (project.to_owned(), if guest_owner { "g" } else { "u" });
-    st.db
-        .call_blocking(move |c| {
-            c.execute(
-                "INSERT INTO users (id, auth_provider, auth_provider_id, display_name) VALUES ('u', 'github', 'u', 'U')",
-                [],
-            )?;
-            c.execute(
-                "INSERT INTO users (id, auth_provider, auth_provider_id, display_name) VALUES ('g', 'guest', 'g', 'G')",
-                [],
-            )?;
-            c.execute("INSERT INTO projects (id, name, owner_id) VALUES (?1, 'P', ?2)", [p.as_str(), owner])?;
-            Ok(())
-        })
-        .unwrap();
-    st.storage.ensure_project_dir(project).unwrap();
-    for (f, content) in files {
-        st.storage.write_file(project, f, content).unwrap();
-    }
-    let reg = Arc::new(Reg { released: Mutex::default(), resets: Mutex::default(), window: Duration::from_secs(10) });
-    World { _dir: dir, st, reg }
-}
-
-fn spawn_at(w: &World, project: &str, file: &str, save_ms: u64) -> mpsc::UnboundedSender<DocCmd> {
-    let l = Limits::from_config(&w.st.config);
-    let (tx, rx) = mpsc::unbounded_channel();
-    let deps = DocDeps {
-        save_debounce: Duration::from_millis(save_ms),
-        gc_delay: Duration::from_secs(60),
-        budgets: Budgets::new(&l),
-        limits: l,
-        persist: PersistDeps {
-            db: w.st.db.clone(),
-            storage: w.st.storage.clone(),
-            locks: w.st.project_locks.clone(),
-            thumbnails: w.st.thumbnails.clone(),
-            shutdown: w.st.shutdown.clone(),
-        },
-        saved_seqs: Arc::new(Mutex::new(SavedSeqs::new(100))),
-        ledger: MemoryLedger::new(1 << 30),
-        pool: None,
-        handle: Handle::current(),
-    };
-    start(doc_key(project, file), project.into(), file.into(), 1, rx, deps, w.reg.clone()).unwrap();
-    tx
-}
-
 /// Makes every owner lookup fail (`users` disappears) or work again.
 fn break_owner_lookups(w: &World, broken: bool) {
     let sql = if broken { "ALTER TABLE users RENAME TO users_off" } else { "ALTER TABLE users_off RENAME TO users" };
@@ -671,18 +673,15 @@ fn filler() -> Vec<u8> {
     vec![b'x'; crate::guests::GUEST_MAX_PROJECT_BYTES as usize]
 }
 
-/// UNIT_ONLY ws-review:563 (Node's throw in a save): a failing step after the write is logged on
+/// A failing step after the write is logged on
 /// one line naming the path and project, nothing hangs, and the next edit is saved.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn panic_in_save_is_logged_once_and_next_edit_saves() {
     let w = world_at("pthrow", false, &[("main.typ", b"Hello")]);
-    let tx = spawn_at(&w, "pthrow", "main.typ", 100);
-    let mut a = attach(&tx, 1, Some("u"), Permission::Write).await;
-    let sa = a.next_of("sync").await.unwrap();
-    let (da, ta) = client(&sa, 41);
+    let tx = spawn_at(&w, "pthrow", "main.typ", 100, "");
+    let mut a = open(&tx, 1, "u", 41).await;
     super::save::tests_hook::fail_after_write("pthrow");
-    ta.insert(&mut da.transact_mut(), 0, "A");
-    send(&tx, &a, frame(&whole(&da), Some(1), None, None));
+    a.edit(&tx, 0, "A", 1);
     until(|| !logs::with("pthrow").is_empty()).await;
     assert_eq!(disk_at(&w, "pthrow", "main.typ").as_deref(), Some("AHello"));
     let lines = logs::with("pthrow");
@@ -690,50 +689,43 @@ async fn panic_in_save_is_logged_once_and_next_edit_saves() {
     assert!(lines[0].contains("\"main.typ\""), "{}", lines[0]);
     assert!(!lines[0].trim_end().contains('\n'), "{}", lines[0]);
 
-    ta.insert(&mut da.transact_mut(), 0, "B");
-    send(&tx, &a, frame(&whole(&da), Some(2), None, None));
+    a.edit(&tx, 0, "B", 2);
     assert_eq!(a.next_of("saved").await.unwrap()["seq"], 2);
     assert_eq!(disk_at(&w, "pthrow", "main.typ").as_deref(), Some("BAHello"));
     assert_eq!(logs::with("pthrow").len(), 1);
     shutdown(&tx).await;
 }
 
-/// UNIT_ONLY ws-guest-limit:403: a failed owner lookup at open counts as a guest owner; the
+/// A failed owner lookup at open counts as a guest owner; the
 /// client is synced, and an oversized save re-checks the owner, finds a real user and writes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn owner_lookup_failure_at_open_assumes_guest() {
     let w = world_at("popen", false, &[("main.typ", b"Hello"), ("filler.bin", &filler())]);
     break_owner_lookups(&w, true);
-    let tx = spawn_at(&w, "popen", "main.typ", 100);
-    let mut a = attach(&tx, 1, Some("u"), Permission::Write).await;
-    let sa = a.next_of("sync").await.unwrap();
+    let tx = spawn_at(&w, "popen", "main.typ", 100, "");
+    let mut a = open(&tx, 1, "u", 42).await;
     break_owner_lookups(&w, false);
-    let (da, ta) = client(&sa, 42);
-    assert_eq!(text(&da, &ta), "Hello");
+    assert_eq!(a.text(), "Hello");
     assert_eq!(logs::with("popen").len(), 1);
 
-    ta.insert(&mut da.transact_mut(), 0, "y");
-    send(&tx, &a, frame(&whole(&da), Some(1), None, None));
+    a.edit(&tx, 0, "y", 1);
     assert_eq!(a.next_of("saved").await.unwrap()["seq"], 1);
     assert_eq!(disk_at(&w, "popen", "main.typ").as_deref(), Some("yHello"));
     assert_eq!(logs::with("popen").len(), 1);
     shutdown(&tx).await;
 }
 
-/// UNIT_ONLY ws-guest-limit:426: a failed owner re-check at an oversized save skips that save
+/// A failed owner re-check at an oversized save skips that save
 /// without closing (still dirty); the next save writes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn owner_lookup_failure_at_save_skips_and_stays_dirty() {
     let w = world_at("psave", true, &[("main.typ", b"Hello"), ("filler.bin", &filler())]);
-    let tx = spawn_at(&w, "psave", "main.typ", 100);
-    let mut a = attach(&tx, 1, Some("g"), Permission::Write).await;
-    let sa = a.next_of("sync").await.unwrap();
+    let tx = spawn_at(&w, "psave", "main.typ", 100, "");
+    let mut a = open(&tx, 1, "g", 43).await;
     // Claimed while open, so the oversized save must re-check the owner.
     w.st.db.call_blocking(|c| c.execute("UPDATE projects SET owner_id = 'u' WHERE id = 'psave'", []).map_err(Into::into)).unwrap();
     break_owner_lookups(&w, true);
-    let (da, ta) = client(&sa, 43);
-    ta.insert(&mut da.transact_mut(), 0, "y");
-    send(&tx, &a, frame(&whole(&da), Some(1), None, None));
+    a.edit(&tx, 0, "y", 1);
     until(|| !logs::with("psave").is_empty()).await;
     assert_eq!(logs::with("psave").len(), 1);
     assert_eq!(disk_at(&w, "psave", "main.typ").as_deref(), Some("Hello"));
@@ -743,33 +735,19 @@ async fn owner_lookup_failure_at_save_skips_and_stays_dirty() {
     assert_eq!(live_text(&tx).await.as_deref(), Some("yHello"));
 
     break_owner_lookups(&w, false);
-    ta.insert(&mut da.transact_mut(), 0, "z");
-    send(&tx, &a, frame(&whole(&da), Some(2), None, None));
+    a.edit(&tx, 0, "z", 2);
     assert_eq!(a.next_of("saved").await.unwrap()["seq"], 2);
     assert_eq!(disk_at(&w, "psave", "main.typ").as_deref(), Some("zyHello"));
     assert_eq!(logs::with("psave").len(), 1);
     shutdown(&tx).await;
 }
 
-/// UNIT_ONLY ws-guest-limit "a newline in a path cannot forge a second log line": a path through
+/// A newline in a path cannot forge a second log line: a path through
 /// a file is refused 1008 "File cannot be opened" (O1), and its one log line quotes the path.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn open_error_log_line_escapes_newlines() {
     let w = world_at("pnewline", false, &[("main.typ", b"Hello")]);
-    let (out, _rx) = mpsc::unbounded_channel();
-    let conn = ConnInit {
-        id: 1,
-        out,
-        queued: Arc::new(AtomicUsize::new(0)),
-        permission: Permission::Owner,
-        user: None,
-        identity: "user:u".into(),
-        seq_key: "u:session0001".into(),
-        owner_sid: "session0001".into(),
-        revoke: Default::default(),
-        wire: crate::ws::wire::Wire::V2,
-        resume: None,
-    };
+    let (conn, _rx) = conn(1, None, Permission::Owner);
     let refused = w.st.collab.open("pnewline", "main.typ/x\nYjs: forged line", conn).await;
     assert_eq!(refused.err(), Some((proto::CLOSE_POLICY, proto::CANNOT_OPEN)));
     let lines = logs::with("pnewline");
@@ -778,13 +756,13 @@ async fn open_error_log_line_escapes_newlines() {
     assert!(!lines[0].trim_end().contains('\n'), "{}", lines[0]);
 }
 
-/// UNIT_ONLY ws-guest-limit's log lines: one warn naming the project for an over-cap save (1009);
+/// One warn naming the project for an over-cap save (1009);
 /// one error line with the quoted path and the error code, never the text, for a failed write (1011).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn refusal_and_failure_log_lines() {
     // Over the guest cap.
     let w = world_at("pcap", true, &[("main.typ", b"Hello"), ("filler.bin", &filler())]);
-    let tx = spawn_at(&w, "pcap", "main.typ", 100);
+    let tx = spawn_at(&w, "pcap", "main.typ", 100, "");
     let mut a = attach(&tx, 1, Some("g"), Permission::Write).await;
     let sa = a.next_of("sync").await.unwrap();
     let (da, ta) = client(&sa, 44);
@@ -800,7 +778,7 @@ async fn refusal_and_failure_log_lines() {
     // The file became a folder (EISDIR), and a parent folder became a file.
     for (project, file, spoil) in [("peisdir", "main.typ", "main.typ"), ("pparent", "d/a.typ", "d")] {
         let w = world_at(project, false, &[(file, b"Hello")]);
-        let tx = spawn_at(&w, project, file, 100);
+        let tx = spawn_at(&w, project, file, 100, "");
         let mut a = attach(&tx, 1, Some("u"), Permission::Write).await;
         let sa = a.next_of("sync").await.unwrap();
         let root = w.st.storage.projects_dir().join(project);
@@ -828,29 +806,9 @@ async fn refusal_and_failure_log_lines() {
     }
 }
 
-mod rf_helpers;
-// SWARM-PATCH(R6-S): registers the leaf's new test module (D-121.4's shared sync).
-mod r6_sync;
-mod rf01_frames;
-mod rf03_actor;
-mod rf04_refusals;
-mod rf2_actor;
-mod rf2_recovery;
-// SWARM-PATCH(QF2): registers the leaf's new test module.
-mod qf2_quota;
-// SWARM-PATCH(WF1): registers the leaf's new test module.
-mod wf1_recovery;
-mod rf2_budget;
-// SWARM-PATCH(R3-B): registers the leaf's new test module.
-mod r3_save;
-// R3-C1: X1 (D-096) and D-108.1.
-mod r3_frames;
-// SWARM-PATCH(R4-H1): registers the leaf's new test module.
-mod r4_h1;
-
 // ── Outside writes (D-300) ──
 
-async fn reload(tx: &mpsc::UnboundedSender<DocCmd>) {
+async fn reload(tx: &Tx) {
     let (reply, r) = oneshot::channel();
     tx.send(DocCmd::Reload { reply }).unwrap();
     tokio::time::timeout(Duration::from_secs(5), r).await.expect("reload answered").unwrap();
@@ -874,22 +832,22 @@ async fn saved_seq(s: &mut Sock, seq: u32) -> Value {
 async fn a_reload_sends_the_disk_text_to_every_socket_and_leaves_the_document_clean() {
     let w = world();
     let tx = spawn_doc(&w, 1, 50, 60_000, "");
-    let mut a = attach(&tx, 1, Some("u"), Permission::Write).await;
-    let mut b = attach(&tx, 2, Some("v"), Permission::Write).await;
-    let (da, ta) = client(&a.next_of("sync").await.unwrap(), 31);
-    let (db, tb) = client(&b.next_of("sync").await.unwrap(), 32);
-    ta.insert(&mut da.transact_mut(), 0, "A");
-    send(&tx, &a, frame(&whole(&da), Some(1), None, None));
-    apply(&db, &b.next_of("update").await.unwrap());
+    let mut a = open(&tx, 1, "u", 31).await;
+    let mut b = open(&tx, 2, "v", 32).await;
+    a.edit(&tx, 0, "A", 1);
+    let u = b.next_of("update").await.unwrap();
+    apply(&b.d, &u);
     saved_seq(&mut a, 1).await;
     assert_eq!(disk(&w).as_deref(), Some("AHello"));
     let new = "A brand 😀 new text";
     w.st.storage.write_file("p", "main.typ", new.as_bytes()).unwrap();
     reload(&tx).await;
-    apply(&da, &a.next_of("update").await.unwrap());
-    apply(&db, &b.next_of("update").await.unwrap());
-    assert_eq!(text(&da, &ta), new);
-    assert_eq!(text(&db, &tb), new);
+    let u = a.next_of("update").await.unwrap();
+    apply(&a.d, &u);
+    let u = b.next_of("update").await.unwrap();
+    apply(&b.d, &u);
+    assert_eq!(a.text(), new);
+    assert_eq!(b.text(), new);
     assert_eq!(a.next_of("saved").await.unwrap()["diskHash"], text_hash(new));
     assert_eq!(b.next_of("saved").await.unwrap()["diskHash"], text_hash(new));
     assert_eq!(live_text(&tx).await, None);
@@ -903,15 +861,14 @@ async fn a_reload_sends_the_disk_text_to_every_socket_and_leaves_the_document_cl
 async fn a_reload_drops_the_dirty_text_so_a_flush_writes_nothing_stale() {
     let w = world();
     let tx = spawn_doc(&w, 1, 60_000, 60_000, "");
-    let mut a = attach(&tx, 1, Some("u"), Permission::Write).await;
-    let (da, ta) = client(&a.next_of("sync").await.unwrap(), 33);
-    ta.insert(&mut da.transact_mut(), 0, "DIRTY ");
-    send(&tx, &a, frame(&whole(&da), Some(1), None, None));
+    let mut a = open(&tx, 1, "u", 33).await;
+    a.edit(&tx, 0, "DIRTY ", 1);
     assert_eq!(live_text(&tx).await.as_deref(), Some("DIRTY Hello"));
     w.st.storage.write_file("p", "main.typ", b"outside").unwrap();
     reload(&tx).await;
-    apply(&da, &a.next_of("update").await.unwrap());
-    assert_eq!(text(&da, &ta), "outside");
+    let u = a.next_of("update").await.unwrap();
+    apply(&a.d, &u);
+    assert_eq!(a.text(), "outside");
     let (reply, r) = oneshot::channel();
     tx.send(DocCmd::Flush { held: None, reply }).unwrap();
     tokio::time::timeout(Duration::from_secs(5), r).await.expect("flush answered").unwrap();
@@ -924,14 +881,13 @@ async fn a_reload_drops_the_dirty_text_so_a_flush_writes_nothing_stale() {
 async fn a_reload_of_a_crlf_file_serves_lf_and_saves_crlf() {
     let w = world();
     let tx = spawn_doc(&w, 1, 50, 60_000, "");
-    let mut a = attach(&tx, 1, Some("u"), Permission::Write).await;
-    let (da, ta) = client(&a.next_of("sync").await.unwrap(), 34);
+    let mut a = open(&tx, 1, "u", 34).await;
     w.st.storage.write_file("p", "main.typ", b"a\r\nb\r\n").unwrap();
     reload(&tx).await;
-    apply(&da, &a.next_of("update").await.unwrap());
-    assert_eq!(text(&da, &ta), "a\nb\n");
-    ta.insert(&mut da.transact_mut(), 0, "X");
-    send(&tx, &a, frame(&whole(&da), Some(1), None, None));
+    let u = a.next_of("update").await.unwrap();
+    apply(&a.d, &u);
+    assert_eq!(a.text(), "a\nb\n");
+    a.edit(&tx, 0, "X", 1);
     saved_seq(&mut a, 1).await;
     assert_eq!(disk(&w).as_deref(), Some("Xa\r\nb\r\n"));
     shutdown(&tx).await;
@@ -941,10 +897,8 @@ async fn a_reload_of_a_crlf_file_serves_lf_and_saves_crlf() {
 async fn a_reload_of_a_deleted_file_discards_an_edited_document() {
     let w = world();
     let tx = spawn_doc(&w, 4, 60_000, 60_000, "");
-    let mut a = attach(&tx, 1, Some("u"), Permission::Write).await;
-    let (da, ta) = client(&a.next_of("sync").await.unwrap(), 35);
-    ta.insert(&mut da.transact_mut(), 0, "E");
-    send(&tx, &a, frame(&whole(&da), Some(1), None, None));
+    let mut a = open(&tx, 1, "u", 35).await;
+    a.edit(&tx, 0, "E", 1);
     assert_eq!(live_text(&tx).await.as_deref(), Some("EHello"));
     w.st.storage.delete("p", "main.typ").unwrap();
     reload(&tx).await;
@@ -972,20 +926,19 @@ async fn a_reload_of_a_still_missing_path_changes_nothing() {
 async fn a_reload_cancels_a_save_waiting_for_the_guard() {
     let w = world();
     let tx = spawn_doc(&w, 1, 50, 60_000, "");
-    let mut a = attach(&tx, 1, Some("u"), Permission::Write).await;
-    let (da, ta) = client(&a.next_of("sync").await.unwrap(), 36);
+    let mut a = open(&tx, 1, "u", 36).await;
     // The caller holds the guard: the debounced save starts and waits for it.
     let guard = w.st.project_locks.lock("p").await;
-    ta.insert(&mut da.transact_mut(), 0, "STALE ");
-    send(&tx, &a, frame(&whole(&da), Some(1), None, None));
+    a.edit(&tx, 0, "STALE ", 1);
     tokio::time::sleep(Duration::from_millis(150)).await;
     w.st.storage.write_file("p", "main.typ", b"fresh").unwrap();
     reload(&tx).await;
     drop(guard);
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(disk(&w).as_deref(), Some("fresh"));
-    apply(&da, &a.next_of("update").await.unwrap());
-    assert_eq!(text(&da, &ta), "fresh");
+    let u = a.next_of("update").await.unwrap();
+    apply(&a.d, &u);
+    assert_eq!(a.text(), "fresh");
     shutdown(&tx).await;
     assert_eq!(disk(&w).as_deref(), Some("fresh"));
 }
@@ -995,10 +948,8 @@ async fn a_reload_keeps_the_replaced_unsaved_text_in_history() {
     // D-315.3: a dirty document, the disk rewritten, then Reload.
     let w = world();
     let tx = spawn_doc(&w, 1, 60_000, 60_000, "");
-    let mut a = attach(&tx, 1, Some("u"), Permission::Write).await;
-    let (da, ta) = client(&a.next_of("sync").await.unwrap(), 37);
-    ta.insert(&mut da.transact_mut(), 0, "MINE ");
-    send(&tx, &a, frame(&whole(&da), Some(1), None, None));
+    let a = open(&tx, 1, "u", 37).await;
+    a.edit(&tx, 0, "MINE ", 1);
     assert_eq!(live_text(&tx).await.as_deref(), Some("MINE Hello"));
     w.st.storage.write_file("p", "main.typ", b"outside").unwrap();
     reload(&tx).await;
@@ -1036,10 +987,8 @@ async fn a_reload_of_a_path_that_became_a_directory_discards_the_document() {
     // D-315.2: read_text fails (not a file): discard like a missing file.
     let w = world();
     let tx = spawn_doc(&w, 5, 60_000, 60_000, "");
-    let mut a = attach(&tx, 1, Some("u"), Permission::Write).await;
-    let (da, ta) = client(&a.next_of("sync").await.unwrap(), 38);
-    ta.insert(&mut da.transact_mut(), 0, "E");
-    send(&tx, &a, frame(&whole(&da), Some(1), None, None));
+    let mut a = open(&tx, 1, "u", 38).await;
+    a.edit(&tx, 0, "E", 1);
     assert_eq!(live_text(&tx).await.as_deref(), Some("EHello"));
     w.st.storage.delete("p", "main.typ").unwrap();
     w.st.storage.create_dir("p", "main.typ").unwrap();
@@ -1051,7 +1000,7 @@ async fn a_reload_of_a_path_that_became_a_directory_discards_the_document() {
 // ── Failed outside writes (D-319) ──
 
 /// Rewrite under `guard`, answered once the text is on disk.
-async fn rewrite(tx: &mpsc::UnboundedSender<DocCmd>, guard: &Arc<tokio::sync::OwnedMutexGuard<()>>) {
+async fn rewrite(tx: &Tx, guard: &Arc<tokio::sync::OwnedMutexGuard<()>>) {
     let (reply, r) = oneshot::channel();
     tx.send(DocCmd::Rewrite { held: Arc::downgrade(guard), reply }).unwrap();
     tokio::time::timeout(Duration::from_secs(5), r).await.expect("rewrite answered").unwrap();
@@ -1070,10 +1019,8 @@ async fn assert_open(s: &mut Sock) {
 async fn a_rewrite_writes_a_clean_documents_text_back_under_the_held_guard() {
     let w = world();
     let tx = spawn_doc(&w, 1, 50, 60_000, "");
-    let mut a = attach(&tx, 1, Some("u"), Permission::Write).await;
-    let (da, ta) = client(&a.next_of("sync").await.unwrap(), 41);
-    ta.insert(&mut da.transact_mut(), 0, "A");
-    send(&tx, &a, frame(&whole(&da), Some(1), None, None));
+    let mut a = open(&tx, 1, "u", 41).await;
+    a.edit(&tx, 0, "A", 1);
     saved_seq(&mut a, 1).await;
     assert_eq!(live_text(&tx).await, None, "clean and synced");
     // A failed import removed the file.
@@ -1113,10 +1060,8 @@ async fn a_rewrite_of_an_unedited_missing_path_writes_nothing() {
 async fn a_rewrite_of_a_dirty_document_writes_its_live_text() {
     let w = world();
     let tx = spawn_doc(&w, 1, 60_000, 60_000, "");
-    let mut a = attach(&tx, 1, Some("u"), Permission::Write).await;
-    let (da, ta) = client(&a.next_of("sync").await.unwrap(), 42);
-    ta.insert(&mut da.transact_mut(), 0, "UNSAVED ");
-    send(&tx, &a, frame(&whole(&da), Some(1), None, None));
+    let mut a = open(&tx, 1, "u", 42).await;
+    a.edit(&tx, 0, "UNSAVED ", 1);
     assert_eq!(live_text(&tx).await.as_deref(), Some("UNSAVED Hello"));
     // A failed import half-rewrote the file.
     w.st.storage.write_file("p", "main.typ", b"half pulled").unwrap();
@@ -1129,10 +1074,22 @@ async fn a_rewrite_of_a_dirty_document_writes_its_live_text() {
     shutdown(&tx).await;
     assert_eq!(disk(&w).as_deref(), Some("UNSAVED Hello"));
 }
-mod r5_recovery;
-mod r6_saves;
-mod r7_restores;
-mod r9_v3_in;
+
+mod rf_helpers;
+
 mod r10_v3_out;
 mod r11_scan_meter;
 mod r12_fair;
+mod r3_frames;
+mod r3_save;
+mod r5_recovery;
+mod r6_saves;
+mod r6_sync;
+mod r7_restores;
+mod r9_v3_in;
+mod rf01_frames;
+mod rf03_actor;
+mod rf04_refusals;
+mod rf2_actor;
+mod rf2_budget;
+mod rf2_recovery;

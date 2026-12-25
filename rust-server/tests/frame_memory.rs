@@ -1,11 +1,11 @@
-//! D2: how much memory the scan and admit of one update frame use, against the frame's size.
-//! Evidence for D-215 (scan memory in the ledger) and D-222 (the binary factor): a counting
-//! allocator measures the peak above the starting level while a frame is parsed and admitted
-//! exactly as the document actor does. Shapes S1, S2 assert D-117's 8x claim; S3-S6 report only.
+//! How much memory the scan and admission of one update frame use, against the frame's size: a counting
+//! allocator measures the peak above the starting level while a frame is parsed and admitted exactly as the
+//! document actor does. The ledger charges 8x a v2 frame (D-117) and 4 x 8 = 32x a v3 frame (D-222), and the scan's
+//! vectors on top (D-215). Some frames need more than the first charge alone: v2 frames of four-byte structs 16x,
+//! a v3 diff of 10,000 inserts 33x (ws-port.md).
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::collections::HashMap;
-use std::io::Write as IoWrite;
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 
 use typst_editor_server::config::Config;
@@ -76,27 +76,21 @@ fn new_doc(client: u64) -> Doc {
     Doc::with_options(Options { client_id: ClientID::new(client), offset_kind: OffsetKind::Utf16, ..Options::default() })
 }
 
-/// `n` more inserts of "ab" at (i * 7919) % (len + 1), `from` being the first index.
-fn type_into(tab: &Doc, from: u64, n: u64) {
+/// The document of client 7 after `n` inserts of "ab", all in the first 2,000 characters: an insert walks the text to
+/// its place, so spreading them over the whole text would take a minute.
+fn typed(n: u64) -> Doc {
+    let tab = new_doc(7);
     let t = tab.get_or_insert_text("content");
-    for i in from..from + n {
+    for i in 0..n {
         let mut txn = tab.transact_mut();
-        let len = u64::from(t.len(&txn));
+        let len = u64::from(t.len(&txn)).min(2_000);
         t.insert(&mut txn, ((i * 7919) % (len + 1)) as u32, "ab");
     }
+    tab
 }
 
 fn state(tab: &Doc) -> Vec<u8> {
     tab.transact().encode_state_as_update_v1(&StateVector::default())
-}
-
-fn diff(tab: &Doc, since: &[u8]) -> Vec<u8> {
-    tab.transact().encode_state_as_update_v1(&StateVector::decode_v1(since).unwrap())
-}
-
-fn sv_bytes(tab: &Doc) -> Vec<u8> {
-    use yrs::updates::encoder::Encode;
-    tab.transact().state_vector().encode_v1()
 }
 
 /// A server document holding `update` (or nothing).
@@ -142,15 +136,6 @@ fn adversarial(n: u64) -> Vec<u8> {
     v
 }
 
-fn verdict_name(v: &Verdict) -> &'static str {
-    match v {
-        Verdict::Apply { .. } => "apply",
-        Verdict::Nothing => "nothing",
-        Verdict::Invalid(_) => "invalid",
-        Verdict::TooCostly => "too costly",
-    }
-}
-
 /// Admit `data` against `server` as the actor does.
 fn admit(server: &Doc, data: &[u8], limits: &Limits, owners: &Owners) -> Verdict {
     let txn = server.transact();
@@ -158,98 +143,41 @@ fn admit(server: &Doc, data: &[u8], limits: &Limits, owners: &Owners) -> Verdict
     validate::admit(&txn, data, &sv, &KnownDeletes::default(), owners, "s", limits)
 }
 
-fn report(name: &str, frame: usize, peak: usize) -> f64 {
-    let ratio = (frame + peak) as f64 / frame as f64;
-    let line = format!("frame-memory: {name}: frame {frame} B, peak {peak} B, (frame+peak)/frame {ratio:.2}");
-    println!("{line}");
-    if let Ok(path) = std::env::var("FRAME_MEMORY_REPORT") {
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
-            let _ = writeln!(f, "{line}");
-        }
-    }
-    ratio
+/// The peak while `parse_and_admit` handles a frame of `frame` bytes, plus the frame itself, against the frame.
+fn ratio(frame: usize, parse_and_admit: impl FnOnce() -> Verdict) -> f64 {
+    let (peak, _) = measure(parse_and_admit);
+    (frame + peak) as f64 / frame as f64
 }
 
 #[test]
-fn frame_memory_ratios() {
+fn whole_state_v2_frames_and_a_four_byte_struct_v3_frame_stay_within_the_first_charge() {
     let limits = Limits::from_config(&Config::from_lookup(|_| None).unwrap());
     let mut owned = Owners::new();
     owned.commit_claims("s", &[7], 64);
     let fresh = Owners::new();
+    let v2 = |text: &str, server: &Doc, owners: &Owners| {
+        ratio(text.len(), || {
+            let ClientFrame::Update { data, .. } = parse_client_frame(text, usize::MAX) else { panic!("not an update") };
+            admit(server, &data, &limits, owners)
+        })
+    };
 
-    // The tab: client 7, 90,000 inserts, then 10,000 more, then one.
-    let tab = new_doc(7);
-    type_into(&tab, 0, 90_000);
-    let state90 = state(&tab);
-    let sv90 = sv_bytes(&tab);
-    type_into(&tab, 90_000, 10_000);
-    let state100 = state(&tab);
-    let sv100 = sv_bytes(&tab);
-    let diff10k = diff(&tab, &sv90);
-    type_into(&tab, 100_000, 1);
-    let whole = state(&tab);
-    let one = diff(&tab, &sv100);
+    // A v2 tab sends its whole state with every keystroke: 130,000 inserts the server has, and one it has not.
+    let tab = typed(130_000);
+    let before = state(&tab);
+    tab.get_or_insert_text("content").insert(&mut tab.transact_mut(), 0, "ab");
+    let text = json_frame(&state(&tab));
+    let keystroke = v2(&text, &server_with(Some(&before)), &owned);
+    let install = v2(&text, &server_with(None), &fresh);
 
-    // S1: v2 keystroke, the server holds the tab's state.
-    let server = server_with(Some(&state100));
-    let text = json_frame(&whole);
-    let (peak, verdict) = measure(|| {
-        let ClientFrame::Update { data, .. } = parse_client_frame(&text, usize::MAX) else { panic!("not an update") };
-        admit(&server, &data, &limits, &owned)
-    });
-    println!("S1 verdict: {}", verdict_name(&verdict));
-    let s1 = report("S1 v2 keystroke", text.len(), peak);
-
-    // S2: the same frame onto an empty server document.
-    let server = server_with(None);
-    let (peak, verdict) = measure(|| {
-        let ClientFrame::Update { data, .. } = parse_client_frame(&text, usize::MAX) else { panic!("not an update") };
-        admit(&server, &data, &limits, &fresh)
-    });
-    println!("S2 verdict: {}", verdict_name(&verdict));
-    let s2 = report("S2 v2 install", text.len(), peak);
-    drop(text);
-
-    // S3: v3 keystroke.
-    let server = server_with(Some(&state100));
-    let bin = encode_frame(2, &[b"{\"seq\":1}", &one]);
-    let (peak, verdict) = measure(|| {
-        let f = parse_update_frame(&bin).expect("v3 frame");
-        admit(&server, f.data, &limits, &owned)
-    });
-    println!("S3 verdict: {}", verdict_name(&verdict));
-    report("S3 v3 keystroke", bin.len(), peak);
-
-    // S4: v3 diff of 10,000 inserts.
-    let server = server_with(Some(&state90));
-    let bin = encode_frame(2, &[b"{\"seq\":1}", &diff10k]);
-    let (peak, verdict) = measure(|| {
-        let f = parse_update_frame(&bin).expect("v3 frame");
-        admit(&server, f.data, &limits, &owned)
-    });
-    println!("S4 verdict: {}", verdict_name(&verdict));
-    report("S4 v3 diff 10k", bin.len(), peak);
-
-    // S5: v3 adversarial, 2,000,000 four-byte structs onto an empty document.
-    let server = server_with(None);
+    // An attacker's v3 frame: 2,000,000 four-byte structs onto an empty document.
     let bin = encode_frame(2, &[b"{\"seq\":1}", &adversarial(2_000_000)]);
-    let (peak, verdict) = measure(|| {
-        let f = parse_update_frame(&bin).expect("v3 frame");
-        admit(&server, f.data, &limits, &fresh)
-    });
-    println!("S5 verdict: {}", verdict_name(&verdict));
-    report("S5 v3 adversarial", bin.len(), peak);
-    drop(bin);
+    let server = server_with(None);
+    let attack = ratio(bin.len(), || admit(&server, parse_update_frame(&bin).expect("v3 frame").data, &limits, &fresh));
 
-    // S6: v2 adversarial, 700,000 structs as JSON.
-    let text = json_frame(&adversarial(700_000));
-    let (peak, verdict) = measure(|| {
-        let ClientFrame::Update { data, .. } = parse_client_frame(&text, usize::MAX) else { panic!("not an update") };
-        admit(&server, &data, &limits, &fresh)
-    });
-    println!("S6 verdict: {}", verdict_name(&verdict));
-    report("S6 v2 adversarial", text.len(), peak);
-
-    assert!(s1 <= 8.0, "S1 ratio {s1:.2} exceeds 8.0");
-    assert!(s2 <= 8.0, "S2 ratio {s2:.2} exceeds 8.0");
+    println!("(frame + peak) / frame: v2 keystroke {keystroke:.2}, v2 install {install:.2}, v3 attack {attack:.2}");
+    let v3_charge = 8.0 * limits.binary_frame_factor as f64;
+    assert!((4.0..=8.0).contains(&keystroke), "v2 keystroke {keystroke:.2}");
+    assert!((4.0..=8.0).contains(&install), "v2 install {install:.2}");
+    assert!((20.0..=v3_charge).contains(&attack), "v3 attack {attack:.2}, charged {v3_charge}");
 }

@@ -341,7 +341,6 @@ mod tests {
     #[test]
     fn stage_d_defaults_and_overrides() {
         let l = limits("");
-        // SWARM-PATCH(D5): the default factor is now 4 (D-222).
         assert_eq!((l.binary_frame_factor, l.small_frame_bytes, l.small_lane_div), (4, 65_536, 8));
         assert_eq!((l.fair_mailbox, l.fair_slots, l.shed_lag_ms), (1, 1, 0.0));
         assert_eq!((l.shed_lag_hold, l.lag_probe_every), (Duration::from_secs(2), Duration::from_millis(20)));

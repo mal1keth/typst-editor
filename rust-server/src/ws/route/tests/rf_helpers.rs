@@ -1,7 +1,8 @@
-#![allow(dead_code)]
-//! Shared helpers of the review-fix tests (copied from the review's repro patch).
+//! A world with real document actors, and yrs clients.
 
 use super::*;
+use crate::ws::pool::ApplyPool;
+use crate::ws::CollabDeps;
 use serde_json::Value;
 use yrs::updates::decoder::Decode;
 use yrs::{Doc, OffsetKind, Options, ReadTxn, StateVector, Transact, Update};
@@ -18,13 +19,23 @@ pub(super) async fn real(save_ms: u64) -> Real {
 
 /// As `real`, with `YJS_TEST_LIMITS` set to `test_limits`.
 pub(super) async fn real_with(save_ms: u64, test_limits: &str) -> Real {
+    real_with_pool(save_ms, test_limits, None).await
+}
+
+pub(super) async fn real_with_pool(save_ms: u64, test_limits: &str, pool: Option<ApplyPool>) -> Real {
+    let (dir, state) = limited_state(save_ms, test_limits).await;
+    let collab = Collab::new(CollabDeps { pool, ..collab_deps(&state) });
+    Real { _dir: dir, state, collab }
+}
+
+/// A state with these settings, the seeded users, projects and links, and `main.typ` holding "hello".
+pub(super) async fn limited_state(save_ms: u64, test_limits: &str) -> (tempfile::TempDir, AppState) {
     let dir = tempfile::tempdir().unwrap();
     let data = dir.path().to_string_lossy().into_owned();
-    let debounce = save_ms.to_string();
     let limits = test_limits.to_owned();
     let config = crate::config::Config::from_lookup(move |k| match k {
         "DATA_DIR" => Some(data.clone()),
-        "YJS_SAVE_DEBOUNCE_MS" => Some(debounce.clone()),
+        "YJS_SAVE_DEBOUNCE_MS" => Some(save_ms.to_string()),
         "YJS_TEST_LIMITS" => Some(limits.clone()),
         _ => None,
     })
@@ -34,17 +45,7 @@ pub(super) async fn real_with(save_ms: u64, test_limits: &str) -> Real {
     let root = state.storage.projects_dir().join(PROJECT);
     std::fs::create_dir_all(&root).unwrap();
     std::fs::write(root.join("main.typ"), "hello").unwrap();
-    let deps = CollabDeps {
-        config: state.config.clone(),
-        db: state.db.clone(),
-        storage: state.storage.clone(),
-        thumbnails: state.thumbnails.clone(),
-        locks: state.project_locks.clone(),
-        shutdown: state.shutdown.clone(),
-        pool: None,
-    };
-    let collab = Collab::new(deps);
-    Real { _dir: dir, state, collab }
+    (dir, state)
 }
 
 impl Real {
@@ -54,11 +55,7 @@ impl Real {
     /// Open `raw_file` with the raw `query`; `user` is the seeded user whose cookie is sent
     /// (none sends no cookie).
     pub(super) async fn open_as(&self, raw_file: &str, query: &str, user: Option<&str>) -> Client {
-        let mut headers = HeaderMap::new();
-        if let Some(u) = user {
-            headers.insert(COOKIE, format!("token={}", jwt(&self.state, u)).parse().unwrap());
-        }
-        let d = prepare(&self.state, &format!("/ws/yjs/{PROJECT}/{raw_file}"), Some(query), &headers, None).await;
+        let d = decide(&self.state, &format!("/ws/yjs/{PROJECT}/{raw_file}"), query, user).await;
         start(&self.collab, d)
     }
     pub(super) fn disk(&self) -> Option<String> {
@@ -95,16 +92,4 @@ pub(super) fn ydoc(sync: &Value, id: u64) -> (Doc, yrs::TextRef) {
 pub(super) fn upd(d: &Doc, seq: u32) -> String {
     let b = d.transact().encode_state_as_update_v1(&StateVector::default());
     format!(r#"{{"type":"update","data":{},"seq":{seq}}}"#, crate::ws::protocol::bytes_json(&b))
-}
-
-pub(super) fn vu(out: &mut Vec<u8>, mut n: u64) {
-    loop {
-        let b = (n & 0x7f) as u8;
-        n >>= 7;
-        if n == 0 {
-            out.push(b);
-            break;
-        }
-        out.push(b | 0x80);
-    }
 }
