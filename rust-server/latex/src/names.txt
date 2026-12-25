@@ -217,7 +217,9 @@ cite-author cite-year cite-parts cite-text calc sys bibliography columns scale r
 colbreak pagebreak linebreak parbreak smallcaps sub super underline overline strike upper lower lorem numbering here
 target html pdf symbol array dictionary function bytes arguments module content datetime duration decimal float bool
 length ratio angle fraction selector tiling gradient alignment direction relative csv json read xml yaml toml cbor
-ellipse divider title luma rgb cmyk oklab oklch
+ellipse divider title luma rgb cmyk oklab oklch smartquote pattern location emoji range black gray silver white navy blue
+aqua teal eastern purple fuchsia maroon red orange yellow olive green lime ltr rtl ttb btt start left center right end top
+horizon bottom
 
 # Alphabets, and the names `Parser::font` has for them.
 : font

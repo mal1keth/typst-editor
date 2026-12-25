@@ -16,7 +16,7 @@ pub mod text;
 mod token;
 mod write;
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::time::{Duration, Instant};
@@ -73,8 +73,8 @@ impl Limits {
         Limits { tokens: self.tokens / 2, expansions: self.expansions / 2, time, ..self }
     }
 
-    /// Takes off what a document or file has read; one that failed may have used all of its `share`.
-    fn charge(&mut self, parsed: &Result<(text::Parser, text::Document), Error>, share: Limits) {
+    /// Takes off what a document or file has read; without a word on that, all of its `share`.
+    fn charge(&mut self, parsed: &Result<text::Parsed, Error>, share: Limits) {
         let used = parsed.as_ref().map_or((share.tokens, share.expansions), |(p, _)| (p.x.r.read, p.x.expansions));
         self.tokens = self.tokens.saturating_sub(used.0);
         self.expansions = self.expansions.saturating_sub(used.1);
@@ -115,27 +115,54 @@ impl fmt::Display for Note {
 
 #[derive(Debug, Clone, Default)]
 pub struct Report {
-    found: Vec<(&'static str, String, token::Pos, u32)>,
+    found: Vec<Found>,
+}
+
+/// The same thing at some places in the source.
+#[derive(Debug, Clone)]
+struct Found {
+    kind: &'static str,
+    text: String,
+    first: token::Pos,
+    /// How often, by place.
+    times: HashMap<token::Pos, u32>,
 }
 
 const MAX_NOTES: usize = 500;
 
 impl Report {
     pub(crate) fn add(&mut self, kind: &'static str, text: String, pos: token::Pos) {
-        self.add_times(kind, text, pos, 1);
+        if let Some(n) = self.entry(kind, &text, pos) {
+            *n.times.entry(pos).or_default() += 1;
+        }
     }
 
-    pub(crate) fn add_times(&mut self, kind: &'static str, text: String, pos: token::Pos, times: u32) {
-        if let Some(n) = self.found.iter_mut().find(|n| n.0 == kind && n.1 == text) {
-            n.3 += times;
-            if n.2 == token::Pos::NONE {
-                n.2 = pos;
+    /// Adds what another document has: a place that both read counts once.
+    pub(crate) fn merge(&mut self, other: &Report) {
+        for f in &other.found {
+            let Some(n) = self.entry(f.kind, &f.text, f.first) else { continue };
+            for (pos, times) in &f.times {
+                let had = n.times.entry(*pos).or_default();
+                *had = if *pos == token::Pos::NONE { *had + times } else { *times.max(had) };
             }
-        } else if self.found.len() < MAX_NOTES {
-            self.found.push((kind, text, pos, times));
-        } else if self.found.len() == MAX_NOTES {
-            self.found.push(("more", "There is more, which is not listed here".into(), token::Pos::NONE, 1));
         }
+    }
+
+    fn entry(&mut self, kind: &'static str, text: &str, pos: token::Pos) -> Option<&mut Found> {
+        let i = self.found.iter().position(|n| n.kind == kind && n.text == text).unwrap_or(self.found.len());
+        if i > MAX_NOTES {
+            return None;
+        }
+        if i == self.found.len() {
+            let more = ("more", "There is more, which is not listed here", token::Pos::NONE);
+            let (kind, text, first) = if i < MAX_NOTES { (kind, text, pos) } else { more };
+            self.found.push(Found { kind, text: text.to_owned(), first, times: HashMap::new() });
+        }
+        let n = &mut self.found[i];
+        if n.first == token::Pos::NONE {
+            n.first = pos;
+        }
+        Some(n)
     }
 }
 
@@ -205,9 +232,9 @@ fn convert_here(files: Vec<(String, Vec<u8>)>, limits: Limits) -> Result<Convert
             continue;
         }
         let share = if done.is_empty() { limits } else { left.half(start) };
-        let parsed = attempt(|| text::parse(view, id, share, start));
+        let parsed = attempt(|| Ok(text::parse(view, id, share, start)));
         left.charge(&parsed, share);
-        match parsed.and_then(|(parser, doc)| Ok((parser, attempt(|| out.add(&doc, None, share, start))?))) {
+        match parsed.and_then(|(parser, doc)| Ok((parser, attempt(|| out.add(&doc?, None, share, start))?))) {
             Ok((parser, scope)) => {
                 read.extend(&parser.x.r.opened);
                 done.push((view, parser, scope));
@@ -234,10 +261,10 @@ fn convert_here(files: Vec<(String, Vec<u8>)>, limits: Limits) -> Result<Convert
             if start.elapsed() >= limits.time {
                 return Err(Error::Limit(TOO_LONG));
             }
-            parser.unread(id, share)
+            Ok(parser.unread(id, share))
         });
         left.charge(&parsed, share);
-        match parsed.and_then(|(parser, doc)| Ok((parser, attempt(|| out.add(&doc, Some(scope), share, start))?))) {
+        match parsed.and_then(|(parser, doc)| Ok((parser, attempt(|| out.add(&doc?, Some(scope), share, start))?))) {
             Ok((parser, own)) => {
                 read.extend(&parser.x.r.opened);
                 unread.insert(id, own.path);

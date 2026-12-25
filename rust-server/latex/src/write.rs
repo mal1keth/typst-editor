@@ -53,6 +53,9 @@ struct Pass {
     appendix: bool,
     /// Parts of the template that the text needs.
     uses: HashSet<&'static str>,
+    /// The operators and theorem functions in the file being written, and in the whole document.
+    names: HashSet<String>,
+    all_names: HashSet<String>,
     notes: Vec<(&'static str, String, Pos)>,
     /// Equations that got a label here, by the file they are in.
     unnamed: (String, usize),
@@ -360,7 +363,10 @@ impl<'a> Writer<'a> {
         if scope.is_some() && body.trim().is_empty() {
             self.over = Some("Nothing in them is text");
         }
-        (self.file(&self.main, &body), settings)
+        let names = std::mem::take(&mut self.now.names);
+        let text = self.file(&self.main, &body, &names);
+        self.now.all_names.extend(names);
+        (text, settings)
     }
 
     fn write_operators(&mut self) {
@@ -378,9 +384,9 @@ impl<'a> Writer<'a> {
         self.now.function_names = all.into_keys().map(|name| (name, 1)).collect();
     }
 
-    /// The operators that `texts` use, and those that these use.
-    fn needed<'s>(&'s self, texts: impl Iterator<Item = &'s str>) -> Vec<&'s Operator> {
-        let mut used: HashSet<&str> = texts.flat_map(words).collect();
+    /// The operators among `names`, and those that these use.
+    fn needed<'s>(&'s self, names: &'s HashSet<String>) -> Vec<&'s Operator> {
+        let mut used: HashSet<&str> = names.iter().map(|n| &n[..]).collect();
         let mut out: Vec<&Operator> = Vec::new();
         for o in self.operators.iter().rev() {
             if used.contains(&o.name[..]) {
@@ -557,6 +563,7 @@ impl<'a> Writer<'a> {
                     name
                 };
                 self.now.theorems.insert(name.clone(), def);
+                self.now.names.insert(name.clone());
                 self.now.uses.insert("theorems");
                 let title = self.title(title.as_ref());
                 format!("#{name}{title}{}{}", self.content(body, at), self.label(*target))
@@ -601,18 +608,13 @@ impl<'a> Writer<'a> {
         }
     }
 
-    /// The text of the file at `path`.
-    fn file(&self, path: &str, body: &str) -> String {
+    /// The text of the file at `path`, which uses `names`.
+    fn file(&self, path: &str, body: &str, names: &HashSet<String>) -> String {
         // What the template has for another document by the same name.
         let differs = |t: &(&String, &String)| self.out.definitions.get(t.0).is_some_and(|d| d != t.1);
-        let theorems: Vec<_> = self.now.theorems.iter().filter(differs).collect();
-        let mut own = String::new();
-        if !theorems.is_empty() || self.operators.iter().any(|o| o.local) {
-            let used: HashSet<&str> = words(body).collect();
-            let operators = self.needed([body].into_iter()).into_iter().filter(|o| o.local).map(|o| (&o.name, &o.def));
-            let theorems = theorems.into_iter().filter(|t| used.contains(&t.0[..]));
-            own.extend(operators.chain(theorems).map(|(name, def)| format!("#let {name} = {def}\n")));
-        }
+        let theorems = self.now.theorems.iter().filter(|t| names.contains(t.0)).filter(differs);
+        let operators = self.needed(names).into_iter().filter(|o| o.local).map(|o| (&o.name, &o.def));
+        let own: String = operators.chain(theorems).map(|(name, def)| format!("#let {name} = {def}\n")).collect();
         placed(&format!("#import {}: *\n{own}\n{body}\n", self::path(&self.out.template)), path)
     }
 
@@ -627,10 +629,13 @@ impl<'a> Writer<'a> {
         // Numbered for each file, so that a file reads the same wherever it is used.
         let labels = format!("{}-", label_name(&stem(path.as_deref().unwrap_or_default())));
         let around = std::mem::replace(&mut self.now.unnamed, (labels, 0));
+        let names = std::mem::take(&mut self.now.names);
         let body = self.blocks(body, at);
         self.now.unnamed = around;
+        let names = std::mem::replace(&mut self.now.names, names);
+        self.now.all_names.extend(names.iter().cloned());
         let Some(mut path) = path.filter(|_| !body.trim().is_empty()) else { return body };
-        let text = self.file(&path, &body);
+        let text = self.file(&path, &body, &names);
         if self.out.files.get(&path).is_some_and(|t| *t != text.as_bytes()) {
             // Another document reads it with another result.
             path = self.out.free(&format!("{}-{}", path.trim_end_matches(".typ"), stem(&self.main)), &text);
@@ -644,6 +649,7 @@ impl<'a> Writer<'a> {
                     "is read more than once and differs each time; one text is in its file, the others where they are read";
                 self.now.notes.push(("inside", format!("`{}` {what}", project.path(id)), Pos::NONE));
             }
+            self.now.names.extend(names);
             return body;
         }
         self.now.apart.insert(id);

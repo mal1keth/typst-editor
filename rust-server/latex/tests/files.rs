@@ -330,3 +330,74 @@ fn files_kept_for_what_they_are() {
     );
     assert!(c.files.iter().all(|f| f.0.len() <= 255));
 }
+
+/// The main document has names of its own for what the others define.
+#[test]
+fn other_documents_leave_the_main_one_alone() {
+    let ops = |def: &str, body: &str| format!("\\documentclass{{article}}{def}\\begin{{document}}{body}\\end{{document}}");
+    let red = ops("\\DeclareMathOperator{\\red}{red}", "$\\red(X)$");
+    let itself = ops("\\DeclareMathOperator{\\Cov}{\\Cov}", "$\\Cov(X)$");
+    let ring = ops("\\DeclareMathOperator{\\opb}{x\\opc}\\DeclareMathOperator{\\opc}{\\opb}", "$\\opb$ $\\opc$");
+    let c = run("\\textcolor{red}{word}", &[("a.tex", &red), ("b.tex", &itself), ("c.tex", &ring)]);
+    assert_eq!(file(&c, "a.typ"), "$op(\"red\") (X)$");
+    let template = file(&c, "template.typ");
+    assert!(!template.contains("#let red") && !template.contains("op($Cov$"), "{template}");
+    // `ring`: each is defined before it is used.
+    let at = |s: &str| template.find(s).unwrap_or_else(|| panic!("no {s} in {template}"));
+    assert!((at("#let opb") < at("#let opc")) != template.contains("op($x opc$"), "{template}");
+    // A word in a text is no operator, so the section is shared.
+    let rank = ops("\\DeclareMathOperator{\\rank}{Rank}", "\\input{s}\n\n$\\rank$");
+    let c = run("\\input{s}\n\n$\\rank$", &[("s.tex", "\\section{The rank}"), ("b.tex", &rank)]);
+    assert_eq!(names(&c), ["main.typ", "b.typ", "s.typ"]);
+}
+
+/// All entries of one document's bibliography are its own.
+#[test]
+fn a_whole_bibliography() {
+    let all = doc("\\nocite{*}\\bibliography{r}");
+    let two = doc("\\cite{a}\\cite{c}\\bibliography{r,more}");
+    let more = [("aa.tex", &all[..]), ("two.tex", &two), ("r.bib", "@book{a, title={A}}"), ("more.bib", "@book{c, title={C}}")];
+    let c = run("\\cite{a}\\bibliography{r}", &more);
+    assert!(!file(&c, "references.bib").contains("{C}"));
+    assert!(file(&c, "two.typ").contains("references-2.bib"));
+    // One that is too large takes only its own document.
+    let large = (0..200).map(|i| format!("@misc{{k{i}, note={{{}}}}}", "word ".repeat(100))).collect::<String>();
+    let files = [("main.tex", doc("Main")), ("s.tex", doc("\\nocite{*}\\bibliography{r}")), ("r.bib", large)];
+    let files = files.map(|(p, s)| (p.to_owned(), s.into_bytes())).into();
+    let c = convert(files, Limits { output_bytes: 100_000, ..Limits::default() }).unwrap();
+    assert!(c.files.iter().any(|f| f.0 == "s.tex") && c.files.iter().all(|f| f.1.len() < 100_000));
+}
+
+/// Each place is counted once, and all of them are.
+#[test]
+fn what_two_documents_say_about_one_file() {
+    let picture = "\\begin{tikzpicture}\\end{tikzpicture}\n\n";
+    let shared = format!("\\section{{S}}\\ref{{gone}}\n\n{picture}");
+    let supp = doc(&format!("\\input{{s}}\n\n{picture}{picture}"));
+    let c = run(&format!("\\input{{s}}\n\n{picture}"), &[("s.tex", &shared), ("supp.tex", &supp)]);
+    let count = |kind: &str| c.notes.iter().filter(|n| n.kind == kind).map(|n| n.count).collect::<Vec<_>>();
+    assert_eq!((count("unconverted"), count("reference")), (vec![4], vec![1]), "{:?}", c.notes);
+}
+
+/// The title of an unread file stays, a `subfiles` part finds what is next to it, and a file that
+/// reads a document is one.
+#[test]
+fn unread_files_of_other_kinds() {
+    let part = "\\documentclass[../main]{subfiles}\\begin{document}\\input{part}\n\n\\includegraphics{../figs/a} \\cite{a}\\bibliography{../r}\\end{document}";
+    let c = run(
+        "\\graphicspath{{figs/}}Main \\cite{a}\\bibliography{r}",
+        &[
+            ("letter.tex", "\\title{Reply}\\author{Bob}\\date{May}\\maketitle Dear \\includegraphics{a}"),
+            ("ch/two.tex", part),
+            ("ch/part.tex", "\\section{Part}"),
+            ("figs/a.svg", "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"9\" height=\"9\"></svg>"),
+            ("r.bib", "@book{a, title={A}}"),
+            ("long.tex", "\\def\\long{1}\\input{main}"),
+        ],
+    );
+    assert_eq!(file(&c, "letter.typ"), "*Reply*\n\nBob\n\nMay\n\nDear #box(image(\"figs/a.svg\"))");
+    assert_eq!(file(&c, "ch/two.typ"), "#include \"part.typ\"\n\n#box(image(\"../figs/a.svg\")) @a");
+    assert!(about(&c)[0].ends_with(": `long.typ`"), "{:?}", about(&c));
+    let long = c.files.iter().find(|f| f.0 == "long.typ").unwrap();
+    assert!(String::from_utf8_lossy(&long.1).contains("#show: paper"));
+}

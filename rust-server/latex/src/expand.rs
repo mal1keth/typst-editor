@@ -1118,7 +1118,7 @@ impl<'a> Expander<'a> {
                     _ if name.starts_with("IfValue") => !a.iter().any(|t| t.is_cs("NoValue")),
                     _ if name.starts_with("IfBoolean") => a.iter().any(|t| t.is_cs("BooleanTrue")),
                     "@ifundefined" => self.undefined(&plain(&a)),
-                    "IfFileExists" => self.project.find(&plain(&a), &["tex", "sty"]).is_some(),
+                    "IfFileExists" => self.find(&plain(&a), &["tex", "sty"]).is_some(),
                     _ => self.flag(&plain(&a)),
                 };
                 self.pick(name, yes);
@@ -1280,12 +1280,21 @@ impl<'a> Expander<'a> {
         self.open(f.trim_matches('"'), t);
     }
 
+    /// The folder of the file being read, where the files of a `subfiles` part are.
+    pub fn folder(&self) -> &str {
+        self.r.here().and_then(|id| self.project.path(id).rsplit_once('/')).map_or("", |(dir, _)| dir)
+    }
+
+    pub fn find(&self, name: &str, exts: &[&str]) -> Option<u16> {
+        self.project.find(name, exts).or_else(|| self.project.find_in(self.folder(), name, exts))
+    }
+
     fn open(&mut self, f: &str, t: &Token) {
         if self.r.open_files >= self.limits.files_deep {
             self.report.add("input", format!("`{f}` was not read: files are nested too deeply"), t.pos);
             return;
         }
-        match self.project.find(f, &["tex", "ltx", "latex", "bbl", "pdf_tex", "pgf", "tikz"]) {
+        match self.find(f, &["tex", "ltx", "latex", "bbl", "pdf_tex", "pgf", "tikz"]) {
             // A `.bib`, which `Project::new` doesn't count.
             Some(id) if self.project.is_text(id) && self.project.bytes(id).len() > self.limits.text_bytes => {
                 self.stop("The LaTeX source is too large to convert");

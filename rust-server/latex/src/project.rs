@@ -248,7 +248,17 @@ impl Project {
         found.sort_unstable();
         let main = found.first().filter(|f| f.0 < 500).ok_or(Error::NoDocument)?.1;
         let whole = texts.iter().filter(|t| t.1.contains("\\begin{document}") && !is_subfile(&t.1));
-        let whole: HashSet<u16> = whole.map(|t| t.0).collect();
+        let mut whole: HashSet<u16> = whole.map(|t| t.0).collect();
+        // And what sets something and reads a document: `\\def\\long{1}\\input{main}`.
+        let paper = |id: u16| whole.contains(&id) && !self.text(id).contains("{standalone}");
+        let reads = |t: &(u16, String)| {
+            t.1.split("\\input").skip(1).any(|s| {
+                let name = s.trim_start_matches([' ', '{']).split(['}', ' ', '\n']).next().unwrap_or_default();
+                self.of(t.0).find(name, &["tex"]).is_some_and(paper)
+            })
+        };
+        let around: Vec<u16> = texts.iter().filter(|t| !t.1.contains("\\documentclass") && reads(t)).map(|t| t.0).collect();
+        whole.extend(around);
         let others = found.iter().map(|f| f.1).filter(|id| *id != main && self.is_latex(*id) && whole.contains(id));
         let documents = std::iter::once(main).chain(others).collect();
         let sources = found.iter().map(|f| f.1).filter(|id| self.is_latex(*id)).collect();

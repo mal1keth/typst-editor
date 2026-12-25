@@ -8,7 +8,7 @@ use crate::project::Project;
 use crate::template::{build, Fill};
 use crate::text::{plain_text, Document};
 use crate::token::Pos;
-use crate::{Converted, Error, Limits, Note, Report};
+use crate::{Converted, Error, Found, Limits, Note, Report};
 
 const NO_ROOM: &str = "The project has no room for more";
 
@@ -30,7 +30,7 @@ pub struct Output<'a> {
     bibs: Vec<Bib>,
     report: Report,
     /// What there is to say about whole files, which comes first.
-    about: Vec<(&'static str, String, Pos, u32)>,
+    about: Vec<Note>,
     /// The documents' files, the main one first, and the main one's title.
     documents: Vec<String>,
     title: String,
@@ -152,7 +152,7 @@ impl<'a> Output<'a> {
         let project = self.project;
         let own_size = text.len();
         w.now.files.insert(w.main.clone(), text);
-        let operators = w.needed(w.now.files.values().map(|s| &s[..])).into_iter().filter(|o| !o.local);
+        let operators = w.needed(&w.now.all_names).into_iter().filter(|o| !o.local);
         let mut definitions: BTreeMap<String, String> = operators.map(|o| (o.name.clone(), o.def.clone())).collect();
         let Writer { main, now, main_counter, first, bib: path, .. } = w;
         definitions.extend(now.theorems);
@@ -164,10 +164,10 @@ impl<'a> Output<'a> {
         files.retain(|f| !self.files.contains_key(&f.0));
         let size_of = |all: &BTreeMap<String, String>| all.iter().map(|(name, def)| name.len() + def.len() + 10).sum::<usize>();
         let defined = size_of(&definitions);
-        let entries = bib.entries.iter().map(|e| e.1.len());
-        let size = files.iter().map(|f| f.1.len()).chain(entries).sum::<usize>() + defined;
+        let entries: usize = bib.entries.iter().map(|e| e.1.len()).sum();
+        let size = files.iter().map(|f| f.1.len()).sum::<usize>() + entries + defined;
         let main_document = self.documents.is_empty();
-        let too_much = own_size > limits.output_bytes
+        let too_much = own_size.max(entries) > limits.output_bytes
             || size_of(&self.definitions) + defined > limits.output_bytes
             || self.size + size > limits.total_bytes
             || self.files.len() + files.len() > limits.files;
@@ -189,19 +189,14 @@ impl<'a> Output<'a> {
                 let have: HashSet<String> = b.entries.iter().map(|e| e.0.clone()).collect();
                 b.entries.extend(bib.entries.into_iter().filter(|e| !have.contains(&e.0)));
                 b.labels.extend(bib.labels);
+                b.full |= bib.full && scope.is_none();
             }
             None => self.bibs.push(Bib { path: path.clone(), ..bib }),
         }
-        for (kind, text, pos, count) in &doc.report.found {
-            // A file that several documents read says the same each time.
-            let told = |n: &(&str, String, Pos, u32)| n.0 == *kind && n.1 == *text && n.2 == *pos && *pos != Pos::NONE;
-            if main_document || !self.report.found.iter().any(told) {
-                self.report.add_times(kind, text.clone(), *pos, *count);
-            }
-        }
-        for (kind, text, pos) in now.notes {
-            self.report.add(kind, text, pos);
-        }
+        let mut report = doc.report.clone();
+        now.notes.into_iter().for_each(|(kind, text, pos)| report.add(kind, text, pos));
+        // Two documents that read one file say the same about it.
+        self.report.merge(&report);
         for id in doc.inside.iter().filter(|id| project.bytes(**id).len() > LONG && !now.apart.contains(id)) {
             let what = "is read where it can't be a file of its own, such as in a paragraph, a table or a figure, so its text stays there";
             self.report.add("inside", format!("`{}` {what}", project.path(*id)), Pos::NONE);
@@ -251,24 +246,26 @@ impl<'a> Output<'a> {
     }
 
     fn tell(&mut self, kind: &'static str, text: String) {
-        self.about.push((kind, text, Pos::NONE, 1));
+        self.about.push(Note { kind, text, file: None, line: None, count: 1 });
     }
 
     pub fn finish(mut self) -> Converted {
-        let (main, others) = self.documents.split_first().expect("there is a main document");
+        let documents = std::mem::take(&mut self.documents);
+        let (main, others) = documents.split_first().expect("there is a main document");
         if !others.is_empty() {
             let what = "The upload has other documents, which are in this project too. \
                 To see one, choose \u{201c}Set as main file\u{201d} from its menu in the file list";
             let text = format!("{what}: {}", list(others));
-            self.about.insert(0, ("document", text, Pos::NONE, 1));
+            self.tell("document", text);
+            self.about.rotate_right(1);
         }
         let project = self.project;
-        let note = |(kind, text, pos, count)| {
-            let (file, line) = project.place(pos).unzip();
-            Note { kind, text, file, line, count }
+        let note = |f: Found| {
+            let (file, line) = project.place(f.first).unzip();
+            Note { kind: f.kind, text: f.text, file, line, count: f.times.values().sum() }
         };
         let found = std::mem::take(&mut self.report.found);
-        let notes: Vec<Note> = std::mem::take(&mut self.about).into_iter().chain(found).map(note).collect();
+        let notes: Vec<Note> = std::mem::take(&mut self.about).into_iter().chain(found.into_iter().map(note)).collect();
         let template = self.template().into_bytes();
         let mut files = vec![(main.clone(), self.files.remove(main).unwrap_or_default()), (self.template, template)];
         files.extend(self.bibs.into_iter().map(|b| {

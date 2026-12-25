@@ -373,8 +373,11 @@ fn put_references(blocks: &mut Vec<Blk>, list: &mut Option<Vec<Blk>>) {
     }
 }
 
-/// Reads the document `main`. The parser is left as the document ends, for `Parser::unread`.
-pub fn parse(project: &Project, main: u16, limits: Limits, start: Instant) -> Result<(Parser<'_>, Document), Error> {
+/// What has been read, and the parser as that ends.
+pub type Parsed<'a> = (Parser<'a>, Result<Document, Error>);
+
+/// Reads the document `main`.
+pub fn parse(project: &Project, main: u16, limits: Limits, start: Instant) -> Parsed<'_> {
     let mut p = Parser {
         x: Expander::new(project, limits, start),
         limits,
@@ -420,23 +423,31 @@ pub fn parse(project: &Project, main: u16, limits: Limits, start: Instant) -> Re
         class: Class::default(),
         saw_bibliography: false,
     };
-    let doc = p.whole(main)?;
-    Ok((p, doc))
+    let doc = p.whole(main);
+    (p, doc)
 }
 
 impl<'a> Parser<'a> {
     /// The file `id` that no document reads, as if it stood at the end of this one.
-    pub fn unread(&self, id: u16, limits: Limits) -> Result<(Parser<'a>, Document), Error> {
+    pub fn unread(&self, id: u16, limits: Limits) -> Parsed<'a> {
         let mut p = self.clone();
         (p.limits, p.x.limits, p.x.r.read, p.x.expansions) = (limits, limits, 0, 0);
         p.first_target = p.targets.len();
         p.cur = None;
         p.x.r.opened.clear();
         p.silent = HashSet::from([id]);
-        let mut doc = p.whole(id)?;
-        // An abstract has no place at the front here.
-        doc.blocks.splice(0..0, std::mem::take(&mut doc.front.summary));
-        Ok((p, doc))
+        let mut doc = match p.whole(id) {
+            Ok(doc) => doc,
+            e => return (p, e),
+        };
+        // There is no front for these here.
+        let front = std::mem::take(&mut doc.front);
+        let mut top = vec![vec![Inl::Styled(Style::Strong, front.title)]];
+        top.extend(front.authors.into_iter().map(|a| [a.name, vec![Inl::Space(false), Inl::Text(a.email)]].concat()));
+        top.extend(front.places.into_iter().map(|p| p.1).chain([front.date]));
+        let top = top.into_iter().map(Blk::Par).chain(front.summary).chain([Blk::Par(front.keywords)]);
+        doc.blocks.splice(0..0, top.filter(|b| !matches!(b, Blk::Par(v) if plain_text(v).trim().is_empty())));
+        (p, Ok(doc))
     }
 
     fn whole(&mut self, main: u16) -> Result<Document, Error> {
@@ -556,6 +567,8 @@ impl<'a> Parser<'a> {
             None => self.bibliography(&files, &cited, self.cite_all).into(),
         };
         self.bib = Some(bib.clone());
+        let front = std::mem::take(&mut self.front);
+        self.front.image_dirs = front.image_dirs.clone();
         let mut pictures: Vec<u16> = std::mem::take(&mut self.images).into_keys().collect();
         pictures.sort_unstable();
         let opened = self.x.r.opened.iter().copied();
@@ -564,7 +577,7 @@ impl<'a> Parser<'a> {
         Document {
             pictures,
             blocks,
-            front: std::mem::take(&mut self.front),
+            front,
             targets: self.targets.clone(),
             label_of: self.label_of.clone(),
             held: self.held.clone(),

@@ -529,6 +529,8 @@ impl Writer<'_> {
 
     /// Fills in the held content of a formula.
     pub(super) fn fill(&mut self, s: &str) -> String {
+        let operators = super::words(s).filter(|w| self.now.function_names.contains_key(*w));
+        self.now.names.extend(operators.map(str::to_owned));
         let mut parts = s.split('\u{e000}');
         let mut out = parts.next().unwrap_or_default().to_owned();
         for p in parts {

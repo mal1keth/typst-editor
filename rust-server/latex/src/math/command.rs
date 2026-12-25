@@ -31,8 +31,10 @@ fn taken(name: &str) -> bool {
 
 impl Parser<'_> {
     fn operator(&mut self, name: &str) -> Option<Piece> {
-        let o = self.x.operators.get(name)?.clone();
+        // Not there for its own text: a definition can't use itself.
+        let o = self.x.operators.remove(name)?;
         let ps = self.math_tokens(&o.text);
+        self.x.operators.insert(name.to_owned(), o.clone());
         let letters = word(&ps);
         if letters.as_deref() == Some(name) && BUILT_IN.contains(&name) && WITH_LIMITS.contains(&name) == o.limits {
             return Some(Piece::new(K::Large, name));
