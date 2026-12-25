@@ -209,7 +209,7 @@ fn biber_entry(s: &str) -> Entry {
         let cmd = p.word(&['{', '\\', '}']);
         let g = p.groups();
         let (Some(name), Some(last)) = (g.first(), g.last()) else { continue };
-        let value = match &cmd[..] {
+        let value = match cmd {
             "field" => (*last).to_owned(),
             "list" => last.trim_matches(['{', '}', '%', '\n', ' ']).replace("}%\n", ""),
             // `\verb{doi}`, then `\verb 10.1/x` on the next line.

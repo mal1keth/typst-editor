@@ -75,7 +75,7 @@ Typst stops at the first error, so the converter only writes what it can vouch f
 | Stack | nested constructs are counted and stop at a fixed depth; the conversion runs on a thread with a 32 MB stack, in its own process |
 | That process | 1 GiB of address space and 30 seconds of CPU time, kept by the kernel |
 
-Fields share large bibliographies: the one cryptographers use is 32 MB. Only the entries cited are kept, and a file the document doesn't use isn't read. In the conversion's process, a made-up one of 32 MB takes 0.4 s and 130 MB of memory, and one of 64 MB takes 1 s and 260 MB, or 450 MB if it isn't UTF-8. The slowest of 17 hostile ones took 11 s. More than 64 MB would come close to the process's 1 GiB.
+Fields share large bibliographies: the one cryptographers use is 32 MB. Only the entries cited are kept, and a file the document doesn't use isn't read. In the conversion's process, a made-up one of 32 MB takes 0.4 s and 130 MB of memory, and one of 64 MB takes 1 s and 260 MB, or 450 MB if it isn't UTF-8. The slowest hostile one took 13 s. More than 64 MB would come close to the process's 1 GiB.
 
 Paths in `\input` and `\includegraphics` are looked up in the list of uploaded files. The converter never opens a path.
 

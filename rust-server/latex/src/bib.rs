@@ -118,7 +118,7 @@ impl Parser<'_> {
                     let v = p.value('}');
                     let after = p.peek().is_none_or(|c| c.is_whitespace() || c == ',');
                     if after && (v.contains([' ', ',', '~']) || p.at - at == name.len()) {
-                        let (plain, group) = (self.bib_text(&name[from..at]), self.bib_text(&v));
+                        let (plain, group) = (self.bib_text(&name[from..at]), self.bib_text(v));
                         let space = if name[from..at].trim().is_empty() { "" } else { " " };
                         out.push_str(&format!("{plain}{space}{{{group}}}"));
                         from = p.at;
@@ -150,7 +150,8 @@ impl Parser<'_> {
     pub fn bibliography(&mut self, files: &[String], cited: &HashSet<String>, all: bool) -> Vec<Entry> {
         let mut ids: Vec<u16> = Vec::new();
         let mut size = 0;
-        for f in files {
+        let mut seen = HashSet::new();
+        for f in files.iter().filter(|f| seen.insert(*f)) {
             let Some(id) = self.x.project.find(f, &["bib", "bbl"]) else {
                 self.x.report.add("input", format!("The bibliography `{f}` is not among the uploaded files"), Pos::NONE);
                 continue;

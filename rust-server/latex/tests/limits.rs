@@ -118,7 +118,7 @@ fn deep_bibliography() {
     let _ = convert(vec![("main.tex".into(), tex.into()), ("b.bib".into(), bib.into_bytes())], Limits::default());
 }
 
-/// One that many papers share: only what is cited counts, and only a file that is used is read.
+/// One that many papers share: only what is cited is kept, and a file that isn't used isn't counted.
 #[test]
 fn large_bibliographies() {
     let many: String =
@@ -139,6 +139,11 @@ fn large_bibliographies() {
     assert!(["Number 70000", "Journal", "The Meeting", "2003"].iter().all(|s| kept.contains(s)), "{kept}");
     assert!(matches!(run(bib + " ", limits), Err(Error::Limit(l)) if l.contains("bibliographies")));
 
+    // As LaTeX source it has no more room than other files.
+    let files =
+        vec![("main.tex".into(), b"\\documentclass{article}\\input{b.bib}".to_vec()), ("b.bib".into(), vec![b'x'; 5 << 20])];
+    assert!(matches!(convert(files, limits), Err(Error::Limit(l)) if l.contains("source is too large")));
+
     // Hostile ones: each is read to its end, or until the time is up.
     let limits = Limits { time: Duration::from_secs(1), ..limits };
     let authors = format!("@a{{x,author={{{}Z}},{}", "ab".repeat(9900), "author={Z},".repeat(300_000));
@@ -146,7 +151,8 @@ fn large_bibliographies() {
     let tiny = (0..200_000).map(|i| format!("@a{{{i}}}")).collect();
     for bib in [authors, nested, tiny, "@a{x,title={".to_owned() + &"a and ".repeat(300_000), "@".repeat(2_000_000)] {
         let (t, start) = (Instant::now(), bib[..30].to_owned());
-        assert!(matches!(run(bib, limits), Ok(_) | Err(Error::Limit(_))));
+        // A panic would be the limit "could not be converted".
+        assert!(!matches!(run(bib, limits), Err(Error::Limit(l)) if l.contains("could not")), "{start}");
         assert!(t.elapsed() < Duration::from_secs(10), "{start} {:?}", t.elapsed());
     }
 }
