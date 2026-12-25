@@ -3,9 +3,14 @@ import { useDisclosure } from "@/hooks/useDisclosure";
 import { buttonClasses, iconButtonClasses } from "@/components/ui/Button";
 import { cx } from "@/components/ui/cx";
 
+const menuItemClasses = cx(buttonClasses({ variant: "ghost" }), "w-full justify-start");
+
+/** A full-width, left-aligned row of the menu; it closes the menu after its action. `pressed` marks a switch. */
+type MenuItem = (label: ReactNode, action: (() => void) | undefined, pressed?: boolean) => ReactNode;
+
 interface Props {
-  /** Menu contents; call `close` after an action runs. */
-  children: (close: () => void) => ReactNode;
+  /** Menu contents; `item` makes the rows. */
+  children: (item: MenuItem) => ReactNode;
 }
 
 /**
@@ -15,6 +20,20 @@ interface Props {
 export function ToolbarMenu({ children }: Props) {
   const { open, toggle, close, rootRef, buttonRef, onBlur } = useDisclosure();
   const panelId = useId();
+
+  const item: MenuItem = (label, action, pressed) => (
+    <button
+      type="button"
+      aria-pressed={pressed}
+      className={menuItemClasses}
+      onClick={() => {
+        action?.();
+        close();
+      }}
+    >
+      {label}
+    </button>
+  );
 
   return (
     <div ref={rootRef} className="relative" onBlur={onBlur}>
@@ -39,11 +58,8 @@ export function ToolbarMenu({ children }: Props) {
         hidden={!open}
         className="absolute top-full right-0 z-40 mt-1 w-60 rounded-card border border-raised-edge bg-raised p-2 shadow-raised"
       >
-        {children(close)}
+        {children(item)}
       </div>
     </div>
   );
 }
-
-/** A full-width, left-aligned action row inside the More menu. */
-export const menuItemClasses = cx(buttonClasses({ variant: "ghost" }), "w-full justify-start");
