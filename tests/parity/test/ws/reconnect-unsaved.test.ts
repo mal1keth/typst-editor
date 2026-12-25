@@ -2,13 +2,10 @@
 // - A crash is the server process SIGKILLed (down) and a new one started on the same port and data
 //   dir (up); the server's timers are its env at start.
 // - D-201, D-203: release keeps draining until saved.
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
-import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import WsWebSocket from "ws";
-import { authCookie } from "../../src/auth.js";
-import { createProject, createShareLink, createUser, openDb, projectDir, type Db } from "../../src/db.js";
-import { startServer, stopAll, type TestServer } from "../../src/server.js";
+import { createProject, createShareLink } from "../../src/db.js";
+import { stopAll } from "../../src/server.js";
 import {
   closeClients,
   fakeWindow,
@@ -23,90 +20,35 @@ import {
   type ClientModuleExt,
   type TestSocket,
 } from "../../src/web-client.js";
+import { disk, down, FAST, startWorld, timerEnv, type Timers, up, type World } from "../../src/world.js";
+import { sleep } from "../../src/util.js";
+import { until } from "../../src/ws.js";
 
 const FILE = "main.typ";
 const INITIAL = "Hello world";
-interface Timers {
-  saveMs: number;
-  gcMs: number;
-}
-const FAST: Timers = { saveMs: 200, gcMs: 200 };
-
-const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
-
-/** Waits until `check` passes; throws after `ms`. */
-async function until(check: () => boolean, label: string, ms = 5000): Promise<void> {
-  const deadline = Date.now() + ms;
-  while (!check()) {
-    if (Date.now() > deadline) throw new Error(`timeout: ${label}`);
-    await sleep(20);
-  }
-}
 
 let client: ClientModuleExt;
 
-interface Running {
-  server: TestServer;
-  db: Db;
-  ownerId: string;
-  ownerCookie: string;
-}
-const runs: Running[] = [];
 const direct: ClientCollab[] = [];
 
-const timerEnv = (t: Timers): Record<string, string> => ({
-  YJS_SAVE_DEBOUNCE_MS: String(t.saveMs),
-  YJS_GC_MS: String(t.gcMs),
-});
-
 /** Starts a server with these timers, with an owner. */
-async function startWith(timers: Timers): Promise<Running> {
-  const server = await startServer({ env: timerEnv(timers) });
-  const db = openDb(server);
-  const ownerId = createUser(db, "Owner");
-  const r = { server, db, ownerId, ownerCookie: await authCookie(ownerId) };
-  runs.push(r);
-  return r;
-}
+const startWith = (timers: Timers): Promise<World> => startWorld({ env: timerEnv(timers) });
 
-/** A crash: the server process is killed; the documents in memory go with it. */
-async function down(r: Running): Promise<void> {
-  await r.server.stop("SIGKILL");
-}
-
-/** The server comes back on the same port and data dir, with these timers. */
-async function up(r: Running, timers: Timers): Promise<Running> {
-  r.server = await startServer({
-    dataDir: r.server.dataDir,
-    port: r.server.port,
-    env: { ...r.server.env, ...timerEnv(timers) },
-  });
-  return r;
-}
-
-const project = (r: Running, files: Record<string, string> = { [FILE]: INITIAL }) =>
+const project = (r: World, files: Record<string, string> = { [FILE]: INITIAL }) =>
   createProject(r.server, r.db, r.ownerId, files);
 
-function disk(r: Running, projectId: string): string | null {
-  try {
-    return readFileSync(join(projectDir(r.server, projectId), FILE), "utf8");
-  } catch {
-    return null;
-  }
-}
-
 /** Opens a web client on FILE; with the owner's cookie by default, none with a share link. */
-function openClient(r: Running, projectId: string, opts: { shareToken?: string } = {}): Client {
+function openClient(r: World, projectId: string, opts: { shareToken?: string } = {}): Client {
   return openWebClient(r.server, projectId, {
     file: FILE,
     shareToken: opts.shareToken,
-    cookie: opts.shareToken === undefined ? r.ownerCookie : undefined,
+    cookie: opts.shareToken === undefined ? r.cookie : undefined,
   });
 }
 
 /** A second setupCollaboration on the same file, as the app does when it reopens it. */
 function setupAgain(
-  r: Running,
+  r: World,
   projectId: string,
   callbacks: {
     onRemoteUpdate?: (text: string) => void;
@@ -114,7 +56,7 @@ function setupAgain(
     onReplaced?: (text: string) => void;
   } = {},
 ): ClientCollab {
-  const collab = withCookie(r.ownerCookie, () =>
+  const collab = withCookie(r.cookie, () =>
     client.setupCollaboration(
       projectId,
       FILE,
@@ -150,18 +92,11 @@ afterEach(async () => {
   client?.discardCollaborations();
   client?.clearCollabNotices();
   shim.reset();
-  for (const r of runs.splice(0)) {
-    r.db.close();
-    await r.server.stop();
-  }
-});
-
-afterAll(async () => {
   await stopAll();
 });
 
 /** A synced tab, then a server that goes down; " offline" is typed into the tab. */
-async function offlineTab(): Promise<{ projectId: string; r: Running; a: ClientCollab }> {
+async function offlineTab(): Promise<{ projectId: string; r: World; a: ClientCollab }> {
   const r = await startWith(FAST);
   const projectId = project(r);
   const { collab: a } = openClient(r, projectId);

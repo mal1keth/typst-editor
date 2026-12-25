@@ -1,20 +1,11 @@
-import {
-  lstatSync,
-  mkdirSync,
-  mkdtempSync,
-  readFileSync,
-  rmSync,
-  symlinkSync,
-  writeFileSync,
-} from "node:fs";
-import { tmpdir } from "node:os";
+import { lstatSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it } from "vitest";
 import { createProject, createUser, openDb, projectDir, type Db } from "../../src/db.js";
 import { request } from "../../src/http.js";
-import { startServer, stopAll, type TestServer } from "../../src/server.js";
+import { scratchDir, startServer, type TestServer } from "../../src/server.js";
 
-const T = mkdtempSync(join(tmpdir(), "parity-k3-"));
+const T = scratchDir("parity-k3-");
 const LOGO = Buffer.from(
   "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAE0lEQVR4nGP4z8DAwAAh/v//DwAg7gX7B6WHCAAAAABJRU5ErkJggg==",
   "base64",
@@ -132,11 +123,8 @@ function countProjects(db: Db): number {
   return r.n;
 }
 
-const dbs: Db[] = [];
 function open(s: TestServer): Db {
-  const db = openDb(s);
-  dbs.push(db);
-  return db;
+  return openDb(s);
 }
 
 async function restart(
@@ -149,12 +137,6 @@ async function restart(
   const next = await startServer({ dataDir: s.dataDir, env });
   return { s: next, db: open(next) };
 }
-
-afterAll(async () => {
-  for (const db of dbs) if (db.open) db.close();
-  await stopAll();
-  rmSync(T, { recursive: true, force: true });
-});
 
 describe("seedTemplates", () => {
   let F: string;

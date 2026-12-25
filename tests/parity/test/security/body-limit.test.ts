@@ -1,9 +1,9 @@
 import http from "node:http";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it } from "vitest";
 import { authCookie } from "../../src/auth.js";
 import { createProject, createUser, openDb, type Db } from "../../src/db.js";
 import { request } from "../../src/http.js";
-import { startServer, stopAll, type TestServer } from "../../src/server.js";
+import { startServer, type TestServer } from "../../src/server.js";
 
 const MAX = 10485760;
 const TOO_LARGE = { error: "Request body too large" };
@@ -67,11 +67,6 @@ beforeAll(async () => {
   const owner = createUser(db, "Owner", { authProvider: "local" });
   P = createProject(server, db, owner, { "main.typ": "= Hello" });
   cookie = await authCookie(owner);
-});
-
-afterAll(async () => {
-  db?.close();
-  await stopAll();
 });
 
 describe("request body size limit", () => {

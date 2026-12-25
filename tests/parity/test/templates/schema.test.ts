@@ -208,28 +208,15 @@ const OLD_SCHEMA_SQL = `
 `;
 
 const dirs: string[] = [];
-const dbs: Db[] = [];
 let s: TestServer;
 let db: Db;
 
-function track(d: Db): Db {
-  dbs.push(d);
-  return d;
-}
-
 beforeAll(async () => {
   s = await startServer();
-  db = track(openDb(s));
+  db = openDb(s);
 });
 
 afterAll(async () => {
-  for (const d of dbs) {
-    try {
-      d.close();
-    } catch {
-      // already closed
-    }
-  }
   await stopAll();
   for (const d of dirs) rmSync(d, { recursive: true, force: true });
 });
@@ -239,7 +226,7 @@ describe("schema: guests and templates", () => {
     db.close();
     await s.stop();
     s = await startServer({ dataDir: s.dataDir });
-    db = track(openDb(s));
+    db = openDb(s);
     assertSchema(db);
   });
 
@@ -300,7 +287,7 @@ describe("schema: guests and templates", () => {
     old.close();
 
     let s7 = await startServer({ dataDir: D });
-    let db7 = track(openDb(s7));
+    let db7 = openDb(s7);
     expect(columnNames(db7, "users")).toEqual(expect.arrayContaining(["password_hash", "last_seen_at"]));
     const project = db7
       .prepare("SELECT name, owner_id, is_template, template_slug FROM projects WHERE id = 'p1'")
@@ -323,7 +310,7 @@ describe("schema: guests and templates", () => {
     db7.close();
     await s7.stop();
     s7 = await startServer({ dataDir: D });
-    db7 = track(openDb(s7));
+    db7 = openDb(s7);
     assertSchema(db7);
     const again = db7
       .prepare("SELECT name, owner_id, is_template, template_slug FROM projects WHERE id = 'p1'")

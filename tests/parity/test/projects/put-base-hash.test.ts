@@ -3,19 +3,18 @@
 // Absent or non-string baseHash is unconditional.
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it } from "vitest";
 import * as Y from "yjs";
 import { authCookie } from "../../src/auth.js";
 import { createProject, createUser, openDb, projectDir, type Db } from "../../src/db.js";
 import { request } from "../../src/http.js";
-import { startServer, stopAll, type TestServer } from "../../src/server.js";
-import { connect, docText, syncDoc, textHash, until, updateFrame, serverText, type WsConn } from "../../src/ws.js";
+import { startServer, type TestServer } from "../../src/server.js";
+import { connect, docText, syncDoc, textHash, until, serverText, insertAndSend } from "../../src/ws.js";
 
 let server: TestServer;
 let db: Db;
 let owner: string;
 let cookie: string;
-const conns: WsConn[] = [];
 
 beforeAll(async () => {
   server = await startServer({ env: { YJS_SAVE_DEBOUNCE_MS: "60000", YJS_GC_MS: "60000" } });
@@ -23,12 +22,6 @@ beforeAll(async () => {
   owner = createUser(db, "Owner");
   cookie = await authCookie(owner);
 }, 90_000);
-
-afterAll(async () => {
-  for (const c of conns) c.terminate();
-  db?.close();
-  await stopAll();
-});
 
 const disk = (p: string, file = "main.typ") => readFileSync(join(projectDir(server, p), file), "utf8");
 const put = (p: string, json: Record<string, unknown>, file = "main.typ") =>
@@ -77,12 +70,9 @@ describe("PUT honours baseHash (D-320.3)", () => {
   it("a dirty open document: the flushed live text is the base", async () => {
     const p = createProject(server, db, owner, { "main.typ": "base" });
     const conn = connect(server, p, "main.typ", { cookie });
-    conns.push(conn);
     const sync = await conn.next("sync", { ms: 10_000 });
     const doc = syncDoc(sync);
-    const before = Y.encodeStateVector(doc);
-    doc.getText("content").insert(0, "LIVE ");
-    conn.sendRaw(updateFrame(Y.encodeStateAsUpdate(doc, before), { seq: 1 }));
+    insertAndSend(conn, doc, 0, "LIVE ", { seq: 1 });
     await until(async () => (await serverText(server, p, "main.typ", { cookie })) === "LIVE base", "server holds LIVE base");
 
     const stale = await put(p, { content: "put text", baseHash: textHash("base") });

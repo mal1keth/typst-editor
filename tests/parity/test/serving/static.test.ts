@@ -1,9 +1,8 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it } from "vitest";
 import { request } from "../../src/http.js";
-import { startServer, stopAll, type TestServer } from "../../src/server.js";
+import { scratchDir, startServer, type TestServer } from "../../src/server.js";
 
 // The shape of the built apps/web/dist/index.html.
 const INDEX_HTML = `<!doctype html>
@@ -38,7 +37,7 @@ let P: TestServer;
 let DEV: TestServer;
 
 beforeAll(async () => {
-  T = mkdtempSync(join(tmpdir(), "parity-k3-"));
+  T = scratchDir("parity-k3-");
   const W = join(T, "web");
   mkdirSync(join(W, "assets"), { recursive: true });
   mkdirSync(join(W, "fonts", "typst"), { recursive: true });
@@ -52,11 +51,6 @@ beforeAll(async () => {
   writeFileSync(join(T, "secret.txt"), "parity-secret");
   P = await startServer({ production: true, env: { WEB_DIST: W } });
   DEV = await startServer({ env: { WEB_DIST: W } });
-});
-
-afterAll(async () => {
-  await stopAll();
-  rmSync(T, { recursive: true, force: true });
 });
 
 describe("serving WEB_DIST", () => {

@@ -1,18 +1,10 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it } from "vitest";
 import { authCookie } from "../../src/auth.js";
-import {
-  addCollaborator,
-  createGuest,
-  createProject,
-  createUser,
-  openDb,
-  projectDir,
-  type Db,
-} from "../../src/db.js";
+import { addCollaborator, createGuest, createProject, createUser, openDb, projectDir, type Db } from "../../src/db.js";
 import { request } from "../../src/http.js";
-import { startServer, stopAll, type TestServer } from "../../src/server.js";
+import { startServer, type TestServer } from "../../src/server.js";
 
 const FILE_CAP = 5 * 1024 * 1024;
 const NOT_STRING = { error: "Content must be a string" };
@@ -24,11 +16,6 @@ let db: Db;
 beforeAll(async () => {
   server = await startServer();
   db = openDb(server);
-});
-
-afterAll(async () => {
-  db?.close();
-  await stopAll();
 });
 
 function onDisk(P: string, path: string): boolean {

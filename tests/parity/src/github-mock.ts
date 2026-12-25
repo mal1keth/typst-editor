@@ -1,5 +1,6 @@
 import http from "node:http";
 import type { AddressInfo } from "node:net";
+import { atEnd } from "./server.js";
 
 interface MockRequest {
   method: string;
@@ -84,7 +85,7 @@ export async function startGithubMock(): Promise<GithubMock> {
   const port = (server.address() as AddressInfo).port;
   const url = `http://127.0.0.1:${port}`;
 
-  return {
+  const mock: GithubMock = {
     url,
     oauthUrl: `${url}/oauth`,
     apiUrl: `${url}/api`,
@@ -99,4 +100,6 @@ export async function startGithubMock(): Promise<GithubMock> {
       });
     },
   };
+  atEnd(() => mock.close());
+  return mock;
 }

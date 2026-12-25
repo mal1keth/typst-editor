@@ -1,13 +1,13 @@
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join, relative } from "node:path";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it } from "vitest";
 import { authCookie } from "../../src/auth.js";
 import { createProject, createUser, openDb, projectDir, type Db } from "../../src/db.js";
 import { request } from "../../src/http.js";
-import { startServer, stopAll, type TestServer } from "../../src/server.js";
+import { startServer, type TestServer } from "../../src/server.js";
 
 let server: TestServer;
-let db: Db | undefined;
+let db!: Db;
 let owner: string;
 let P: string;
 let cookie: string;
@@ -17,20 +17,10 @@ const INVALID = { error: "Invalid path" };
 beforeAll(async () => {
   server = await startServer();
   db = openDb(server);
-  owner = createUser(theDb(), "Owner", { authProvider: "local" });
-  P = createProject(server, theDb(), owner, { "main.typ": "= Hello" });
+  owner = createUser(db, "Owner", { authProvider: "local" });
+  P = createProject(server, db, owner, { "main.typ": "= Hello" });
   cookie = await authCookie(owner);
 });
-
-afterAll(async () => {
-  db?.close();
-  await stopAll();
-});
-
-function theDb(): Db {
-  if (!db) throw new Error("db not opened");
-  return db;
-}
 
 function post(id: string, body: unknown) {
   return request(server, "POST", `/api/projects/${id}/files`, { cookie, json: body });
@@ -123,7 +113,7 @@ describe("resolveProjectPath: file paths", () => {
 
 describe("storage functions use the helper", () => {
   it("round-trips notes..old.typ with its name intact", async () => {
-    const Q = createProject(server, theDb(), owner, {});
+    const Q = createProject(server, db, owner, {});
     const r = await put(Q, "notes..old.typ", "dots inside a name");
     expect(r.status).toBe(200);
     const g = await get(Q, "notes..old.typ");
@@ -136,7 +126,7 @@ describe("storage functions use the helper", () => {
   });
 
   it("round-trips a/b..c/d.typ", async () => {
-    const Q2 = createProject(server, theDb(), owner, {});
+    const Q2 = createProject(server, db, owner, {});
     const r = await put(Q2, "a/b..c/d.typ", "nested");
     expect(r.status).toBe(200);
     const g = await get(Q2, "a/b..c/d.typ");
@@ -170,8 +160,8 @@ describe("storage functions use the helper", () => {
 
 describe("resolveProjectPath: project IDs", () => {
   function renamed(newId: string): string {
-    const R = createProject(server, theDb(), owner, {});
-    theDb().prepare("UPDATE projects SET id = ? WHERE id = ?").run(newId, R);
+    const R = createProject(server, db, owner, {});
+    db.prepare("UPDATE projects SET id = ? WHERE id = ?").run(newId, R);
     return newId;
   }
 

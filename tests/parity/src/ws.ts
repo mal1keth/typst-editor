@@ -1,10 +1,13 @@
-// A raw protocol-v2 client for /ws/yjs, shared by every WebSocket parity test (both servers).
+// A raw protocol-v2 client for /ws/yjs, shared by every WebSocket parity test.
 // It sends and records exactly what it is told to, with none of the web client's behaviour;
 // src/web-client.ts drives the real client.
 import { createHash } from "node:crypto";
-import WebSocket from "ws";
 import * as Y from "yjs";
 import type { TestServer } from "./server.js";
+import { openSocket, type Socket, socketPath } from "./socket.js";
+import { sleep } from "./util.js";
+
+export type { CloseInfo } from "./socket.js";
 
 /** A JSON message from the server: `sync`, `update`, `saved`, `restored`, `presence`. */
 export interface ServerMsg {
@@ -37,29 +40,11 @@ export interface ConnectOptions {
    * `/ws/yjs/<projectId>/<encodeURIComponent(file)>`.
    */
   path?: string;
-  /** Sent as `X-Real-IP` (the server's client IP). SWARM-PATCH(R3-C2): the D-094 per-IP reader rows need it. */
+  /** Sent as `X-Real-IP` (the server's client IP). */
   realIp?: string;
 }
 
-export interface CloseInfo {
-  code: number;
-  reason: string;
-}
-
-export interface WsConn {
-  readonly ws: WebSocket;
-  /** Every message the server sent, in order of arrival. */
-  readonly messages: ServerMsg[];
-  /**
-   * Resolves when the socket is closed. A refused upgrade (an HTTP status instead of 101)
-   * and a connection error resolve as `{ code: 1006, reason: "HTTP <status>" or the error }`.
-   */
-  readonly closed: Promise<CloseInfo>;
-  /**
-   * The first message of `type` at index `after` (default 0) or later, already received or
-   * arriving within `ms` (default 3000). Rejects on timeout, or if the socket closes first.
-   */
-  next(type: string, opts?: { after?: number; ms?: number }): Promise<ServerMsg>;
+export interface WsConn extends Socket<ServerMsg> {
   /** How many messages of `type` arrived so far (every message if `type` is left out). */
   count(type?: string): number;
   /** Sends a JSON message. */
@@ -69,98 +54,29 @@ export interface WsConn {
   /** Stops reading from the socket, so what the server sends queues up. */
   pause(): void;
   resume(): void;
-  /** Drops the connection without a closing handshake. */
-  terminate(): void;
 }
 
 /** Opens a socket to the server's /ws/yjs route. Does not wait for the upgrade. */
-export function connect(
-  server: TestServer,
-  projectId: string,
-  file: string,
-  opts: ConnectOptions = {},
-): WsConn {
-  const query: string[] = [];
-  const v = opts.v === undefined ? "2" : opts.v;
-  if (v !== null) query.push(`v=${encodeURIComponent(v)}`);
-  if (opts.session !== undefined) query.push(`session=${encodeURIComponent(opts.session)}`);
-  if (opts.shareToken !== undefined) query.push(`shareToken=${encodeURIComponent(opts.shareToken)}`);
-  if (opts.token !== undefined) query.push(`token=${encodeURIComponent(opts.token)}`);
-  const path = opts.path ?? `/ws/yjs/${projectId}/${encodeURIComponent(file)}`;
-  const url = `${server.wsBase}${path}${query.length > 0 ? `?${query.join("&")}` : ""}`;
-  const headers: Record<string, string> = opts.cookie === undefined ? {} : { Cookie: opts.cookie };
-  if (opts.realIp !== undefined) headers["X-Real-IP"] = opts.realIp;
-  const ws = new WebSocket(url, { headers });
-
-  const messages: ServerMsg[] = [];
-  const waiting = new Set<() => void>();
-  let closeInfo: CloseInfo | null = null;
-  const wake = () => {
-    for (const w of [...waiting]) w();
-  };
-  const closed = new Promise<CloseInfo>((resolve) => {
-    const done = (info: CloseInfo) => {
-      if (closeInfo) return;
-      closeInfo = info;
-      resolve(info);
-      wake();
-    };
-    ws.on("close", (code, reason) => done({ code, reason: reason.toString("utf-8") }));
-    ws.on("unexpected-response", (_req, res) => {
-      res.resume();
-      done({ code: 1006, reason: `HTTP ${res.statusCode}` });
-    });
-    ws.on("error", (err) => done({ code: 1006, reason: String(err.message) }));
-  });
-  ws.on("message", (data) => {
-    const text = Buffer.isBuffer(data) ? data.toString("utf-8") : Buffer.concat(data as Buffer[]).toString("utf-8");
+export function connect(server: TestServer, projectId: string, file: string, opts: ConnectOptions = {}): WsConn {
+  const { session, shareToken, token, cookie, realIp } = opts;
+  const v = opts.v === undefined ? "2" : (opts.v ?? undefined);
+  const read = (data: Buffer): ServerMsg => {
+    const text = data.toString("utf-8");
     try {
-      messages.push(JSON.parse(text) as ServerMsg);
+      return JSON.parse(text) as ServerMsg;
     } catch {
-      messages.push({ type: "<unparsed>", text });
+      return { type: "<unparsed>", text };
     }
-    wake();
-  });
-
+  };
+  const query = { v, session, shareToken, token };
+  const s = openSocket(server, { path: opts.path ?? socketPath(projectId, file), query, cookie, realIp }, read, (m) => m.type);
   return {
-    ws,
-    messages,
-    closed,
-    next(type, o = {}) {
-      const after = o.after ?? 0;
-      const ms = o.ms ?? 3000;
-      const find = () => {
-        for (let i = after; i < messages.length; i++) if (messages[i].type === type) return messages[i];
-        return undefined;
-      };
-      return new Promise<ServerMsg>((resolve, reject) => {
-        const check = () => {
-          const m = find();
-          if (m) return finish(() => resolve(m));
-          if (closeInfo) {
-            const c = closeInfo;
-            return finish(() => reject(new Error(`closed with ${c.code} "${c.reason}" before a ${type} message`)));
-          }
-        };
-        const timer = setTimeout(
-          () => finish(() => reject(new Error(`timeout: no ${type} message within ${ms} ms`))),
-          ms,
-        );
-        const finish = (fn: () => void) => {
-          clearTimeout(timer);
-          waiting.delete(check);
-          fn();
-        };
-        waiting.add(check);
-        check();
-      });
-    },
-    count: (type) => (type === undefined ? messages.length : messages.filter((m) => m.type === type).length),
-    send: (msg) => ws.send(JSON.stringify(msg)),
-    sendRaw: (data) => (typeof data === "string" ? ws.send(data) : ws.send(data, { binary: true })),
-    pause: () => ws.pause(),
-    resume: () => ws.resume(),
-    terminate: () => ws.terminate(),
+    ...s,
+    count: (type) => (type === undefined ? s.messages.length : s.messages.filter((m) => m.type === type).length),
+    send: (msg) => s.ws.send(JSON.stringify(msg)),
+    sendRaw: (data) => (typeof data === "string" ? s.ws.send(data) : s.ws.send(data, { binary: true })),
+    pause: () => s.ws.pause(),
+    resume: () => s.ws.resume(),
   };
 }
 
@@ -193,6 +109,38 @@ export function updateFrame(
   return JSON.stringify(frame);
 }
 
+/** Inserts `text` at `at` in the socket's doc and sends the change as one update frame. */
+export function insertAndSend(conn: WsConn, doc: Y.Doc, at: number, text: string, opts: { seq?: number } = {}): void {
+  const before = Y.encodeStateVector(doc);
+  doc.getText("content").insert(at, text);
+  conn.sendRaw(updateFrame(Y.encodeStateAsUpdate(doc, before), opts));
+}
+
+/** Whether the server has said it saved the socket's updates up to `seq`. */
+export const savedUpTo = (c: WsConn, seq: number) => c.messages.some((m) => m.type === "saved" && (m.seq ?? 0) >= seq);
+
+/** `updates` merged `per` at a time. */
+export function grouped(updates: Uint8Array[], per: number): Uint8Array[] {
+  const out: Uint8Array[] = [];
+  for (let i = 0; i < updates.length; i += per) out.push(Y.mergeUpdates(updates.slice(i, i + per)));
+  return out;
+}
+
+/** The restore message that turns the synced text into `text`, as the web client diffs it. */
+export function restoreOf(sync: ServerMsg, text: string, seq: number) {
+  const doc = syncDoc(sync);
+  const base = Y.encodeStateVector(doc);
+  const ytext = doc.getText("content");
+  const old = ytext.toString();
+  let start = 0;
+  while (start < old.length && start < text.length && old[start] === text[start]) start++;
+  let end = 0;
+  while (end < old.length - start && end < text.length - start && old.at(-1 - end) === text.at(-1 - end)) end++;
+  ytext.delete(start, old.length - start - end);
+  ytext.insert(start, text.slice(start, text.length - end));
+  return { type: "update", base: Array.from(base), data: Array.from(Y.encodeStateAsUpdate(doc, base)), seq };
+}
+
 /** The server's current text for a file, as a new socket's `sync` shows it. */
 export async function serverText(
   server: TestServer,
@@ -207,8 +155,6 @@ export async function serverText(
     conn.terminate();
   }
 }
-
-const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
 /** Waits until `check` passes; throws `timeout: <label>` after `ms` (default 5000). */
 export async function until(check: () => boolean | Promise<boolean>, label: string, ms = 5000): Promise<void> {

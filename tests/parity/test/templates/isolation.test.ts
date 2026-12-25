@@ -1,93 +1,20 @@
-import { randomUUID } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it } from "vitest";
 import { authCookie } from "../../src/auth.js";
-import {
-  createGuest,
-  createProject,
-  createUser,
-  openDb,
-  projectDir,
-  type Db,
-} from "../../src/db.js";
+import { createGuest, createUser, openDb, projectDir, type Db } from "../../src/db.js";
 import { request, type Res } from "../../src/http.js";
-import { startServer, stopAll, type TestServer } from "../../src/server.js";
+import { startServer, type TestServer } from "../../src/server.js";
+import { makeTemplate, copyAsNewGuest } from "../../src/templates.js";
 
 const MAIN = '#import "lib.typ": *\n= Invoice';
 
 let server: TestServer;
 let db: Db;
 let owner: string;
-let n = 0;
-let ipN = 0;
-
-interface Made {
-  id: string;
-  slug: string;
-  name: string;
-}
-
-function newIp(): string {
-  ipN++;
-  return "10.3." + Math.floor(ipN / 250) + "." + ((ipN % 250) + 1);
-}
-
-function makeTemplate(
-  files: Record<string, string> = { "main.typ": MAIN, "lib.typ": "#let x = 1" },
-  isTemplate = true,
-): Made {
-  n++;
-  const slug = "tpl-" + n;
-  const name = "Template " + n;
-  const id = createProject(server, db, owner, files, {
-    name,
-    isTemplate,
-    templateSlug: slug,
-    templateCategory: "legal",
-    templateDescription: "Description " + n,
-    templateOrder: n,
-    templateUpdated: "2026-12",
-  });
-  for (const [path, content] of Object.entries(files)) {
-    db.prepare(
-      "INSERT INTO project_files (id, project_id, path, is_directory, size_bytes) VALUES (?, ?, ?, 0, ?)",
-    ).run(randomUUID(), id, path, Buffer.byteLength(content));
-  }
-  return { id, slug, name };
-}
-
-function copy(slug: string, opts: { cookie?: string; ip?: string } = {}): Promise<Res> {
-  return request(server, "POST", "/api/templates/" + slug + "/copy", {
-    cookie: opts.cookie,
-    headers: { "x-real-ip": opts.ip ?? newIp() },
-  });
-}
-
-function sessionCookie(res: Res): string | null {
-  for (const line of res.setCookies) {
-    if (!line.startsWith("token=")) continue;
-    const value = (line.split(";")[0] ?? "").slice("token=".length);
-    if (value !== "") return "token=" + value;
-  }
-  return null;
-}
 
 function row(id: string): Record<string, unknown> | undefined {
   return db.prepare("SELECT * FROM projects WHERE id=?").get(id) as Record<string, unknown> | undefined;
-}
-
-async function copyAsNewGuest(
-  slug: string,
-): Promise<{ cookie: string; projectId: string; userId: string }> {
-  const res = await copy(slug);
-  expect(res.status).toBe(201);
-  const projectId = res.json<{ projectId: string }>().projectId;
-  return {
-    cookie: sessionCookie(res)!,
-    projectId,
-    userId: row(projectId)!.owner_id as string,
-  };
 }
 
 function readFile(projectId: string, path: string): string | null {
@@ -101,16 +28,11 @@ beforeAll(async () => {
   owner = createUser(db, "Template owner");
 });
 
-afterAll(async () => {
-  db.close();
-  await stopAll();
-});
-
 describe("isolation between visitors", () => {
   it("guest A cannot GET, PUT or delete guest B's copy over HTTP (403/404)", async () => {
-    const t = makeTemplate();
-    const a = await copyAsNewGuest(t.slug);
-    const b = await copyAsNewGuest(t.slug);
+    const t = makeTemplate(server, db, owner);
+    const a = await copyAsNewGuest(server, db, t.slug);
+    const b = await copyAsNewGuest(server, db, t.slug);
     expect(a.userId).not.toBe(b.userId);
 
     const base = "/api/projects/" + b.projectId;
@@ -144,7 +66,7 @@ describe("isolation between visitors", () => {
   });
 
   it("PUT to a template project's file by a non-owner is refused", async () => {
-    const t = makeTemplate();
+    const t = makeTemplate(server, db, owner);
     const guest = createGuest(db);
     const user = createUser(db, "Real");
     const url = "/api/projects/" + t.id + "/files/main.typ";

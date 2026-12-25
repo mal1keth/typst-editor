@@ -1,12 +1,14 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { beforeAll, describe, expect, it } from 'vitest';
 import { authCookie } from '../../src/auth.js';
 import { createProject, createUser, openDb, projectDir, type Db } from '../../src/db.js';
 import { startGithubMock, type GithubMock } from '../../src/github-mock.js';
 import { request } from '../../src/http.js';
-import { startServer, stopAll, type TestServer } from '../../src/server.js';
+import { startServer, type TestServer } from '../../src/server.js';
 import { FakeGithub, gitBlobSha } from './fake-github.js';
+import { sleep } from "../../src/util.js";
+import { waitForHistory, patch } from "../../src/history.js";
 
 // D-065: a save keeps the file's line endings.
 
@@ -32,35 +34,11 @@ beforeAll(async () => {
   ownerCookie = await authCookie(O);
 });
 
-afterAll(async () => {
-  db.close();
-  await stopAll();
-  await mock.close();
-});
-
-const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
-
-async function waitForHistory(projectId: string, n: number): Promise<void> {
-  const deadline = Date.now() + 2000;
-  for (;;) {
-    const row = db
-      .prepare('SELECT COUNT(*) AS n FROM edit_history WHERE project_id = ?')
-      .get(projectId) as { n: number };
-    if (row.n >= n) return;
-    if (Date.now() > deadline) throw new Error('history not written for ' + projectId);
-    await sleep(25);
-  }
-}
-
 function historyCount(projectId: string): number {
   const row = db
     .prepare('SELECT COUNT(*) AS n FROM edit_history WHERE project_id = ?')
     .get(projectId) as { n: number };
   return row.n;
-}
-
-function patch(p: string, hunks: string): string {
-  return 'Index: ' + p + '\n' + '='.repeat(67) + '\n--- ' + p + '\t\n+++ ' + p + '\t\n' + hunks;
 }
 
 interface FileRow {
@@ -136,7 +114,7 @@ describe('line endings outside the editor', () => {
   it('D-904: the history of that save has no carriage returns', async () => {
     const P = plain('crlf-hist', { 'main.typ': CRLF });
     expect((await put(P, 'main.typ', { content: LF_EDIT })).status).toBe(200);
-    await waitForHistory(P, 1);
+    await waitForHistory(db, P, 1);
     const rows = fileRows(P);
     expect(rows).toHaveLength(1);
     expect(rows[0].diff_type).toBe('modify');
@@ -245,7 +223,7 @@ describe('line endings outside the editor', () => {
     expect(res.status).toBe(200);
     expect(res.json()).toEqual({ pulled: true, commitSha: c2, fileCount: 1 });
     expect(disk(P, 'a.typ')).toBe('x\r\nY\r\n');
-    await waitForHistory(P, 1);
+    await waitForHistory(db, P, 1);
     expect(fileRows(P)).toEqual([
       {
         file_path: 'a.typ',

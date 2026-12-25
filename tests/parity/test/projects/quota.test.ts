@@ -1,20 +1,11 @@
 // D-440: the per-account disk quota and the free-disk guard on HTTP writes.
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { authCookie } from "../../src/auth.js";
-import {
-  addCollaborator,
-  createProject,
-  createGuest,
-  createUser,
-  openDb,
-  projectDir,
-  type Db,
-} from "../../src/db.js";
+import { addCollaborator, createProject, createGuest, createUser, openDb, projectDir, type Db } from "../../src/db.js";
 import { request } from "../../src/http.js";
-import { startServer, stopAll, type TestServer } from "../../src/server.js";
+import { scratchDir, startServer, stopAll, type TestServer } from "../../src/server.js";
 
 const MIB = 1024 * 1024;
 const QUOTA = {
@@ -40,7 +31,7 @@ describe("account quota and free-disk guard", () => {
   let dbC: Db;
 
   beforeAll(async () => {
-    T = mkdtempSync(join(tmpdir(), "parity-quota-"));
+    T = scratchDir("parity-quota-");
     const tpl = join(T, "templates", "quota-tpl");
     mkdirSync(tpl, { recursive: true });
     writeFileSync(
@@ -58,13 +49,7 @@ describe("account quota and free-disk guard", () => {
     dbC = openDb(c);
   }, 90_000);
 
-  afterAll(async () => {
-    dbA?.close();
-    dbB?.close();
-    dbC?.close();
-    await stopAll();
-    if (T) rmSync(T, { recursive: true, force: true });
-  });
+  afterAll(stopAll);
 
   const onDisk = (s: TestServer, p: string, path: string) => existsSync(join(projectDir(s, p), path));
   const put = (s: TestServer, cookie: string, p: string, path: string, content: string) =>
