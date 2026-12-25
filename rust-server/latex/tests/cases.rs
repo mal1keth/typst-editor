@@ -139,6 +139,19 @@ $ b $ <eq-2>"#,
             r#"$\boxed{\begin{aligned} x = 1, y = 2 \end{aligned}}$"#,
             r#"$#box(stroke: 0.5pt, inset: 4pt, $display(x = 1\, y = 2)$)$"#,
         ),
+        (r#"$n\text{th}$ $x \text{ if } y$ $1{,}000$ $x_{\text{for }i}$"#, r#"$n"th"$ $x "if" y$ $1","000$ $x_("for" i)$"#),
+        (
+            r#"${-}1$ $\underbrace{a+b}_{i,j}$ $\cancelto{0}{x}$ ${\bf a \over b}$ $\genfrac{}{}{}{0}{a}{b}$"#,
+            r#"$class("normal", -) 1$ $underbrace(a + b, i\, j)$ $cancel(x)^0$ $frac(bold(upright(a)), bold(upright(b)))$ $lr(a/b)$"#,
+        ),
+        (
+            r#"$\begin{Vmatrix} a\enspace \\ b \end{Vmatrix}$ $\begin{array}{cc}\multicolumn{2}{c}{A}\\ a & b\end{array}$"#,
+            r#"$mat(delim: "‖", a #h(0.5em) ; b)$ $mat(delim: #none, A, ""; a, b)$"#,
+        ),
+        (
+            r#"$\frac{\text{$x: y$}}{2}$ $√$ $\frac{⟦a}{b}$ $\operatorname{\$}$"#,
+            r#"$frac(x : y, 2)$ $\√$ $frac(\⟦ a, b)$ $op(\$)$"#,
+        ),
     ]);
 }
 

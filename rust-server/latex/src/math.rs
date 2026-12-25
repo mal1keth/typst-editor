@@ -46,6 +46,7 @@ fn taken(name: &str) -> bool {
         || !name.chars().all(|c| c.is_ascii_alphabetic())
         || SIGNS.contains(name)
         || names::is("taken", name)
+        || names::is("typst", name)
         || (name.len() == 2 && name.chars().all(|c| c.is_ascii_uppercase()) && name.as_bytes()[0] == name.as_bytes()[1])
 }
 
@@ -281,6 +282,11 @@ impl Parser<'_> {
         }
         self.x.close_group();
         self.depth -= 1;
+        self.switched(out, &from)
+    }
+
+    /// `out` with the font and style switches that stood in it applied.
+    fn switched(&mut self, mut out: Vec<Piece>, from: &[(usize, &str)]) -> Vec<Piece> {
         if from.is_empty() {
             return out;
         }
@@ -342,8 +348,13 @@ impl Parser<'_> {
                 if n == "above" {
                     self.x.arg();
                 }
+                let font = from.iter().rev().find(|f| !matches!(f.1, "display" | "inline" | "script")).map(|f| f.1);
                 let num = std::mem::take(out);
-                let den = self.math_list(until);
+                let num = self.switched(num, from);
+                let mut den = self.math_list(until);
+                if let Some(f) = font {
+                    den = vec![self.font(f, den)];
+                }
                 let p = match n {
                     "choose" => call("binom", &[&num, &den]),
                     "atop" => mat(vec![vec![num], vec![den]], "delim: #none, "),
@@ -497,6 +508,16 @@ impl Parser<'_> {
             return;
         }
         let s = script(&ps);
+        // What stands at a brace is an argument of the brace.
+        let side = if sup { "over" } else { "under" };
+        if base.k == K::Call
+            && base.plain()
+            && ["brace(", "bracket(", "paren("].iter().any(|b| base.s.strip_prefix(side).is_some_and(|s| s.starts_with(b)))
+        {
+            let inner = s.strip_prefix('(').and_then(|s| s.strip_suffix(')')).unwrap_or(&s);
+            base.s.insert_str(base.s.len() - 1, &format!(", {}", for_call(inner)));
+            return;
+        }
         if sup {
             base.sup = Some(s);
         } else {
@@ -529,6 +550,7 @@ impl Parser<'_> {
                             [] => out.push(Piece::new(K::Empty, "")),
                             [p] if p.k == K::Punct && p.plain() => out.push(Piece::new(K::Str, quote(&p.s))),
                             // Braces take the space around a sign away.
+                            [p] if p.s == "-" && p.plain() => out.push(Piece::new(K::Call, "class(\"normal\", -)")),
                             [p] if p.k == K::Rel && p.plain() && p.s.len() == 1 => out.push(Piece::new(K::Str, quote(&p.s))),
                             _ => out.extend(inner),
                         }
@@ -606,6 +628,32 @@ impl Parser<'_> {
             c if c.is_alphanumeric() => Piece::new(K::Id, c),
             '⟨' | '⌊' | '⌈' => Piece::new(K::Open, c),
             '⟩' | '⌋' | '⌉' => Piece::new(K::Close, c),
+            // Typst wants an argument after a root sign, and a partner for any other bracket.
+            '√' | '∛' | '∜' => Piece::new(K::Id, format!("\\{c}")),
+            '⌜'..='⌟'
+            | '〈'
+            | '〉'
+            | '❨'..='❵'
+            | '⟅'
+            | '⟆'
+            | '⟦'..='⟯'
+            | '⦃'..='⦘'
+            | '⧘'..='⧛'
+            | '⧼'
+            | '⧽'
+            | '⸢'..='⸩'
+            | '〈'..='】'
+            | '〔'..='〛'
+            | '（'
+            | '）'
+            | '［'
+            | '］'
+            | '｛'
+            | '｝'
+            | '｟'
+            | '｠'
+            | '｢'
+            | '｣' => Piece::new(K::Id, format!("\\{c}")),
             c => Piece::new(K::Id, c),
         };
         out.push(p);
@@ -614,7 +662,12 @@ impl Parser<'_> {
     /// `\text{...}` and its relatives: words become quoted text, formulas inside stay formulas.
     fn math_text(&mut self, a: &[Token]) -> Vec<Piece> {
         let v = self.as_text(|p| p.inlines_from(a));
-        self.text_pieces(v)
+        let mut out = self.text_pieces(v);
+        // Spaces inside at either end, as in `\text{ if }`, show.
+        let space = |t: Option<&Token>| t.is_some_and(Token::is_space).then(|| Piece::new(K::Space, ""));
+        out.splice(0..0, space(a.first()));
+        out.extend(space(a.last()));
+        out
     }
 
     fn text_pieces(&mut self, v: Vec<Inl>) -> Vec<Piece> {
@@ -926,8 +979,11 @@ impl Parser<'_> {
                 }
             }
             "multicolumn" => {
-                let a = self.read("mmM");
+                let n = self.x.name_arg().parse().unwrap_or(1usize).clamp(1, 200);
+                self.x.count(40 * n as u64);
+                let a = self.read("mM");
                 out.extend(self.math_tokens(&a));
+                out.extend((1..n).map(|_| Piece::new(K::Align, "&")));
                 return;
             }
             "textcolor" => {
@@ -1005,7 +1061,7 @@ impl Parser<'_> {
                     "bmatrix" | "bsmallmatrix" => "delim: \"[\", ",
                     "Bmatrix" => "delim: \"{\", ",
                     "vmatrix" => "delim: \"|\", ",
-                    "Vmatrix" => "delim: \"||\", ",
+                    "Vmatrix" => "delim: \"‖\", ",
                     _ => "delim: #none, ",
                 };
                 mat(g, d)

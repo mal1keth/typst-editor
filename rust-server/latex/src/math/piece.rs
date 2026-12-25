@@ -58,6 +58,10 @@ impl Piece {
     pub(super) fn plain(&self) -> bool {
         self.sub.is_none() && self.sup.is_none() && self.primes == 0
     }
+    /// Whether it is Typst code, such as `#h(1em)`.
+    fn code(&self) -> bool {
+        self.k == K::Hash || self.s.starts_with('#')
+    }
     pub(super) fn mark(&self) -> bool {
         matches!(self.k, K::Label | K::NoNumber | K::Tag | K::HLine)
     }
@@ -121,7 +125,7 @@ pub fn join<'a>(ps: impl IntoIterator<Item = &'a Piece>, args: bool) -> String {
                 text = p.alt.clone();
             }
             // Typst ends code at a `;`.
-            K::Punct if text == ";" && prev.is_some_and(|q| q.k == K::Hash) => text = "\\;".into(),
+            K::Punct if text == ";" && prev.is_some_and(Piece::code) => text = "\\;".into(),
             K::Rows => text = rows_call(&p.inner, args),
             K::Between => text = held(p.s.parse().unwrap_or(0)),
             K::Empty => text = "\"\"".into(),
@@ -158,8 +162,14 @@ pub fn join<'a>(ps: impl IntoIterator<Item = &'a Piece>, args: bool) -> String {
                     // `x_t(u)` would put `(u)` in the subscript.
                     let script = (q.sub.is_some() || q.sup.is_some()) && last.is_alphanumeric();
                     word || script
-                        || matches!(q.k, K::Rel | K::Large | K::Punct | K::Space | K::Bar | K::Str | K::Hash)
-                        || last == '"'
+                        || matches!(q.k, K::Rel | K::Large | K::Punct | K::Space | K::Bar | K::Hash)
+                        || last == '"' && !(q.k == K::Str && q.plain())
+                }
+                // Typst shows the spaces around quoted text.
+                (K::Str, K::Id | K::Num | K::Str | K::Call | K::Frac) | (K::Id | K::Num | K::Call | K::Frac, K::Str)
+                    if q.plain() && !p.code() =>
+                {
+                    false
                 }
                 (K::Num, K::Id) if q.plain() => p.s.chars().count() > 1,
                 (K::Bar, _) | (_, K::Bar) => q.k == K::Rel || p.k == K::Rel || q.k == K::Punct || (last == '|' && first == '|'),
@@ -186,7 +196,7 @@ pub fn join<'a>(ps: impl IntoIterator<Item = &'a Piece>, args: bool) -> String {
     }
     let s = s.trim_matches(' ');
     // Code would take the `;` between the rows of a matrix for its own end.
-    let space = if args && prev.is_some_and(|p| p.k == K::Hash) { " " } else { "" };
+    let space = if args && prev.is_some_and(Piece::code) { " " } else { "" };
     format!("{s}{space}")
 }
 
@@ -219,7 +229,12 @@ pub(super) fn call(f: &str, args: &[&[Piece]]) -> Piece {
 
 /// What may stand after `_` or `^` with no brackets.
 pub(super) fn script(ps: &[Piece]) -> String {
-    let real: Vec<&Piece> = ps.iter().filter(|p| !p.mark() && !(p.k == K::Empty && p.plain())).collect();
+    let blank = |p: &Piece| p.k == K::Space && p.s.is_empty();
+    let mut real: Vec<&Piece> = ps.iter().filter(|p| !p.mark() && !(p.k == K::Empty && p.plain())).collect();
+    while real.last().is_some_and(|p| blank(p)) {
+        real.pop();
+    }
+    let real = &real[real.iter().take_while(|p| blank(p)).count()..];
     if let [p] = real[..] {
         let simple = match p.k {
             K::Id | K::Str | K::Num => true,
@@ -316,7 +331,7 @@ pub(super) fn delim_call(l: &str, r: &str, inner: &[Piece]) -> Piece {
 }
 
 pub(super) fn op_call(body: &str, limits: bool) -> String {
-    let body = if body.starts_with('$') { body.trim_matches('$').to_owned() } else { body.to_owned() };
+    let body = if body.starts_with('$') { body[1..body.len() - 1].to_owned() } else { body.to_owned() };
     if limits {
         format!("op({body}, limits: #true)")
     } else {
@@ -324,7 +339,8 @@ pub(super) fn op_call(body: &str, limits: bool) -> String {
     }
 }
 
-/// A finished formula made safe inside a call: `,` and `;` outside its brackets are signs, not separators.
+/// A finished formula made safe inside a call: `,` and `;` outside its brackets are signs, not
+/// separators, and `a:` names no argument.
 pub(super) fn for_call(m: &str) -> String {
     let mut out = String::with_capacity(m.len());
     let mut depth = 0usize;
@@ -341,6 +357,7 @@ pub(super) fn for_call(m: &str) -> String {
             '(' | '[' | '{' if !quoted => depth += 1,
             ')' | ']' | '}' if !quoted => depth = depth.saturating_sub(1),
             ',' | ';' if !quoted && depth == 0 => out.push('\\'),
+            ':' if !quoted && depth == 0 && !out.ends_with(' ') => out.push(' '),
             _ => {}
         }
         out.push(c);
@@ -374,7 +391,7 @@ pub(super) fn bracketed(l: &str, r: &str, inner: &[Piece]) -> Piece {
         ("[", "]") => Some("delim: \"[\", "),
         ("{", "}") => Some("delim: \"{\", "),
         ("|", "|") => Some("delim: \"|\", "),
-        ("‖", "‖") => Some("delim: \"||\", "),
+        ("‖", "‖") => Some("delim: \"‖\", "),
         _ => None,
     };
     if let (Some(d), [p]) = (delim, inner) {

@@ -44,7 +44,8 @@
 \newcommand{\cfrac}[1][]{\frac}
 \newcommand{\sfrac}{\nicefrac}
 \newcommand{\xfrac}{\nicefrac}
-\newcommand{\genfrac}[6]{\left#1{#5\atop #6}\right#2}
+\newcommand{\genfrac}[6]{\left#1{\ifx\genfrac#3\genfrac\frac{#5}{#6}\else{#5\atop #6}\fi}\right#2}
+\newcommand{\cancelto}[2]{\cancel{#2}^{#1}}
 \newcommand{\dbinom}{\binom}
 \newcommand{\tbinom}{\binom}
 \newcommand{\stackrel}{\overset}
