@@ -2633,6 +2633,15 @@ that hangs is tried again only when the browser gives up on it. The preview also
 reason is in the browser's console. A project that can't be loaded at all still shows its page with Retry.
 Why: on a phone with a weak signal, one cut left the preview empty and an error for good.
 
+## D-510: PDFs of a project are shown in the editor pane
+Decision: a PDF opened from the file list is fetched and shown in an `<iframe>`, by the browser's own viewer. The blob's type is always
+`application/pdf`, so a file that is really HTML only gives the viewer's error. "Open" shows it in a new tab, and is the only way where a page can't
+show a PDF: no `navigator.pdfViewerEnabled`, and iPhones and iPads, which claim it but show the first page only. No PDF library. A file
+whose size changes in the file list is loaded again.
+Limits: the `<iframe>` has no `sandbox`, because Chrome's viewer doesn't load in one. So in Chrome a link clicked in the PDF opens in the editor's own tab;
+Back returns. A script in a PDF runs inside the viewer, without the page's rights, and can show a message box. The tab from "Open" shows a blob that
+is gone once another file is opened, so it can't be reloaded then. A new version of exactly the same size is not noticed.
+
 ## D-509: The preview draws PDF and SVG figures from the image itself
 Decision:
 1. `patches/@myriaddreamin__typst-ts-renderer.patch` (`pnpm patch`) changes the renderer's JavaScript glue. The compiler turns a PDF
