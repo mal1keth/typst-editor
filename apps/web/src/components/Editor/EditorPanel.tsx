@@ -4,9 +4,11 @@ import { ySyncAnnotation } from "y-codemirror.next";
 import { EditorView, keymap } from "@codemirror/view";
 import { bindAnnotation, bindEditor, isLocalUpdate, notePresyncSave, type EditorBinding } from "@/lib/collaboration/editor-binding";
 import { textSource, type CollabState } from "@/lib/collaboration/yjs-setup";
+import { openSearchPanel } from "@codemirror/search";
 import { editorExtensions } from "./editorExtensions";
 import { FormatBar } from "./FormatBar";
 import { formatKeymap } from "./formatKeymap";
+import { editorPrefs } from "./editorPrefs";
 import { typstComplete, type ProjectPaths } from "./typstComplete";
 import { useProjectStore } from "@/stores/projectStore";
 import { jumpHighlight } from "./jumpHighlight";
@@ -19,6 +21,7 @@ export interface EditorHandle {
   notePresyncSave(text: string): void;
   /** Insert text at an offset as one ordinary change, leaving the cursor after it. */
   insertText(at: number, text: string): void;
+  openFind(): void;
   cursor(): number;
 }
 
@@ -146,6 +149,7 @@ export const EditorPanel = memo(function EditorPanel({ initialContent, onChange,
             }
           },
         }),
+        editorPrefs(readOnly),
         jumpHighlight(),
         lockCompartment.of(lockExtensions(lockedRef.current, notifyLocked, notifyLockedSync)),
         ...(hasPasteHandler
@@ -198,6 +202,9 @@ export const EditorPanel = memo(function EditorPanel({ initialContent, onChange,
           selection: { anchor: pos + text.length },
           userEvent: "input.paste",
         });
+      },
+      openFind: () => {
+        if (viewRef.current) openSearchPanel(viewRef.current);
       },
       cursor: () => viewRef.current?.state.selection.main.head ?? 0,
     };
