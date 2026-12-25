@@ -67,7 +67,7 @@ const presyncEnd = StateEffect.define<null>();
 const presyncSaved = StateEffect.define<null>();
 const MAX_CANDIDATES = 8;
 const candidate = (text: Text): Candidate => ({ text, changes: ChangeSet.empty(text.length) });
-/** Whether the user typed nothing since any of the candidates was taken. */
+/** Whether the user typed nothing since the first candidate was taken. */
 const untyped = (presync: Presync) => presync.candidates.every((c) => c.changes.empty);
 
 const presyncField = StateField.define<Presync | null>({
@@ -499,7 +499,7 @@ export function bindEditor(view: EditorView, source: TextSource, options: BindOp
       return false;
     }
     if (untyped(presync)) {
-      // D-012
+      // D-012: nothing typed.
       dispatchBind({
         changes: diffChanges(view.state.doc.toString(), theirs),
         effects: presyncEnd.of(null),

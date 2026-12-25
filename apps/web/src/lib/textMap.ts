@@ -1,5 +1,4 @@
 import { isHighSurrogate, isLowSurrogate } from "./surrogates";
-
 import { normalizeLineEndings } from "./lineEndings";
 
 /** Raw offset to normalised offset (an offset between "\r" and "\n" counts as before the "\r"). */

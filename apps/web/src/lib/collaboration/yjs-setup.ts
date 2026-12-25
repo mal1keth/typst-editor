@@ -207,7 +207,7 @@ export function setupCollaboration(
   // Closes since the last healthy state (a sync handled with nothing to
   // restore, or a restore accepted); each one doubles the reconnect delay.
   let closesInARow = 0;
-  // Debounced send of local changes (see applyLocalChange).
+  // Debounced send of local changes (see scheduleSend).
   let sendTimer: ReturnType<typeof setTimeout> | null = null;
   // Whether a sync has been handled. Only the first sync is merged without
   // a matching lineage: a server that sends none must not be merged into on
