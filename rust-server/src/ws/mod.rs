@@ -921,22 +921,10 @@ mod tests {
     fn restore_group_is_per_session_windowed_and_capped() {
         use std::time::{Duration, Instant};
         let dir = tempfile::tempdir().unwrap();
-        let data = dir.path().to_string_lossy().into_owned();
-        let state = crate::state::AppState::new(
-            crate::config::Config::from_lookup(move |k| (k == "DATA_DIR").then(|| data.clone())).unwrap(),
-        )
-        .unwrap();
+        let state = crate::state::tests::test_state(dir.path());
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let _g = rt.enter();
-        let c = Collab::new(CollabDeps {
-            config: state.config.clone(),
-            db: state.db.clone(),
-            storage: state.storage.clone(),
-            thumbnails: state.thumbnails.clone(),
-            locks: state.project_locks.clone(),
-            shutdown: state.shutdown.clone(),
-            pool: None,
-        });
+        let c = Collab::new(authorize::tests::collab_deps(&state));
         let t0 = Instant::now();
         let a = c.restore_group_at("p:a.typ", "s1", t0);
         assert_eq!(c.restore_group_at("p:a.typ", "s1", t0 + Duration::from_secs(200)), a);
@@ -991,7 +979,7 @@ mod tests {
 
     // ── D-104/D-116 document caps, with a fake actor that accepts every socket ──
 
-    use self::authorize::tests::{seed, state, PROJECT};
+    use self::authorize::tests::{collab_deps, seed, state, PROJECT};
     use self::types::Out;
 
     // The defaults of `Limits`' document caps (D-104, D-116).
@@ -1025,15 +1013,7 @@ mod tests {
         let root = state.storage.projects_dir().join(PROJECT);
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(root.join("real.typ"), "x").unwrap();
-        let deps = CollabDeps {
-            config: state.config.clone(),
-            db: state.db.clone(),
-            storage: state.storage.clone(),
-            thumbnails: state.thumbnails.clone(),
-            locks: state.project_locks.clone(),
-            shutdown: state.shutdown.clone(),
-            pool: None,
-        };
+        let deps = collab_deps(&state);
         let dirty: Arc<Mutex<std::collections::HashSet<String>>> = Arc::default();
         let held = dirty.clone();
         let collab = if real {

@@ -297,7 +297,7 @@ async fn seed_entry(state: &AppState, dir: &Path, slug: &str, owner_id: &mut Opt
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::test_state;
+    use crate::state::tests::test_state;
     use super::*;
 
     const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/templates");

@@ -43,6 +43,9 @@ async fn r3_read_link_connect_spam_does_not_lock_out_viewers() {
         let sync = next_json(&mut v, "sync").await.unwrap_or_else(|e| panic!("viewer {n} refused: {e:?}"));
         assert_eq!(sync["readOnly"], true);
     }
+    // A write link of the same project has its own identity and connects.
+    let mut link = open_ip(&w, "v=2&session=holderAAAA1&shareToken=wl", None, "10.0.0.99").await;
+    next_json(&mut link, "sync").await.expect("the write link is not the read link's debt");
 }
 
 /// D-094: `read:link:<id>` has no cooldown: kills recorded on it never refuse a viewer.
@@ -161,4 +164,18 @@ async fn r3_process_debt_does_not_shed_new_readers() {
     next_json(&mut reader, "sync").await.expect("a new reader is admitted while the process is in debt");
     let mut owner = open_ip(&w, "v=2&session=ownerAAAA0003", Some("owner"), "10.0.4.1").await;
     next_json(&mut owner, "sync").await.expect("a writer who spent nothing is not shed");
+}
+
+/// D-086.3: a user in cooldown still reads, because its read socket is
+/// `read:user:<id>`, not the writer identity in cooldown.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rf2_read_socket_of_a_user_in_cooldown_connects() {
+    let w = real(100).await;
+    for _ in 0..2 {
+        w.collab.budgets().note_kill("sid", "user:reader");
+    }
+    assert!(w.collab.budgets().in_cooldown("user:reader"));
+    let mut r = w.open_as("main.typ", "v=2&session=readerAAAA2", Some("reader")).await;
+    let sync = next_json(&mut r, "sync").await.expect("the reader in cooldown still syncs");
+    assert_eq!(sync["readOnly"], true);
 }

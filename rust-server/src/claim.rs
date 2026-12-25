@@ -195,16 +195,9 @@ async fn try_claim(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::state::tests::test_state as state;
     use crate::auth::jwt::{sign_session, GUEST_TTL_SECS};
     use crate::config::Config;
-
-    fn state(dir: &std::path::Path) -> AppState {
-        let data = dir.to_string_lossy().into_owned();
-        AppState::new(
-            Config::from_lookup(move |k| (k == "DATA_DIR").then(|| data.clone())).unwrap(),
-        )
-        .unwrap()
-    }
 
     async fn sql(st: &AppState, q: &'static str) {
         st.db.call(move |c| Ok(c.execute_batch(q)?)).await.unwrap();
@@ -399,7 +392,7 @@ mod tests {
             "INSERT INTO projects (id, name, owner_id) VALUES ('p3', 'C', 'u1')",
         )
         .await;
-        // SWARM-PATCH(EF2): the history bytes are cached per project (D-444.2); the row above bypassed it.
+        // The history bytes are cached per project (D-444.2); the row above bypassed it.
         crate::history::forget_project_history_bytes("p2");
         assert_eq!(claim_guest_projects(&st, "g1", "u1").await.unwrap(), 0);
         assert_eq!(

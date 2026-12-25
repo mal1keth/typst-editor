@@ -4,46 +4,19 @@ use super::*;
 use crate::ws::doc::frames::LAST_SCAN_CHARGE;
 use crate::ws::scan::StructHead;
 
-/// `spawn_doc`, keeping a handle on the ledger.
-fn spawn_with_ledger(w: &World, gen: u64) -> (mpsc::UnboundedSender<DocCmd>, MemoryLedger) {
-    // The frame is a prepend storm the estimate may price high: this test measures the scan's charge, not the cost caps.
-    let mut l = Limits::from_config(&w.st.config);
-    l.apply_overrides("max_integration_steps=1000000000,max_covered=1000000000,max_bytes_moved=1000000000000,max_merge_moves=1000000000");
-    let ledger = MemoryLedger::new(1 << 30);
-    let (tx, rx) = mpsc::unbounded_channel();
-    let deps = DocDeps {
-        save_debounce: Duration::from_millis(200),
-        gc_delay: Duration::from_millis(60_000),
-        budgets: Budgets::new(&l),
-        limits: l,
-        persist: PersistDeps {
-            db: w.st.db.clone(),
-            storage: w.st.storage.clone(),
-            locks: w.st.project_locks.clone(),
-            thumbnails: w.st.thumbnails.clone(),
-            shutdown: w.st.shutdown.clone(),
-        },
-        saved_seqs: Arc::new(Mutex::new(SavedSeqs::new(100))),
-        ledger: ledger.clone(),
-        pool: None,
-        handle: Handle::current(),
-    };
-    start("p:main.typ".into(), "p".into(), "main.typ".into(), gen, rx, deps, w.reg.clone()).unwrap();
-    (tx, ledger)
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_frames_scan_vectors_are_charged_then_released() {
     let w = world();
-    let (tx, ledger) = spawn_with_ledger(&w, 1101);
-    let mut a = attach(&tx, 1, Some("u"), Permission::Write).await;
-    let sa = a.next_of("sync").await.unwrap();
-    let (da, ta) = client(&sa, 11);
+    // The frame is a prepend storm the estimate may price high: this test measures the scan's charge, not the cost caps.
+    let deps = deps(&w, 200, 60_000, "max_integration_steps=1000000000,max_covered=1000000000,max_bytes_moved=1000000000000,max_merge_moves=1000000000");
+    let ledger = deps.ledger.clone();
+    let tx = start_main(1101, deps, w.reg.clone());
+    let mut a = open(&tx, 1, "u", 11).await;
     // Each insert at index 0 has the previous head as its right origin: they never merge.
     for _ in 0..10_000 {
-        ta.insert(&mut da.transact_mut(), 0, "x");
+        a.t.insert(&mut a.d.transact_mut(), 0, "x");
     }
-    send(&tx, &a, frame(&whole(&da), Some(1), None, None));
+    a.send_state(&tx, 1);
     let m = a.next().await; let Out::Applied(_) = m else { panic!("applied first: {m:?}") };
     let Out::Saved(_) = a.next().await else { panic!("then saved") };
     let charges: Vec<u64> = LAST_SCAN_CHARGE

@@ -1,5 +1,4 @@
-//! The apply process pool (WS-04, plan §2.5), translated from Phase C's apply-pool.test.ts (tap)
-//! as plan §8.1 maps it. Every test runs alone (the timing bounds need an idle machine and the
+//! The pool of apply processes. Every test runs alone (the timing bounds need an idle machine and the
 //! process check counts this test process's children) and ends with no worker left.
 
 use std::io::{Read, Write};
@@ -17,7 +16,7 @@ use yrs::inspect::Inspect;
 use yrs::updates::decoder::Decode;
 use yrs::{Doc, GetString, OffsetKind, Options, ReadTxn, StateVector, Text, Transact, Update};
 
-/// The server's client id in Phase C's builders.
+/// The server's client id in the builders below.
 const S: u64 = 1_000_000;
 const DEADLINE: Duration = Duration::from_millis(250);
 
