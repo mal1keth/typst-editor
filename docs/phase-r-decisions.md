@@ -2513,3 +2513,28 @@ Known limit: the server does not ping, so the cursor of a computer that vanished
 back stays until the proxy or the kernel gives up on the connection, as its avatar does.
 Why: a client could show a cursor under someone else's name, and a client cannot tell from `presence`, which covers the
 whole project and lists each person once, whether anybody else is in this file.
+
+## D-503: A history group keeps the texts before and after it
+Decision (amends D-443.1, D-444.3, D-445, D-446.6; the grouping of D-014 and D-039; replaces D-322.4):
+1. An entry is one group's change to one file (a pull: to several). Instead of a diff it points to the text before and
+   the text after (`before_id`, `after_id`), which `history_texts` stores zlib-compressed and once per project, found by
+   SHA-256. The diff is made when someone looks. A save that goes on from the text the group's last entry ended with
+   only replaces that entry's "after".
+2. When somebody else saved the file in between, the group gets a further entry, and its earlier one is turned into
+   its diff: a group shows only its own person's changes, and people typing at once cost a diff per turn, not a text. An
+   entry whose diff would be over 256 KiB keeps its texts.
+3. A group closes five minutes after its first save (before: after its last), and a save that leaves the file less than
+   half as long starts a new one, since only the texts at a group's ends can come back.
+4. A diff is stored as before (at most 256 KiB, D-445) for a text with U+FFFD, and for texts that together take more
+   than a quarter of the project's budget.
+5. Migration 5 only adds: the table, two columns of `edit_history_files`, `edit_history.last_edit_at` and indexes. Old
+   entries keep their diffs; a group shows all of them. An older server still runs on the schema: it shows new entries
+   without a diff, and the texts of entries it deletes go when a project's history is next counted.
+6. The byte count of D-446.6 includes the compressed texts. The estimate of D-446.5 stays: a passed write counts for
+   30 s, and charging the whole text would refuse saves of large files that change little.
+7. A flush or reload answers once the document's queued history is written, or after 5 s: an outside write's entry comes
+   after the typing it replaced.
+8. A guest's upload or duplicate counts the project's history once, as every other write does (D-443.3), not twice.
+Compared with diffs plus a full text now and then, on 5 MB of paper text with 60 saves in five minutes: 5 KB a group
+against about 50 KB for a 20 KB document, 1.5 MB against 50 KB plus the full texts for a 5 MB one; 0.1 ms and 50 ms a save.
+Why: the panel could show only one save's diff of a group, and no old text could be put together again.

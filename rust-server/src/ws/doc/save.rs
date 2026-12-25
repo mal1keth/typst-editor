@@ -199,7 +199,7 @@ impl Actor {
             }
         }
         for (_, w) in f.waiters {
-            let _ = w.send(());
+            self.history.then(w);
         }
         self.next_persist();
     }
@@ -275,7 +275,7 @@ impl Actor {
                 return self.start_persist(waiters);
             }
             for (_, w) in waiters {
-                let _ = w.send(());
+                self.history.then(w);
             }
         }
         if let Phase::Unloading { why, final_due: true } = self.phase {
@@ -295,7 +295,7 @@ impl Actor {
         }
     }
 
-    /// Save now (`DocCmd::Flush`); answered once the save is done.
+    /// Save now (`DocCmd::Flush`); answered once the save is done and in the history.
     pub(super) fn flush(&mut self, held: Option<Weak<OwnedMutexGuard<()>>>, reply: oneshot::Sender<()>) {
         if let Some(f) = self.inflight.as_mut() {
             // A save waiting for the guard the caller holds would wait forever: cancel it.
@@ -306,8 +306,7 @@ impl Actor {
             return;
         }
         if !self.dirty {
-            let _ = reply.send(());
-            return;
+            return self.history.then(reply);
         }
         self.start_persist(vec![(held, reply)]);
     }

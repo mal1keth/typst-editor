@@ -969,11 +969,9 @@ async fn a_reload_keeps_the_replaced_unsaved_text_in_history() {
             .st
             .db
             .call(|c| {
-                let mut s = c.prepare(
-                    "SELECT h.user_id, f.unified_diff FROM edit_history h JOIN edit_history_files f ON f.history_id = h.id",
-                )?;
-                let r = s.query_map([], |r| Ok((r.get(0)?, r.get::<_, Option<String>>(1)?.unwrap_or_default())))?;
-                Ok(r.collect::<Result<Vec<_>, _>>()?)
+                let users: Vec<Option<String>> =
+                    c.prepare("SELECT user_id FROM edit_history")?.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?;
+                Ok(users.into_iter().zip(crate::history::kept_texts(c).into_iter().map(|t| t.1.unwrap_or_default())).collect())
             })
             .await
             .unwrap();
@@ -984,7 +982,7 @@ async fn a_reload_keeps_the_replaced_unsaved_text_in_history() {
     }
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].0.as_deref(), Some("u"));
-    assert!(rows[0].1.contains("MINE"), "diff holds the client's edit: {}", rows[0].1);
+    assert!(rows[0].1.contains("MINE"), "history holds the client's edit: {}", rows[0].1);
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(disk(&w).as_deref(), Some("outside"));
     shutdown(&tx).await;

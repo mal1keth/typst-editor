@@ -6,14 +6,14 @@ use sha1::{Digest, Sha1};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::runtime::Handle;
-use tokio::sync::Notify;
+use tokio::sync::{oneshot, Notify};
 
 use super::budget::Budgets;
 use crate::db::Db;
 use crate::guests::guest_write_limit_error;
-use crate::history::{record_edit, record_edit_in_group, RecordEdit};
+use crate::history::{record_edit, RecordEdit};
 use crate::locks::ProjectLocks;
 use crate::storage::Storage;
 use crate::thumbnails::Thumbnails;
@@ -213,7 +213,12 @@ pub async fn owner_is_guest_or_unknown(db: &Db, project_id: &str) -> bool {
 enum HistoryJob {
     Save(RecordEdit),
     Restore(Option<RecordEdit>, RecordEdit, Option<String>),
+    /// Answered when everything queued before it is recorded.
+    Mark(oneshot::Sender<()>),
 }
+
+/// How long a flush or a reload waits for the history queued before it (it may hold the project's lock).
+const HISTORY_WAIT: Duration = Duration::from_secs(5);
 
 /// The default of `Limits::history_queue_max`.
 #[cfg(test)]
@@ -321,29 +326,19 @@ fn job_bytes(j: &HistoryJob) -> usize {
     match j {
         HistoryJob::Save(e) => edit_bytes(e),
         HistoryJob::Restore(u, r, _) => u.as_ref().map_or(0, edit_bytes) + edit_bytes(r),
+        HistoryJob::Mark(_) => 0,
     }
 }
 
-/// Records one edit, into the given History group when there is one (D-204), on a blocking
-/// thread, so a large diff never holds a runtime worker. Its time goes to the process bucket (D-108.2).
-async fn record(db: &Db, handle: &Handle, budgets: &Budgets, edit: RecordEdit, group: Option<String>, what: &str) {
-    let (db, h) = (db.clone(), handle.clone());
+/// Records one edit, into the given History group when there is one (D-204). Its time goes to the
+/// process bucket (D-108.2).
+async fn record(db: &Db, budgets: &Budgets, edit: RecordEdit, group: Option<String>, what: &str) {
     let project = edit.project_id.clone();
     let started = Instant::now();
-    let res = tokio::task::spawn_blocking(move || {
-        h.block_on(async move {
-            match group {
-                Some(g) => record_edit_in_group(&db, edit, g).await,
-                None => record_edit(&db, edit).await,
-            }
-        })
-    })
-    .await;
+    let res = record_edit(db, edit, group).await;
     budgets.charge_rebuild(None, started.elapsed().as_secs_f64() * 1000.0);
-    match res {
-        Ok(Ok(())) => {}
-        Ok(Err(e)) => tracing::error!("Failed to record {what} history in project {project}: {e}"),
-        Err(e) => tracing::error!("Failed to record {what} history in project {project}: {e}"),
+    if let Err(e) = res {
+        tracing::error!("Failed to record {what} history in project {project}: {e}");
     }
 }
 
@@ -384,7 +379,7 @@ impl HistoryQueue {
             #[cfg(test)]
             gate: Mutex::new(None),
         });
-        let (sh, h) = (shared.clone(), handle.clone());
+        let sh = shared.clone();
         handle.spawn(async move {
             loop {
                 #[cfg(test)]
@@ -406,14 +401,15 @@ impl HistoryQueue {
                 };
                 let _held = Held(sh.process_total.clone(), job_bytes(&job));
                 match job {
-                    HistoryJob::Save(e) => record(&db, &h, &budgets, e, None, "edit").await,
+                    HistoryJob::Save(e) => record(&db, &budgets, e, None, "edit").await,
                     HistoryJob::Restore(unsaved, restore, group) => {
                         // One after the other, so the entries are stored in this order.
                         if let Some(u) = unsaved {
-                            record(&db, &h, &budgets, u, None, "edit").await;
+                            record(&db, &budgets, u, None, "edit").await;
                         }
-                        record(&db, &h, &budgets, restore, group, "restore").await;
+                        record(&db, &budgets, restore, group, "restore").await;
                     }
+                    HistoryJob::Mark(done) => drop(done.send(())),
                 }
             }
         });
@@ -429,6 +425,7 @@ impl HistoryQueue {
             HistoryJob::Save(e) | HistoryJob::Restore(_, e, _) => {
                 format!("{}:{}", e.project_id, e.files.first().map_or("", |f| f.path.as_str()))
             }
+            HistoryJob::Mark(_) => String::new(),
         };
         let jb = job_bytes(&job);
         {
@@ -491,6 +488,20 @@ impl HistoryQueue {
     /// Queue the history of a save that changed the text.
     pub fn save(&self, edit: RecordEdit) {
         self.push(HistoryJob::Save(edit));
+    }
+
+    /// Sends `reply` once the history queued so far is recorded, so the entry of an outside write comes after
+    /// the typing it replaces; after `HISTORY_WAIT` it is sent all the same.
+    pub fn then(&self, reply: oneshot::Sender<()>) {
+        let (tx, rx) = oneshot::channel();
+        self.shared.jobs.lock().unwrap().push_back(HistoryJob::Mark(tx));
+        self.shared.wake.notify_one();
+        tokio::spawn(async move {
+            if tokio::time::timeout(HISTORY_WAIT, rx).await.is_err() {
+                tracing::warn!("Recording history takes over {HISTORY_WAIT:?}; going on without waiting for it");
+            }
+            let _ = reply.send(());
+        });
     }
 
     /// Queue a restore: the unsaved part by the first editor (if any), then the restore.
@@ -671,27 +682,28 @@ mod tests {
         q.save(change("one\n", "two\n"));
         q.restore(Some(change("two\n", "three\n")), change("three\n", "four\n"), None);
         q.save(change("four\n", "five\n"));
-        let mut diffs = Vec::new();
-        for _ in 0..200 {
-            diffs = st
-                .db
-                .call(|c| {
-                    let mut s = c.prepare("SELECT unified_diff FROM edit_history_files ORDER BY rowid")?;
-                    let v = s.query_map([], |r| r.get::<_, Option<String>>(0))?.collect::<Result<Vec<_>, _>>()?;
-                    Ok(v)
-                })
-                .await
-                .unwrap();
-            if diffs.len() == 4 {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-        }
-        let want = ["+two", "+three", "+four", "+five"];
-        assert_eq!(diffs.len(), 4);
-        for (d, w) in diffs.iter().zip(want) {
-            assert!(d.as_deref().unwrap().contains(w), "{d:?} lacks {w}");
-        }
+        // Each goes on from the text before it, so in this order they are one entry.
+        wait_history(&st, &[("one\n", "five\n")]).await;
+    }
+
+    #[tokio::test]
+    async fn a_flush_waits_for_the_queued_history_but_not_for_ever() {
+        let (_d, st) = setup("github");
+        let (q, gate) = gated(&st, Budgets::default());
+        let answered = |q: &HistoryQueue| {
+            let (tx, rx) = oneshot::channel();
+            q.then(tx);
+            rx
+        };
+        q.save(change("one\n", "two\n"));
+        let mut slow = answered(&q);
+        tokio::time::sleep(HISTORY_WAIT / 5).await;
+        assert!(slow.try_recv().is_err());
+        slow.await.unwrap();
+        let next = answered(&q);
+        gate.add_permits(10);
+        next.await.unwrap();
+        wait_history(&st, &[("one\n", "two\n")]).await;
     }
 
     fn queued_saves(q: &HistoryQueue) -> Vec<RecordEdit> {
@@ -702,7 +714,7 @@ mod tests {
             .iter()
             .filter_map(|j| match j {
                 HistoryJob::Save(e) => Some(e.clone()),
-                HistoryJob::Restore(..) => None,
+                _ => None,
             })
             .collect()
     }
@@ -714,15 +726,18 @@ mod tests {
         (q, gate)
     }
 
-    async fn history_rows(st: &AppState) -> Vec<String> {
-        st.db
-            .call(|c| {
-                let mut s = c.prepare("SELECT unified_diff FROM edit_history_files ORDER BY rowid")?;
-                let v = s.query_map([], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
-                Ok(v)
-            })
-            .await
-            .unwrap()
+    /// Waits until the texts before and after the recorded entries are these.
+    async fn wait_history(st: &AppState, want: &[(&str, &str)]) {
+        let want: Vec<_> = want.iter().map(|(a, b)| (Some((*a).to_owned()), Some((*b).to_owned()))).collect();
+        let mut rows = Vec::new();
+        for _ in 0..200 {
+            rows = st.db.call(|c| Ok(crate::history::kept_texts(c))).await.unwrap();
+            if rows == want {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert_eq!(rows, want);
     }
 
     #[tokio::test]
@@ -739,13 +754,7 @@ mod tests {
         // The merged job keeps the first old text it merged.
         assert_eq!(saves[HISTORY_QUEUE_MAX - 1].files[0].old_content.as_deref(), Some("t63\n"));
         gate.add_permits(10_000);
-        for _ in 0..200 {
-            if history_rows(&st).await.len() == HISTORY_QUEUE_MAX {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-        }
-        assert_eq!(history_rows(&st).await.len(), HISTORY_QUEUE_MAX);
+        wait_history(&st, &[("t0\n", "t1000\n")]).await;
     }
 
     #[tokio::test]
@@ -763,7 +772,7 @@ mod tests {
         assert!(matches!(jobs[HISTORY_QUEUE_MAX], HistoryJob::Restore(None, _, _)));
         match &jobs[HISTORY_QUEUE_MAX - 1] {
             HistoryJob::Save(e) => assert_eq!(e.files[0].new_content.as_deref(), Some("z\n")),
-            HistoryJob::Restore(..) => panic!(),
+            _ => panic!(),
         }
     }
 
@@ -817,7 +826,7 @@ mod tests {
         wait_total(&total, 8).await;
         g2.add_permits(10_000);
         wait_total(&total, 0).await;
-        assert_eq!(history_rows(&st).await.len(), 2);
+        assert_eq!(st.db.call(|c| Ok(crate::history::kept_texts(c).len())).await.unwrap(), 2);
     }
 
     #[tokio::test]
@@ -856,12 +865,7 @@ mod tests {
         let b = Budgets::with_clock(&l, || 0.0);
         let q = HistoryQueue::new(st.db.clone(), Handle::current(), b.clone());
         q.save(change("one\n", "two\n"));
-        for _ in 0..200 {
-            if !history_rows(&st).await.is_empty() {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-        }
+        wait_history(&st, &[("one\n", "two\n")]).await;
         // Spend all but 10 ns of the capacity as an identity: the process bucket is below zero
         // only if the record's own time was charged to it too (the clock is frozen: no refill).
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;

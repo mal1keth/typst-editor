@@ -8,7 +8,7 @@ import { request } from '../../src/http.js';
 import { startServer, type TestServer } from '../../src/server.js';
 import { FakeGithub, gitBlobSha } from './fake-github.js';
 import { sleep } from "../../src/util.js";
-import { waitForHistory, patch } from "../../src/history.js";
+import { waitForHistory, historyRows } from "../../src/history.js";
 
 // D-065: a save keeps the file's line endings.
 
@@ -39,21 +39,6 @@ function historyCount(projectId: string): number {
     .prepare('SELECT COUNT(*) AS n FROM edit_history WHERE project_id = ?')
     .get(projectId) as { n: number };
   return row.n;
-}
-
-interface FileRow {
-  file_path: string;
-  diff_type: string;
-  unified_diff: string | null;
-  source: string;
-}
-
-function fileRows(projectId: string): FileRow[] {
-  return db
-    .prepare(
-      'SELECT f.file_path, f.diff_type, f.unified_diff, h.source FROM edit_history_files f JOIN edit_history h ON f.history_id = h.id WHERE h.project_id = ? ORDER BY h.created_at, h.rowid',
-    )
-    .all(projectId) as FileRow[];
 }
 
 function put(p: string, path: string, body: unknown) {
@@ -115,13 +100,9 @@ describe('line endings outside the editor', () => {
     const P = plain('crlf-hist', { 'main.typ': CRLF });
     expect((await put(P, 'main.typ', { content: LF_EDIT })).status).toBe(200);
     await waitForHistory(db, P, 1);
-    const rows = fileRows(P);
+    const rows = historyRows(db, P);
     expect(rows).toHaveLength(1);
-    expect(rows[0].diff_type).toBe('modify');
-    expect(rows[0].unified_diff).toBe(
-      patch('main.typ', '@@ -1,4 +1,4 @@\n = T\n \n-line two\n+line 2\n line three\n'),
-    );
-    expect(rows[0].unified_diff).not.toContain('\r');
+    expect(rows[0]).toMatchObject({ diffType: 'modify', before: '= T\n\nline two\nline three\n', after: LF_EDIT });
   });
 
   it('D-903(a) and D-904: an EOL-only save changes nothing and records nothing', async () => {
@@ -224,13 +205,8 @@ describe('line endings outside the editor', () => {
     expect(res.json()).toEqual({ pulled: true, commitSha: c2, fileCount: 1 });
     expect(disk(P, 'a.typ')).toBe('x\r\nY\r\n');
     await waitForHistory(db, P, 1);
-    expect(fileRows(P)).toEqual([
-      {
-        file_path: 'a.typ',
-        diff_type: 'modify',
-        source: 'github_pull',
-        unified_diff: patch('a.typ', '@@ -1,2 +1,2 @@\n x\n-y\n+Y\n'),
-      },
+    expect(historyRows(db, P)).toMatchObject([
+      { path: 'a.typ', diffType: 'modify', source: 'github_pull', before: 'x\ny\n', after: 'x\nY\n' },
     ]);
   });
 });

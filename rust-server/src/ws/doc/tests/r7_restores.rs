@@ -94,10 +94,9 @@ async fn a_sessions_replacing_restores_share_one_history_group_and_relays_are_ma
     replace_with(&tx, &b, &db, &tb, "three");
     assert_eq!(b.next_of("restored").await.unwrap()["replaced"], true);
 
-    let g = restore_groups(&w, 3).await;
-    assert_eq!(g.len(), 3);
-    assert_eq!(g[0], g[1], "one session, one group");
-    assert_ne!(g[1], g[2], "another session, another group");
+    let g = restore_groups(&w, 2).await;
+    assert_eq!(g.len(), 2, "one session, one group");
+    assert_ne!(g[0], g[1], "another session, another group");
     shutdown(&tx).await;
 }
 

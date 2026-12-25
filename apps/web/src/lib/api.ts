@@ -174,11 +174,12 @@ export const api = {
   },
   history: {
     list: (projectId: string) =>
-      request<HistoryGroup[]>(`/projects/${projectId}/history?limit=50&offset=0`),
-    group: (projectId: string, groupId: string) =>
-      request<HistoryGroupDetail>(`/projects/${projectId}/history/group/${groupId}`),
+      request<HistoryGroup[]>(`/projects/${projectId}/history?limit=200`),
+    /** What a group did to one file. */
+    group: (projectId: string, groupId: string, path: string) =>
+      request<HistoryGroupDetail>(`/projects/${projectId}/history/group/${groupId}?path=${encodeURIComponent(path)}`),
     forFile: (projectId: string, path: string) =>
-      request<HistoryFileEntry[]>(`/projects/${projectId}/history/file/${encodeFilePath(path)}?limit=20`),
+      request<HistoryFileEntry[]>(`/projects/${projectId}/history/file/${encodeFilePath(path)}?limit=100`),
   },
   // Anonymous access via share token (no auth required)
   shared: {
@@ -359,6 +360,8 @@ export interface HistoryGroupDetail {
     filePath: string;
     diffType: string;
     unifiedDiff: string | null;
+    /** The diff leaves out changes too large to show. */
+    tooLarge: boolean;
   }>;
 }
 
@@ -369,6 +372,5 @@ export interface HistoryFileEntry {
   avatarUrl: string | null;
   source: string;
   diffType: string;
-  unifiedDiff: string | null;
   createdAt: string;
 }

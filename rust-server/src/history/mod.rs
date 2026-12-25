@@ -1,12 +1,16 @@
-//! The edit history of a project: recording entries with their diffs, and the byte budget that prunes them.
+//! The edit history of a project (D-503): one entry per group and file with the texts before and after it, diffs
+//! computed when someone looks, and the byte budget that prunes the oldest entries.
 
 pub mod diff;
+mod texts;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
-use rusqlite::OptionalExtension;
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use texts::Hash;
 
 use crate::db::Db;
 use crate::error::AppError;
@@ -24,8 +28,6 @@ pub fn set_project_budgets(regular_bytes: u64, guest_bytes: u64) {
 
 /// Fixed cost of one history entry (D-446.6): row and index overhead on top of its text.
 const ENTRY_OVERHEAD: u64 = 256;
-/// Candidate entries fetched per prune batch (D-446.6).
-const PRUNE_BATCH: usize = 64;
 
 type CacheKey = (String, String);
 
@@ -63,8 +65,9 @@ static COLD_HOOK: Mutex<Option<ColdHook>> = Mutex::new(None);
 static CANDIDATE_QUERIES: AtomicU64 = AtomicU64::new(0);
 
 /// The bytes of one project's edit history (D-444.2, D-446.6): per entry 256 + summary + for each file
-/// its path and diff. Computed once per project per process, then kept exact by `record_edit` and the
-/// prune. A cold result is stored only when no insert or prune of the project ran meanwhile.
+/// its path and diff, and the stored texts. Computed once per project per process, then kept exact by `record_edit` and the
+/// prune. A cold result is stored only when no insert or prune of the project ran meanwhile, and not from a
+/// read-only connection, which cannot delete the texts an older server left without an entry (D-503).
 pub fn project_history_bytes(conn: &rusqlite::Connection, project_id: &str) -> rusqlite::Result<u64> {
     let k = key(conn, project_id);
     let gen_before = {
@@ -74,6 +77,15 @@ pub fn project_history_bytes(conn: &rusqlite::Connection, project_id: &str) -> r
         }
         c.generation.get(&k).copied().unwrap_or(0)
     };
+    let writable = !conn.is_readonly(rusqlite::MAIN_DB)?;
+    if writable {
+        conn.execute(
+            "DELETE FROM history_texts WHERE project_id = ?1 \
+             AND NOT EXISTS (SELECT 1 FROM edit_history_files WHERE before_id = history_texts.id) \
+             AND NOT EXISTS (SELECT 1 FROM edit_history_files WHERE after_id = history_texts.id)",
+            [project_id],
+        )?;
+    }
     let entries: i64 = conn.query_row(
         "SELECT COUNT(*) * ?2 + COALESCE(SUM(length(CAST(COALESCE(summary,'') AS BLOB))), 0) \
          FROM edit_history WHERE project_id = ?1",
@@ -86,13 +98,18 @@ pub fn project_history_bytes(conn: &rusqlite::Connection, project_id: &str) -> r
         [project_id],
         |r| r.get(0),
     )?;
-    let total = entries.max(0) as u64 + files.max(0) as u64;
+    let texts: i64 = conn.query_row(
+        "SELECT COALESCE(SUM(length(data)), 0) FROM history_texts WHERE project_id = ?1",
+        [project_id],
+        |r| r.get(0),
+    )?;
+    let total = (entries + files + texts).max(0) as u64;
     #[cfg(test)]
     if let Some(h) = COLD_HOOK.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
         h(conn);
     }
     let mut c = cache();
-    if c.generation.get(&k).copied().unwrap_or(0) == gen_before {
+    if writable && c.generation.get(&k).copied().unwrap_or(0) == gen_before {
         c.bytes.insert(k, total);
     }
     Ok(total)
@@ -107,10 +124,6 @@ fn cache_update(conn: &rusqlite::Connection, project_id: &str, change: impl Fn(u
     }
 }
 
-fn cache_add(conn: &rusqlite::Connection, project_id: &str, bytes: u64) {
-    cache_update(conn, project_id, |v| v.saturating_add(bytes));
-}
-
 /// Drop a project's cached byte count (tests, project deletes); the next read computes it again.
 pub fn forget_project_history_bytes(project_id: &str) {
     let mut c = cache();
@@ -121,9 +134,37 @@ pub fn forget_project_history_bytes(project_id: &str) {
     c.bytes.retain(|(_, p), _| p != project_id);
 }
 
-/// Delete the oldest history entries (with their files) of a project once its history bytes exceed
-/// its budget, until they are at most 90 % of it (D-446.6); never the entry `keep_entry_id` (D-444.1).
-/// Candidates come 64 at a time. Returns how many entries were deleted.
+/// The project's history budget in bytes, 0 = no pruning; None when there is no such project.
+fn budget_of(conn: &Connection, project_id: &str, regular: u64, guest: u64) -> rusqlite::Result<Option<u64>> {
+    conn.prepare_cached(
+        "SELECT u.auth_provider = 'guest' FROM projects p JOIN users u ON u.id = p.owner_id WHERE p.id = ?1",
+    )?
+    .query_row([project_id], |r| Ok(if r.get(0)? { guest } else { regular }))
+    .optional()
+}
+
+/// Delete one entry with its files and the texts nothing else uses; returns the bytes freed.
+fn delete_entry(conn: &Connection, id: &str) -> rusqlite::Result<u64> {
+    let files: Vec<(i64, Option<i64>, Option<i64>)> = conn
+        .prepare_cached(
+            "DELETE FROM edit_history_files WHERE history_id = ?1 RETURNING \
+             length(CAST(file_path AS BLOB)) + length(CAST(COALESCE(unified_diff, '') AS BLOB)), before_id, after_id",
+        )?
+        .query_map([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let summary: i64 = conn
+        .prepare_cached("DELETE FROM edit_history WHERE id = ?1 RETURNING length(CAST(COALESCE(summary, '') AS BLOB))")?
+        .query_row([id], |r| r.get(0))?;
+    let mut freed = ENTRY_OVERHEAD + summary as u64;
+    for (bytes, before, after) in files {
+        freed += bytes as u64 + texts::release(conn, before)? + texts::release(conn, after)?;
+    }
+    Ok(freed)
+}
+
+/// Delete the oldest history entries of a project once its history bytes exceed its budget, until they
+/// are at most 90 % of it (D-446.6); never the entry `keep_entry_id` (D-444.1). Candidates come 64 at a
+/// time. Returns how many entries were deleted.
 pub(crate) fn prune_project(
     conn: &rusqlite::Connection,
     project_id: &str,
@@ -131,15 +172,7 @@ pub(crate) fn prune_project(
     guest: u64,
     keep_entry_id: &str,
 ) -> rusqlite::Result<u64> {
-    let owner_is_guest: Option<bool> = conn
-        .query_row(
-            "SELECT u.auth_provider = 'guest' FROM projects p JOIN users u ON u.id = p.owner_id WHERE p.id = ?1",
-            [project_id],
-            |r| r.get(0),
-        )
-        .optional()?;
-    let Some(is_guest) = owner_is_guest else { return Ok(0) };
-    let budget = if is_guest { guest } else { regular };
+    let budget = budget_of(conn, project_id, regular, guest)?.unwrap_or(0);
     if budget == 0 {
         return Ok(0);
     }
@@ -152,36 +185,22 @@ pub(crate) fn prune_project(
     while bytes > target {
         #[cfg(test)]
         CANDIDATE_QUERIES.fetch_add(1, Ordering::Relaxed);
-        let ids: Vec<String> = {
-            let mut stmt = conn.prepare_cached(
+        let ids: Vec<String> = conn
+            .prepare_cached(
                 "SELECT id FROM edit_history WHERE project_id = ?1 AND id != ?2 ORDER BY created_at, rowid LIMIT 64",
-            )?;
-            let rows = stmt.query_map(rusqlite::params![project_id, keep_entry_id], |r| r.get(0))?;
-            rows.collect::<rusqlite::Result<_>>()?
-        };
+            )?
+            .query_map(params![project_id, keep_entry_id], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
         if ids.is_empty() {
             break;
         }
-        let marks = vec!["?"; ids.len()].join(",");
-        let sql = format!(
-            "SELECT h.id, {ENTRY_OVERHEAD} + COALESCE(length(CAST(h.summary AS BLOB)), 0) + COALESCE((SELECT SUM(length(CAST(f.file_path AS BLOB)) + length(CAST(COALESCE(f.unified_diff,'') AS BLOB))) FROM edit_history_files f WHERE f.history_id = h.id), 0) \
-             FROM edit_history h WHERE h.id IN ({marks})"
-        );
-        let sizes: HashMap<String, i64> = {
-            let mut stmt = conn.prepare(&sql)?;
-            let rows = stmt.query_map(rusqlite::params_from_iter(ids.iter()), |r| Ok((r.get(0)?, r.get(1)?)))?;
-            rows.collect::<rusqlite::Result<_>>()?
-        };
-        debug_assert!(ids.len() <= PRUNE_BATCH);
         for id in ids {
             if bytes <= target {
                 break;
             }
-            conn.execute("DELETE FROM edit_history_files WHERE history_id = ?1", [&id])?;
-            conn.execute("DELETE FROM edit_history WHERE id = ?1", [&id])?;
-            let size = sizes.get(&id).copied().unwrap_or(0).max(0) as u64;
-            bytes = bytes.saturating_sub(size);
-            cache_update(conn, project_id, |v| v.saturating_sub(size));
+            let freed = delete_entry(conn, &id)?;
+            bytes = bytes.saturating_sub(freed);
+            cache_update(conn, project_id, |v| v.saturating_sub(freed));
             deleted += 1;
         }
     }
@@ -233,8 +252,6 @@ pub struct RecordEdit {
     pub new_group: bool,
 }
 
-const GROUP_WINDOW_MS: i64 = 5 * 60 * 1000;
-
 impl DiffType {
     fn as_str(&self) -> &'static str {
         match self {
@@ -245,7 +262,7 @@ impl DiffType {
     }
 }
 
-/// D-445.1: a single file's diff longer than this is not stored.
+/// D-445.1: a single file's diff longer than this is neither stored nor shown.
 const MAX_DIFF_BYTES: usize = 256 * 1024;
 
 /// A file's diff for recording, and the bytes of a diff that was dropped for size (D-445.1).
@@ -284,102 +301,294 @@ fn normalize_files(files: Vec<FileChange>) -> Vec<FileChange> {
         .collect()
 }
 
-/// Record an edit history entry with unified diffs (lib/history.ts recordEdit).
-///
-/// The entry and its file rows are committed in one transaction (CI-2), so another connection (the
-/// parity harness, an sqlite3 shell) never reads an entry whose diff is not there yet.
-pub async fn record_edit(db: &Db, edit: RecordEdit) -> Result<(), AppError> {
-    record_edit_with(db, edit, None).await
+/// Record an edit in the history: into `group` (D-204), else into its user's open group or one of its own.
+pub async fn record_edit(db: &Db, mut edit: RecordEdit, group: Option<String>) -> Result<(), AppError> {
+    let db = db.clone();
+    crate::storage::blocking(move || {
+        // D-904: diff text with normalised line endings; drop EOL-only modifies.
+        edit.files = normalize_files(std::mem::take(&mut edit.files));
+        if edit.files.is_empty() {
+            return Ok(());
+        }
+        let hashes: Vec<[Option<Hash>; 2]> =
+            edit.files.iter().map(|f| [&f.old_content, &f.new_content].map(|t| t.as_deref().map(texts::hash))).collect();
+        // Compressing and diffing run without the database lock; if the entry or a text they rest on is gone
+        // by the time of the write, start over.
+        for _ in 0..3 {
+            let plan = db.call_blocking(|c| Ok(plan(c, &edit, &hashes, group.as_deref())?))?;
+            let entry = prepare(&edit, &hashes, plan)?;
+            let written = db.call_blocking(|c| {
+                let done = write(c, &edit, &hashes, &entry);
+                if !matches!(done, Ok(true)) {
+                    // The transaction rolled back: the cached count may be ahead of the database.
+                    forget_project_history_bytes(&edit.project_id);
+                }
+                Ok(done?)
+            })?;
+            if written {
+                return Ok(());
+            }
+        }
+        Err(AppError::internal("the history kept changing"))
+    })
+    .await
 }
 
-/// D-204: records exactly as `record_edit` does, but into `group_id` with no group lookup.
-pub async fn record_edit_in_group(db: &Db, edit: RecordEdit, group_id: String) -> Result<(), AppError> {
-    record_edit_with(db, edit, Some(group_id)).await
+/// The newest entry for the same file in the group an edit joins, when it holds the text it ended with.
+struct Previous {
+    entry_id: String,
+    file_id: String,
+    before_id: Option<i64>,
+    after_id: i64,
+    /// None when the edit goes on from that text; else (somebody else saved in between) the texts before
+    /// and after, for the diff that replaces them.
+    interrupted: Option<(Option<Vec<u8>>, Vec<u8>)>,
 }
 
-async fn record_edit_with(db: &Db, mut edit: RecordEdit, forced_group: Option<String>) -> Result<(), AppError> {
-    // D-904: diff text with normalised line endings; drop EOL-only modifies.
-    edit.files = normalize_files(std::mem::take(&mut edit.files));
-    if edit.files.is_empty() {
-        return Ok(());
+struct Plan {
+    group_id: Option<String>,
+    previous: Option<Previous>,
+    /// The texts of this edit the project already stores.
+    stored: HashSet<Hash>,
+    /// Bytes of new texts this entry may add: a quarter of the budget.
+    room: u64,
+}
+
+fn plan(c: &Connection, edit: &RecordEdit, hashes: &[[Option<Hash>; 2]], group: Option<&str>) -> rusqlite::Result<Plan> {
+    let project = &edit.project_id;
+    let mut group_id = group.map(str::to_owned);
+    // Text deleted by accident must stay reachable: a save that halves the file starts a new group.
+    let halved = matches!(&edit.files[..], [FileChange { old_content: Some(old), new_content: Some(new), .. }] if new.len() * 2 < old.len());
+    if group_id.is_none() && edit.source == EditSource::Edit && !edit.new_group && !halved && edit.user_id.is_some() {
+        // A group is open for five minutes from its first save.
+        group_id = c
+            .prepare_cached(
+                "SELECT h.group_id FROM edit_history h WHERE h.project_id = ?1 AND h.user_id = ?2 AND h.source = 'edit' \
+                 AND h.created_at > datetime('now', '-5 minutes') AND NOT EXISTS (SELECT 1 FROM edit_history o \
+                 WHERE o.group_id = h.group_id AND o.created_at <= datetime('now', '-5 minutes')) \
+                 ORDER BY h.created_at DESC, h.rowid DESC LIMIT 1",
+            )?
+            .query_row(params![project, edit.user_id], |r| r.get(0))
+            .optional()?;
     }
-    // Diffs can be huge: compute them before taking the DB mutex.
-    let mut dropped = 0usize;
-    let diffs: Vec<Option<String>> = edit
-        .files
-        .iter()
-        .map(|f| {
-            let (d, n) = unified_diff(f);
+    let mut previous = None;
+    if let (Some(g), [file]) = (&group_id, &edit.files[..]) {
+        let last: Option<(String, String, Option<i64>, Option<i64>, Option<Hash>)> = c
+            .prepare_cached(
+                "SELECT h.id, f.id, f.before_id, f.after_id, t.hash FROM edit_history h \
+                 JOIN edit_history_files f ON f.history_id = h.id LEFT JOIN history_texts t ON t.id = f.after_id \
+                 WHERE h.project_id = ?1 AND h.group_id = ?2 AND f.file_path = ?3 ORDER BY h.rowid DESC LIMIT 1",
+            )?
+            .query_row(params![project, g, file.path], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
+            .optional()?;
+        if let Some((entry_id, file_id, before_id, Some(after_id), after_hash)) = last {
+            let goes_on = file.diff_type == DiffType::Modify && hashes[0][0] == after_hash;
+            let interrupted = match texts::load(c, Some(after_id))? {
+                Some(after) if !goes_on => Some((texts::load(c, before_id)?, after)),
+                _ => None,
+            };
+            previous = Some(Previous { entry_id, file_id, before_id, after_id, interrupted });
+        }
+    }
+    let mut stored = HashSet::new();
+    for h in hashes.iter().flatten().flatten() {
+        if texts::id_of(c, project, h)?.is_some() {
+            stored.insert(*h);
+        }
+    }
+    let budget = budget_of(c, project, REGULAR_BUDGET.load(Ordering::Relaxed), GUEST_BUDGET.load(Ordering::Relaxed))?;
+    let room = if budget == Some(0) { u64::MAX } else { budget.unwrap_or(0) / 4 };
+    Ok(Plan { group_id, previous, stored, room })
+}
+
+struct Entry {
+    group_id: String,
+    previous: Option<Previous>,
+    /// What replaces the texts of an interrupted `previous`; None when it is too large, and the texts stay.
+    previous_diff: Option<String>,
+    /// The compressed texts the project does not store yet.
+    new_texts: HashMap<Hash, Vec<u8>>,
+    /// Per file: whether its texts are kept, else its diff.
+    files: Vec<(bool, Option<String>)>,
+    summary: Option<String>,
+}
+
+/// Compresses the new texts. A file whose texts may not be kept (a lossy binary, or no room) keeps a diff.
+fn prepare(edit: &RecordEdit, hashes: &[[Option<Hash>; 2]], plan: Plan) -> Result<Entry, AppError> {
+    let Plan { group_id, previous, stored, mut room } = plan;
+    let (mut new_texts, mut files, mut dropped) = (HashMap::new(), Vec::new(), 0usize);
+    for (f, hashes) in edit.files.iter().zip(hashes) {
+        let mut fresh = Vec::new();
+        let mut size = 0;
+        let mut keep = true;
+        for (text, hash) in [&f.old_content, &f.new_content].into_iter().zip(hashes) {
+            let (Some(text), Some(hash)) = (text, hash) else { continue };
+            keep &= !text.contains('\u{FFFD}');
+            if keep && !stored.contains(hash) && !new_texts.contains_key(hash) {
+                let data = texts::compress(text)?;
+                size += data.len() as u64;
+                fresh.push((*hash, data));
+            }
+        }
+        if keep && size <= room {
+            room -= size;
+            new_texts.extend(fresh);
+            files.push((true, None));
+        } else {
+            let (diff, n) = unified_diff(f);
             dropped += n;
-            d
-        })
-        .collect();
+            files.push((false, diff));
+        }
+    }
+    let mut summary = edit.summary.clone().filter(|s| !s.is_empty());
     if dropped > 0 {
         let note = format!("(large change, {} KiB not kept)", dropped.div_ceil(1024));
-        edit.summary = Some(match edit.summary.take().filter(|s| !s.is_empty()) {
-            Some(s) => format!("{s} {note}"),
-            None => note,
-        });
+        summary = Some(summary.map_or(note.clone(), |s| format!("{s} {note}")));
     }
-    db.call(move |conn| {
-        let project_id = edit.project_id.clone();
-        let r = (|| {
-        // Immediate: the group lookup and the inserts see and write one state (D-017).
-        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let mut group_id: Option<String> = forced_group;
-        if group_id.is_none() && edit.source == EditSource::Edit && !edit.new_group {
-            if let Some(uid) = edit.user_id.as_deref() {
-                let recent: Option<(String, Option<String>)> = tx
-                    .query_row(
-                        "SELECT group_id, created_at FROM edit_history WHERE project_id = ?1 AND user_id = ?2 AND source = 'edit' ORDER BY created_at DESC LIMIT 1",
-                        rusqlite::params![edit.project_id, uid],
-                        |r| Ok((r.get(0)?, r.get(1)?)),
-                    )
-                    .optional()?;
-                if let Some((gid, created_at)) = recent {
-                    // Node: createdAt! (a NULL would throw); a NULL or unparseable date gives NaN
-                    // there, and NaN < window is false, so a new group.
-                    let created_at = created_at.unwrap_or_default();
-                    let with_z = if created_at.ends_with('Z') { created_at } else { format!("{created_at}Z") };
-                    if let Some(t) = crate::time::parse_js_date(&with_z) {
-                        let elapsed = crate::time::now_millis() - t.timestamp_millis();
-                        if elapsed < GROUP_WINDOW_MS {
-                            group_id = Some(gid);
+    let previous_diff = match (&previous, &edit.files[..]) {
+        (Some(Previous { interrupted: Some((before, after)), .. }), [f]) => diff_of(&f.path, before.as_deref(), Some(after))?,
+        _ => None,
+    };
+    Ok(Entry { group_id: group_id.unwrap_or_else(|| nanoid::nanoid!()), previous, previous_diff, new_texts, files, summary })
+}
+
+/// The diff between two stored texts; None when it is longer than a diff may be.
+fn diff_of(path: &str, before: Option<&[u8]>, after: Option<&[u8]>) -> Result<Option<String>, AppError> {
+    let text = |data: Option<&[u8]>| data.map_or(Ok(String::new()), texts::expand);
+    Ok(bounded(diff::create_patch(path, &text(before)?, &text(after)?)).0)
+}
+
+/// Writes the entry in one transaction (CI-2). False, with nothing written: what `entry` rests on has changed.
+fn write(c: &mut Connection, edit: &RecordEdit, hashes: &[[Option<Hash>; 2]], entry: &Entry) -> rusqlite::Result<bool> {
+    let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let project = &edit.project_id;
+    let (mut added, mut freed) = (0u64, 0u64);
+    let mut text_id = |hash: &Option<Hash>| -> rusqlite::Result<Option<Option<i64>>> {
+        let Some(hash) = hash else { return Ok(Some(None)) };
+        if let Some(id) = texts::id_of(&tx, project, hash)? {
+            return Ok(Some(Some(id)));
+        }
+        let Some(data) = entry.new_texts.get(hash) else { return Ok(None) };
+        added += data.len() as u64;
+        texts::insert(&tx, project, hash, data).map(|id| Some(Some(id)))
+    };
+    let entry_id = match &entry.previous {
+        Some(p) if p.interrupted.is_none() && entry.files[0].0 => {
+            let Some(after) = text_id(&hashes[0][1])? else { return Ok(false) };
+            let sql = "UPDATE edit_history_files SET after_id = ?1 WHERE id = ?2 AND after_id = ?3";
+            if tx.prepare_cached(sql)?.execute(params![after, p.file_id, p.after_id])? == 0 {
+                return Ok(false);
+            }
+            tx.prepare_cached("UPDATE edit_history SET last_edit_at = datetime('now') WHERE id = ?1")?
+                .execute([&p.entry_id])?;
+            freed += texts::release(&tx, Some(p.after_id))?;
+            p.entry_id.clone()
+        }
+        previous => {
+            let id = nanoid::nanoid!();
+            tx.execute(
+                "INSERT INTO edit_history (id, project_id, user_id, source, summary, group_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![id, project, edit.user_id, edit.source.as_str(), entry.summary, entry.group_id],
+            )?;
+            let mut bytes = ENTRY_OVERHEAD + entry.summary.as_ref().map_or(0, |s| s.len() as u64);
+            for ((f, hashes), (keep, diff)) in edit.files.iter().zip(hashes).zip(&entry.files) {
+                let mut ids = [None, None];
+                if *keep {
+                    let (Some(before), Some(after)) = (text_id(&hashes[0])?, text_id(&hashes[1])?) else { return Ok(false) };
+                    ids = [before, after];
+                }
+                bytes += (f.path.len() + diff.as_ref().map_or(0, String::len)) as u64;
+                tx.execute(
+                    "INSERT INTO edit_history_files (id, history_id, file_path, diff_type, unified_diff, before_id, after_id) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    params![nanoid::nanoid!(), id, f.path, f.diff_type.as_str(), diff, ids[0], ids[1]],
+                )?;
+            }
+            if let (Some(p), Some(diff)) = (previous, &entry.previous_diff) {
+                let sql = "UPDATE edit_history_files SET unified_diff = ?1, before_id = NULL, after_id = NULL WHERE id = ?2 AND after_id = ?3";
+                if tx.execute(sql, params![diff, p.file_id, p.after_id])? == 1 {
+                    bytes += diff.len() as u64;
+                    freed += texts::release(&tx, p.before_id)? + texts::release(&tx, Some(p.after_id))?;
+                }
+            }
+            added += bytes;
+            id
+        }
+    };
+    cache_update(&tx, project, |v| (v + added).saturating_sub(freed));
+    prune_project(&tx, project, REGULAR_BUDGET.load(Ordering::Relaxed), GUEST_BUDGET.load(Ordering::Relaxed), &entry_id)?;
+    tx.commit()?;
+    Ok(true)
+}
+
+/// What a group did to one file.
+pub struct GroupFile {
+    pub path: String,
+    pub diff_type: String,
+    pub diff: Option<String>,
+    /// Part of the change (or all of it) is too large to show.
+    pub too_large: bool,
+}
+
+/// How long one request may compute diffs for a whole group.
+const GROUP_DIFFS_MAX: Duration = Duration::from_secs(1);
+
+/// The changes of a group, one per file (only `path`, when given): the diffs of its entries, oldest first.
+pub async fn group_files(db: &Db, project_id: String, group_id: String, path: Option<String>) -> Result<Vec<GroupFile>, AppError> {
+    type Row = (String, String, Option<String>, Option<Vec<u8>>, Option<Vec<u8>>);
+    let db = db.clone();
+    crate::storage::blocking(move || {
+        let rows: Vec<Row> = db.call_blocking(|c| {
+            let mut stmt = c.prepare(
+                "SELECT f.file_path, f.diff_type, f.unified_diff, b.data, a.data FROM edit_history h \
+                 JOIN edit_history_files f ON f.history_id = h.id \
+                 LEFT JOIN history_texts b ON b.id = f.before_id LEFT JOIN history_texts a ON a.id = f.after_id \
+                 WHERE h.project_id = ?1 AND h.group_id = ?2 AND (?3 IS NULL OR f.file_path = ?3) \
+                 ORDER BY f.file_path, h.created_at, h.rowid",
+            )?;
+            let rows = stmt.query_map(params![project_id, group_id, path], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })?;
+            Ok(rows.collect::<Result<_, _>>()?)
+        })?;
+        let started = Instant::now();
+        rows.chunk_by(|a, b| a.0 == b.0)
+            .map(|entries| {
+                let (path, diff_type) = (entries[0].0.clone(), entries[0].1.clone());
+                let mut parts: Vec<String> = Vec::new();
+                let mut too_large = false;
+                // Newest first, so what does not fit is the oldest.
+                for (_, _, stored, before, after) in entries.iter().rev() {
+                    let has_texts = before.is_some() || after.is_some();
+                    let diff = match stored {
+                        None if has_texts && started.elapsed() < GROUP_DIFFS_MAX => diff_of(&path, before.as_deref(), after.as_deref())?,
+                        stored => stored.clone(),
+                    };
+                    let shown: usize = parts.iter().map(String::len).sum();
+                    match diff {
+                        Some(d) if shown + d.len() <= MAX_DIFF_BYTES => parts.push(d),
+                        None if !has_texts => {}
+                        _ => {
+                            too_large = true;
+                            break;
                         }
                     }
                 }
-            }
-        }
-        let group_id = group_id.unwrap_or_else(|| nanoid::nanoid!());
-
-        let history_id = nanoid::nanoid!();
-        let summary = edit.summary.as_deref().filter(|s| !s.is_empty());
-        tx.execute(
-            "INSERT INTO edit_history (id, project_id, user_id, source, summary, group_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            rusqlite::params![history_id, edit.project_id, edit.user_id, edit.source.as_str(), summary, group_id],
-        )?;
-        for (f, diff) in edit.files.iter().zip(diffs.iter()) {
-            tx.execute(
-                "INSERT INTO edit_history_files (id, history_id, file_path, diff_type, unified_diff) VALUES (?1, ?2, ?3, ?4, ?5)",
-                rusqlite::params![nanoid::nanoid!(), history_id, f.path, f.diff_type.as_str(), diff],
-            )?;
-        }
-        let entry_bytes = ENTRY_OVERHEAD
-            + summary.map_or(0, |s| s.len() as u64)
-            + edit.files.iter().map(|f| f.path.len() as u64).sum::<u64>()
-            + diffs.iter().flatten().map(|d| d.len() as u64).sum::<u64>();
-        cache_add(&tx, &edit.project_id, entry_bytes);
-        prune_project(&tx, &edit.project_id, REGULAR_BUDGET.load(Ordering::Relaxed), GUEST_BUDGET.load(Ordering::Relaxed), &history_id)?;
-        tx.commit()?;
-        Ok(())
-        })();
-        if r.is_err() {
-            // The transaction rolled back: the cached count may be ahead of the database.
-            forget_project_history_bytes(&project_id);
-        }
-        r
+                parts.reverse();
+                Ok(GroupFile { path, diff_type, diff: (!parts.is_empty()).then(|| parts.concat()), too_large })
+            })
+            .collect()
     })
     .await
+}
+
+/// The texts before and after each file of the history, in the order they were recorded.
+#[cfg(test)]
+pub(crate) fn kept_texts(conn: &Connection) -> Vec<(Option<String>, Option<String>)> {
+    let mut st = conn.prepare("SELECT before_id, after_id FROM edit_history_files ORDER BY rowid").unwrap();
+    let ids = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().collect::<Result<Vec<_>, _>>().unwrap();
+    let text = |id| texts::load(conn, id).unwrap().map(|data| texts::expand(&data).unwrap());
+    ids.into_iter().map(|(before, after)| (text(before), text(after))).collect()
 }
 
 #[cfg(test)]
@@ -440,7 +649,7 @@ mod tests {
     async fn an_entry_and_its_files_are_committed_together() {
         let (dir, db, _g) = db();
         let files = vec![modify("a.typ", "Hello world", "Hello world!"), modify("b.typ", "x", "y")];
-        record_edit(&db, edit(files)).await.unwrap();
+        record_edit(&db, edit(files), None).await.unwrap();
         let reader = Connection::open(dir.path().join("db.sqlite")).unwrap();
         assert_eq!(counts(&reader), (1, 2));
 
@@ -454,10 +663,10 @@ mod tests {
         })
         .unwrap();
         let files = vec![modify("a.typ", "1", "2"), modify("b.typ", "3", "4")];
-        assert!(record_edit(&db, edit(files)).await.is_err());
+        assert!(record_edit(&db, edit(files), None).await.is_err());
         assert_eq!(counts(&reader), (1, 2));
         // The connection is usable afterwards (no transaction left open).
-        record_edit(&db, edit(vec![modify("a.typ", "5", "6")])).await.unwrap();
+        record_edit(&db, edit(vec![modify("a.typ", "5", "6")]), None).await.unwrap();
         assert_eq!(counts(&reader), (2, 3));
     }
 
@@ -535,7 +744,7 @@ mod tests {
             let mut e = edit(vec![modify("a.typ", "1", &format!("2{}", "y".repeat(100 + i)))]);
             e.user_id = Some("u".into());
             e.new_group = false;
-            record_edit(&db, e).await.unwrap();
+            record_edit(&db, e, None).await.unwrap();
         }
         REGULAR_BUDGET.store(64 * MIB, Ordering::Relaxed);
         let (n, groups, cached) = db
@@ -562,10 +771,13 @@ mod tests {
             old_content: None,
             new_content: Some("line of text\n".repeat(25_000)),
         };
+        // A budget with no room for texts: every file falls back to a diff.
+        REGULAR_BUDGET.store(4, Ordering::Relaxed);
         // Two unrelated 200 KiB texts: any diff of them is over the cap.
         let scattered = modify("m.typ", &"a\n".repeat(100_000), &"b\n".repeat(100_000));
         let small = modify("s.typ", "one\n", "two\n");
-        record_edit(&db, edit(vec![create, scattered, small])).await.unwrap();
+        record_edit(&db, edit(vec![create, scattered, small]), None).await.unwrap();
+        REGULAR_BUDGET.store(64 * MIB, Ordering::Relaxed);
         let (rows, summary): (Vec<(String, Option<String>)>, String) = db
             .call_blocking(|c| {
                 let mut st = c.prepare("SELECT file_path, unified_diff FROM edit_history_files ORDER BY file_path")?;
@@ -607,31 +819,16 @@ mod tests {
         .unwrap();
     }
 
+    fn delete(path: &str, old: &str) -> FileChange {
+        FileChange { path: path.into(), diff_type: DiffType::Delete, old_content: Some(old.into()), new_content: None }
+    }
+
     #[tokio::test]
-    async fn a_large_or_binary_delete_keeps_no_diff_and_a_small_one_keeps_it() {
+    async fn a_delete_keeps_its_text_unless_it_is_a_lossy_binary() {
         let (_d, db, _g) = db();
-        let del = |path: &str, old: String| FileChange {
-            path: path.into(),
-            diff_type: DiffType::Delete,
-            old_content: Some(old),
-            new_content: None,
-        };
-        let files = vec![
-            del("big.typ", "a\n".repeat(140_000)),
-            del("bin.typ", "ab\u{FFFD}cd".into()),
-            del("small.typ", "hello\n".into()),
-        ];
-        record_edit(&db, edit(files)).await.unwrap();
-        let rows: Vec<(String, Option<String>)> = db
-            .call_blocking(|c| {
-                let mut st = c.prepare("SELECT file_path, unified_diff FROM edit_history_files ORDER BY file_path")?;
-                let r = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?;
-                Ok(r)
-            })
-            .unwrap();
-        assert_eq!(rows.len(), 3);
-        assert!(rows[0].1.is_none() && rows[1].1 .is_none(), "{rows:?}");
-        assert!(rows[2].1.as_deref().unwrap().contains("hello"));
+        let big = "a\n".repeat(140_000);
+        record_edit(&db, edit(vec![delete("big.typ", &big), delete("bin.typ", "ab\u{FFFD}cd")]), None).await.unwrap();
+        assert_eq!(db.call_blocking(|c| Ok(kept_texts(c))).unwrap(), [(Some(big), None), (None, None)]);
     }
 
     #[test]
@@ -665,7 +862,7 @@ mod tests {
     async fn record_edit_with_default_budgets_deletes_nothing() {
         let (_d, db, _g) = db();
         for i in 0..3 {
-            record_edit(&db, edit(vec![modify("a.typ", "1", &format!("2{i}"))])).await.unwrap();
+            record_edit(&db, edit(vec![modify("a.typ", "1", &format!("2{i}"))]), None).await.unwrap();
         }
         assert_eq!(db.call_blocking(|c| Ok(counts(c))).unwrap(), (3, 3));
     }
@@ -673,25 +870,11 @@ mod tests {
     #[tokio::test]
     async fn an_entry_with_no_diff_and_no_summary_counts_overhead_and_path() {
         let (_d, db, _g) = db();
-        let mut e = edit(vec![FileChange {
-            path: "abc.typ".into(),
-            diff_type: DiffType::Delete,
-            old_content: Some("x".repeat(MAX_DIFF_BYTES + 1)),
-            new_content: None,
-        }]);
+        let mut e = edit(vec![delete("abc.typ", "\u{FFFD}")]);
         e.summary = None;
-        record_edit(&db, e).await.unwrap();
+        record_edit(&db, e, None).await.unwrap();
         db.call_blocking(|c| {
-            let rows: i64 = c.query_row("SELECT COUNT(*) FROM edit_history_files WHERE unified_diff IS NULL", [], |r| r.get(0))?;
-            let s: Option<String> = c.query_row("SELECT summary FROM edit_history", [], |r| r.get(0))?;
-            // The large-change note is the summary; remove it to get the bare shape.
-            c.execute("UPDATE edit_history SET summary = NULL", [])?;
-            assert_eq!(rows, 1);
-            assert!(s.is_some());
-            let cached = project_history_bytes(c, "p")?;
-            forget_project_history_bytes("p");
-            assert_eq!(project_history_bytes(c, "p")?, 256 + "abc.typ".len() as u64);
-            assert!(cached > 256 + 7);
+            assert_eq!(exact_bytes(c), 256 + "abc.typ".len() as u64);
             Ok(())
         })
         .unwrap();
@@ -754,7 +937,7 @@ mod tests {
             *COLD_HOOK.lock().unwrap() = Some(Box::new(|conn| {
                 conn.execute("INSERT INTO edit_history (id, project_id, source, group_id) VALUES ('late', 'p', 'edit', 'gl')", [])
                     .unwrap();
-                cache_add(conn, "p", ENTRY_OVERHEAD);
+                cache_update(conn, "p", |v| v + ENTRY_OVERHEAD);
             }));
             let stale = project_history_bytes(c, "p")?;
             *COLD_HOOK.lock().unwrap() = None;
@@ -778,10 +961,10 @@ mod tests {
             })
             .unwrap()
         };
-        record_edit_in_group(&db, edit(vec![modify("a.typ", "1", "2")]), "G".into()).await.unwrap();
-        record_edit_in_group(&db, edit(vec![modify("a.typ", "2", "3")]), "G".into()).await.unwrap();
-        record_edit(&db, edit(vec![modify("a.typ", "3", "4")])).await.unwrap();
-        record_edit(&db, edit(vec![modify("a.typ", "4", "5")])).await.unwrap();
+        record_edit(&db, edit(vec![modify("a.typ", "1", "2")]), Some("G".into())).await.unwrap();
+        record_edit(&db, edit(vec![modify("b.typ", "2", "3")]), Some("G".into())).await.unwrap();
+        record_edit(&db, edit(vec![modify("a.typ", "3", "4")]), None).await.unwrap();
+        record_edit(&db, edit(vec![modify("a.typ", "4", "5")]), None).await.unwrap();
         let g = groups(&db);
         assert_eq!(&g[..2], ["G", "G"]);
         // `new_group` edits still each get their own group.
@@ -791,10 +974,261 @@ mod tests {
         let mut e = edit(vec![modify("a.typ", "5", "6")]);
         e.user_id = Some("u".into());
         e.new_group = false;
-        record_edit(&db, e.clone()).await.unwrap();
+        record_edit(&db, e.clone(), None).await.unwrap();
         e.files = vec![modify("a.typ", "6", "7")];
-        record_edit(&db, e).await.unwrap();
+        record_edit(&db, e, None).await.unwrap();
         let g = groups(&db);
         assert_eq!(g[4], g[5]);
+    }
+
+    /// The project's cached byte count, checked against a fresh one.
+    fn exact_bytes(c: &Connection) -> u64 {
+        let cached = project_history_bytes(c, "p").unwrap();
+        forget_project_history_bytes("p");
+        assert_eq!(project_history_bytes(c, "p").unwrap(), cached);
+        cached
+    }
+
+    /// One save of main.typ by `user`, in the user's open group.
+    async fn save(db: &Db, user: &str, old: &str, new: &str) {
+        let user_id = Some(user.to_owned());
+        let e = RecordEdit { user_id, summary: None, new_group: false, ..edit(vec![modify("main.typ", old, new)]) };
+        record_edit(db, e, None).await.unwrap();
+        db.call_blocking(|c| Ok(exact_bytes(c))).unwrap();
+    }
+
+    fn some(before: &str, after: &str) -> (Option<String>, Option<String>) {
+        (Some(before.into()), Some(after.into()))
+    }
+
+    fn texts_stored(db: &Db) -> i64 {
+        db.call_blocking(|c| Ok(c.query_row("SELECT COUNT(*) FROM history_texts", [], |r| r.get(0))?)).unwrap()
+    }
+
+    /// (group, its diff of main.typ), oldest group first.
+    async fn diffs(db: &Db) -> Vec<GroupFile> {
+        let groups: Vec<String> = db
+            .call_blocking(|c| {
+                let mut st = c.prepare("SELECT group_id FROM edit_history GROUP BY group_id ORDER BY MIN(rowid)")?;
+                let rows = st.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?;
+                Ok(rows)
+            })
+            .unwrap();
+        let mut out = Vec::new();
+        for g in groups {
+            out.extend(group_files(db, "p".into(), g, Some("main.typ".into())).await.unwrap());
+        }
+        out
+    }
+
+    fn hunks(f: &GroupFile) -> String {
+        f.diff.as_deref().unwrap_or("").lines().filter(|l| l.starts_with(['+', '-']) && !l.starts_with("---") && !l.starts_with("+++")).collect()
+    }
+
+    #[tokio::test]
+    async fn the_saves_of_a_group_are_one_entry_with_the_texts_before_and_after_it() {
+        let (_d, db, _g) = db();
+        for (old, new) in [("a\n", "a\nb\n"), ("a\nb\n", "a\nb\nc\n"), ("a\nb\nc\n", "a\nb\nd\n")] {
+            save(&db, "u", old, new).await;
+        }
+        db.call_blocking(|c| {
+            assert_eq!(counts(c), (1, 1));
+            assert_eq!(kept_texts(c), [some("a\n", "a\nb\nd\n")]);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(texts_stored(&db), 2);
+        assert_eq!(hunks(&diffs(&db).await[0]), "+b+d");
+
+        // Five minutes after its first save the group is closed; its last text is the next one's first.
+        db.call_blocking(|c| Ok(c.execute("UPDATE edit_history SET created_at = datetime('now', '-5 minutes')", [])?)).unwrap();
+        save(&db, "u", "a\nb\nd\n", "a\nb\ne\n").await;
+        assert_eq!(diffs(&db).await.iter().map(hunks).collect::<Vec<_>>(), ["+b+d", "-d+e"]);
+        assert_eq!(texts_stored(&db), 3);
+    }
+
+    #[tokio::test]
+    async fn a_group_shows_only_its_own_persons_changes() {
+        let (_d, db, _g) = db();
+        db.call_blocking(|c| Ok(c.execute("INSERT INTO users (id, auth_provider_id, display_name) VALUES ('v', 'v', 'V')", [])?)).unwrap();
+        save(&db, "u", "1\n", "1\nu1\n").await;
+        save(&db, "v", "1\nu1\n", "1\nu1\nv\n").await;
+        save(&db, "u", "1\nu1\nv\n", "1\nu1\nv\nu2\n").await;
+        assert_eq!(diffs(&db).await.iter().map(hunks).collect::<Vec<_>>(), ["+u1+u2", "+v"]);
+        // The interrupted entry became a diff; the texts around the other two stay.
+        let kept = db.call_blocking(|c| Ok(kept_texts(c))).unwrap();
+        assert_eq!(kept, [(None, None), some("1\nu1\n", "1\nu1\nv\n"), some("1\nu1\nv\n", "1\nu1\nv\nu2\n")]);
+        assert_eq!(texts_stored(&db), 3);
+    }
+
+    #[tokio::test]
+    async fn texts_are_not_given_up_for_a_diff_that_is_too_large_to_keep() {
+        let (_d, db, _g) = db();
+        db.call_blocking(|c| Ok(c.execute("INSERT INTO users (id, auth_provider_id, display_name) VALUES ('v', 'v', 'V')", [])?)).unwrap();
+        let old = "old line of text\n".repeat(60_000);
+        save(&db, "u", &old, "").await;
+        save(&db, "v", "", "v\n").await;
+        save(&db, "u", "v\n", "v\nu\n").await;
+        let kept = db.call_blocking(|c| Ok(kept_texts(c))).unwrap();
+        assert_eq!(kept[0], (Some(old), Some(String::new())));
+        let shown = diffs(&db).await;
+        assert!(shown[0].too_large);
+        assert_eq!(hunks(&shown[0]), "+u");
+    }
+
+    #[tokio::test]
+    async fn a_save_that_more_than_halves_the_file_starts_a_group() {
+        let (_d, db, _g) = db();
+        save(&db, "u", "", "typed for a while\n").await;
+        save(&db, "u", "typed for a while\n", "").await;
+        save(&db, "u", "", "x\n").await;
+        let kept = db.call_blocking(|c| Ok(kept_texts(c))).unwrap();
+        assert_eq!(kept, [some("", "typed for a while\n"), some("typed for a while\n", "x\n")]);
+    }
+
+    /// The statements of the version before D-503, on the new schema.
+    #[tokio::test]
+    async fn an_older_server_can_delete_and_its_left_over_texts_go_at_the_next_count() {
+        let (_d, db, _g) = db();
+        save(&db, "u", "one\n", "two\n").await;
+        db.call_blocking(|c| {
+            c.execute("DELETE FROM edit_history_files WHERE history_id IN (SELECT id FROM edit_history)", [])?;
+            c.execute("DELETE FROM edit_history", [])?;
+            forget_project_history_bytes("p");
+            assert_eq!(project_history_bytes(c, "p")?, 0);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(texts_stored(&db), 0);
+        save(&db, "u", "one\n", "two\n").await;
+        db.call_blocking(|c| Ok(c.execute("DELETE FROM projects WHERE id = 'p'", [])?)).unwrap();
+        assert_eq!(texts_stored(&db), 0);
+        db.call_blocking(|c| {
+            c.execute("INSERT INTO projects (id, name, owner_id) VALUES ('p', 'P', 'u')", [])?;
+            forget_project_history_bytes("p");
+            Ok(())
+        })
+        .unwrap();
+        save(&db, "u", "one\n", "two\n").await;
+        db.call_blocking(|c| {
+            let tx = c.transaction()?;
+            assert_eq!(crate::db::users::delete_user_rows(&tx, "u")?, ["p"]);
+            Ok(tx.commit()?)
+        })
+        .unwrap();
+        assert_eq!(texts_stored(&db), 0);
+    }
+
+    #[tokio::test]
+    async fn pruning_deletes_a_text_with_the_last_entry_that_uses_it() {
+        let (_d, db, _g) = db();
+        let text = |i: usize| format!("{i} {}\n", nanoid::nanoid!(400));
+        let mut old = text(0);
+        for i in 1..20 {
+            let new = text(i);
+            record_edit(&db, edit(vec![modify("main.typ", &old, &new)]), None).await.unwrap();
+            old = new;
+        }
+        assert_eq!(texts_stored(&db), 20);
+        db.call_blocking(|c| {
+            let budget = exact_bytes(c) / 2;
+            prune_project(c, "p", budget, 1, "none")?;
+            assert!(exact_bytes(c) <= budget);
+            Ok(())
+        })
+        .unwrap();
+        let entries = db.call_blocking(|c| Ok(counts(c).0)).unwrap();
+        assert!((5..12).contains(&entries), "{entries}");
+        assert_eq!(texts_stored(&db), entries + 1);
+    }
+
+    /// A database as version 4 left it: old entries stay as they are and show every diff of their group.
+    #[tokio::test]
+    async fn existing_history_survives_the_migration() {
+        const PROJECTS: usize = 4;
+        const ENTRIES: usize = 1200;
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let conn = Connection::open(dir.path().join("db.sqlite")).unwrap();
+        crate::db::schema::run(&conn, &crate::db::schema::MIGRATIONS[..4]).unwrap();
+        conn.execute_batch(
+            "BEGIN; INSERT INTO users (id, auth_provider, auth_provider_id, display_name) VALUES ('u', 'local', 'u', 'U'), ('g', 'guest', 'g', 'Guest');",
+        )
+        .unwrap();
+        for p in 0..PROJECTS {
+            let owner = if p == 1 { "g" } else { "u" };
+            conn.execute("INSERT INTO projects (id, name, owner_id) VALUES (?1, 'P', ?2)", params![format!("p{p}"), owner]).unwrap();
+            let (mut old, entries) = (String::new(), if p == 0 { ENTRIES } else { 40 });
+            for i in 0..entries {
+                // Project 0 comes close to its 64 MB.
+                let new = format!("{i}\n").repeat(if p == 0 { 9_000 } else { 20 });
+                let (user, source, kind, diff) = match i {
+                    0 => (Some(owner), "file_create", "create", Some(diff::create_patch("main.typ", "", &new))),
+                    1 => (Some(owner), "github_pull", "modify", None),
+                    2 => (None, "edit", "modify", Some(diff::create_patch("main.typ", &old, &new))),
+                    i if i == entries - 1 => (Some(owner), "file_delete", "delete", Some(diff::create_patch("main.typ", &old, ""))),
+                    _ if p == 0 => (Some(owner), "edit", "modify", Some(format!("@@ -1,1 +1,1 @@\n-{i}\n+{new}"))),
+                    _ => (Some(owner), "edit", "modify", Some(diff::create_patch("main.typ", &old, &new))),
+                };
+                let id = format!("h{p}-{i}");
+                conn.execute(
+                    "INSERT INTO edit_history (id, project_id, user_id, source, summary, group_id, created_at) \
+                     VALUES (?1, ?2, ?3, ?4, NULL, ?5, datetime('now', ?6))",
+                    params![id, format!("p{p}"), user, source, format!("g{p}-{}", i.max(3) / 4), format!("-{} seconds", 2 * (entries - i))],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO edit_history_files (id, history_id, file_path, diff_type, unified_diff) VALUES (?1, ?2, 'main.typ', ?3, ?4)",
+                    params![format!("f{id}"), id, kind, diff],
+                )
+                .unwrap();
+                old = new;
+            }
+        }
+        conn.execute_batch("COMMIT").unwrap();
+        let dump = |c: &Connection| -> Vec<Vec<String>> {
+            let sql = "SELECT h.id, h.project_id, h.user_id, h.source, h.group_id, h.created_at, f.file_path, f.diff_type, f.unified_diff \
+                       FROM edit_history h JOIN edit_history_files f ON f.history_id = h.id ORDER BY h.rowid";
+            let mut st = c.prepare(sql).unwrap();
+            let rows = st.query_map([], |r| (0..9).map(|i| Ok(format!("{:?}", r.get::<_, Option<String>>(i)?))).collect()).unwrap();
+            rows.collect::<Result<_, _>>().unwrap()
+        };
+        let before = dump(&conn);
+        drop(conn);
+
+        let started = Instant::now();
+        let db = crate::db::open(dir.path()).unwrap();
+        println!("migrated and opened in {:?}", started.elapsed());
+        for p in 0..PROJECTS {
+            forget_project_history_bytes(&format!("p{p}"));
+        }
+        db.call_blocking(|c| {
+            assert!(dump(c) == before);
+            assert!(kept_texts(c).iter().all(|t| *t == (None, None)));
+            assert!((55 * MIB..64 * MIB).contains(&project_history_bytes(c, "p0")?), "{}", project_history_bytes(c, "p0")?);
+            Ok(())
+        })
+        .unwrap();
+        // The first group holds four entries: created, a pull without a diff, a link visitor's edit, an edit.
+        let shown = group_files(&db, "p2".into(), "g2-0".into(), None).await.unwrap();
+        assert_eq!((shown.len(), shown[0].diff_type.as_str(), shown[0].too_large), (1, "create", false));
+        let shown = hunks(&shown[0]);
+        assert!(["+0", "-1", "+2", "-2", "+3"].iter().all(|l| shown.contains(l)) && !shown.contains("+1"), "{shown}");
+
+        // The next save goes on in an old group as in a new one, and prunes old entries at the budget.
+        let e = RecordEdit { project_id: "p0".into(), user_id: Some("u".into()), summary: None, new_group: false, ..edit(vec![modify("main.typ", "a\n", "b\n")]) };
+        for budget in [64 * MIB, 32 * MIB] {
+            REGULAR_BUDGET.store(budget, Ordering::Relaxed);
+            record_edit(&db, RecordEdit { new_group: budget < 64 * MIB, ..e.clone() }, None).await.unwrap();
+            db.call_blocking(|c| {
+                let cached = project_history_bytes(c, "p0")?;
+                forget_project_history_bytes("p0");
+                assert_eq!(project_history_bytes(c, "p0")?, cached);
+                assert!(cached <= budget);
+                Ok(())
+            })
+            .unwrap();
+        }
+        REGULAR_BUDGET.store(64 * MIB, Ordering::Relaxed);
     }
 }

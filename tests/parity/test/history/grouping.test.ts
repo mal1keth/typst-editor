@@ -30,8 +30,8 @@ interface DbRow {
 
 function shift(P: string, minutes: number): void {
   db.prepare(
-    "UPDATE edit_history SET created_at = datetime(created_at, ?) WHERE project_id = ?",
-  ).run(`-${minutes} minutes`, P);
+    "UPDATE edit_history SET created_at = datetime(created_at, ?1), last_edit_at = datetime(last_edit_at, ?1) WHERE project_id = ?2",
+  ).run({ 1: `-${minutes} minutes`, 2: P });
 }
 
 function rows(P: string): DbRow[] {
@@ -42,22 +42,12 @@ function rows(P: string): DbRow[] {
     .all(P) as DbRow[];
 }
 
-function rowCount(P: string): number {
-  return (
-    db.prepare("SELECT COUNT(*) AS n FROM edit_history WHERE project_id = ?").get(P) as {
-      n: number;
-    }
-  ).n;
-}
-
 async function put(P: string, path: string, content: string, user = U): Promise<void> {
-  const before = rowCount(P);
   const res = await request(server, "PUT", `/api/projects/${P}/files/${path}`, {
     cookie: await authCookie(user),
     json: { content },
   });
   expect(res.status).toBe(200);
-  await waitForHistory(db, P, before + 1);
 }
 
 async function history(P: string, query = ""): Promise<Group[]> {
@@ -132,7 +122,7 @@ describe("history grouping", () => {
     expect(h[1]!.createdAt).toBe(r[0]!.created_at);
   });
 
-  it("an edit four minutes later joins the group", async () => {
+  it("an edit four minutes later joins the group; five minutes after its first edit it is closed", async () => {
     const P = newProject();
     await put(P, "a.typ", "one\ntwo\n");
     shift(P, 4);
@@ -140,12 +130,13 @@ describe("history grouping", () => {
     const h = await history(P);
     const r = rows(P);
     expect(h).toHaveLength(1);
+    expect(r).toHaveLength(1);
     expect(h[0]!.createdAt).toBe(r[0]!.created_at);
-    expect(h[0]!.lastEditAt).toBe(r[1]!.created_at);
-    expect([...h[0]!.changedFiles].sort((x, y) => x.diffType.localeCompare(y.diffType))).toEqual([
-      { path: "a.typ", diffType: "create" },
-      { path: "a.typ", diffType: "modify" },
-    ]);
+    expect(Date.parse(`${h[0]!.lastEditAt}Z`) - Date.parse(`${h[0]!.createdAt}Z`)).toBeGreaterThanOrEqual(240_000);
+    expect(h[0]!.changedFiles).toEqual([{ path: "a.typ", diffType: "create" }]);
+    shift(P, 2);
+    await put(P, "a.typ", "one\nTWO\nthree\n");
+    expect(await history(P)).toHaveLength(2);
   });
 
   it("different users never share a group", async () => {
@@ -188,10 +179,7 @@ describe("history grouping", () => {
     expect(h[0]!.source).toBe("file_delete");
     expect(h[0]!.changedFiles).toEqual([{ path: "c.typ", diffType: "delete" }]);
     expect(h[1]!.source).toBe("edit");
-    expect([...h[1]!.changedFiles].sort((x, y) => x.diffType.localeCompare(y.diffType))).toEqual([
-      { path: "a.typ", diffType: "create" },
-      { path: "a.typ", diffType: "modify" },
-    ]);
+    expect(h[1]!.changedFiles).toEqual([{ path: "a.typ", diffType: "create" }]);
     expect(h[2]!.source).toBe("file_create");
     expect(h[2]!.changedFiles).toEqual([{ path: "c.typ", diffType: "create" }]);
     expect(new Set(h.map((g) => g.groupId)).size).toBe(3);
@@ -218,7 +206,7 @@ describe("history group details", () => {
   let groupProject: string;
   let groupId: string;
 
-  it("group details give the latest diff of each file, sorted by path", async () => {
+  it("group details give one diff of each file over all its saves, sorted by path", async () => {
     const P = newProject();
     groupProject = P;
     await put(P, "b.typ", "bee\n");
@@ -235,16 +223,20 @@ describe("history group details", () => {
       entries: [
         {
           filePath: "a.typ",
-          diffType: "modify",
-          unifiedDiff: patch("a.typ", "@@ -1,2 +1,2 @@\n one\n-two\n+TWO\n"),
+          diffType: "create",
+          unifiedDiff: patch("a.typ", "@@ -0,0 +1,2 @@\n+one\n+TWO\n"),
+          tooLarge: false,
         },
         {
           filePath: "b.typ",
           diffType: "create",
           unifiedDiff: patch("b.typ", "@@ -0,0 +1,1 @@\n+bee\n"),
+          tooLarge: false,
         },
       ],
     });
+    const one = await getJson<{ entries: { filePath: string }[] }>(`/api/projects/${P}/history/group/${g}?path=b.typ`);
+    expect(one.entries.map((e) => e.filePath)).toEqual(["b.typ"]);
   });
 
   it("unknown or foreign group ids have no entries", async () => {
@@ -264,51 +256,36 @@ describe("history group details", () => {
 });
 
 describe("file history", () => {
-  it("file history lists one entry per group, newest first, with the group latest diff", async () => {
+  it("file history lists one entry per group, newest first", async () => {
     const P = newProject();
     await put(P, "a.typ", "one\ntwo\n");
     shift(P, 10);
     await put(P, "a.typ", "one\nTWO\n");
     shift(P, 1);
     await put(P, "a.typ", "one\nTWO\nthree\n");
-    const third = rows(P)[2]!;
     await put(P, "b.typ", "bee\n");
     await put(P, "notes/a%20b.typ", "x\n");
     const r = rows(P);
     const G1 = r[0]!.group_id;
     const G2 = r[1]!.group_id;
     expect(G1).not.toBe(G2);
-    expect(third.group_id).toBe(G2);
+    const [g2] = await history(P);
+    expect(g2!.groupId).toBe(G2);
 
-    const entry = (
-      groupId: string,
-      diffType: string,
-      unifiedDiff: string,
-      createdAt: string,
-    ): object => ({
+    const entry = (groupId: string, diffType: string, createdAt: string): object => ({
       groupId,
       userId: U,
       displayName: "Hist User",
       avatarUrl: "https://example.test/u.png",
       source: "edit",
       diffType,
-      unifiedDiff,
       createdAt,
     });
-    const g2Entry = entry(
-      G2,
-      "modify",
-      patch("a.typ", "@@ -1,2 +1,3 @@\n one\n TWO\n+three\n"),
-      third.created_at,
-    );
+    const last = db.prepare("SELECT last_edit_at FROM edit_history WHERE id = ?").pluck().get(r[1]!.id) as string;
+    const g2Entry = entry(G2, "modify", last);
     expect(await getJson(`/api/projects/${P}/history/file/a.typ`)).toEqual([
       g2Entry,
-      entry(
-        G1,
-        "create",
-        patch("a.typ", "@@ -0,0 +1,2 @@\n+one\n+two\n"),
-        r[0]!.created_at,
-      ),
+      entry(G1, "create", r[0]!.created_at),
     ]);
     expect(await getJson(`/api/projects/${P}/history/file/a.typ?limit=1`)).toEqual([g2Entry]);
 
@@ -318,12 +295,11 @@ describe("file history", () => {
     expect(b).toHaveLength(1);
     expect(b[0]).toMatchObject({ groupId: G2, diffType: "create" });
 
-    const notes = await getJson<{ diffType: string; unifiedDiff: string }[]>(
+    const notes = await getJson<{ diffType: string }[]>(
       `/api/projects/${P}/history/file/notes/a%20b.typ`,
     );
     expect(notes).toHaveLength(1);
     expect(notes[0]!.diffType).toBe("create");
-    expect(notes[0]!.unifiedDiff).toBe(patch("notes/a b.typ", "@@ -0,0 +1,1 @@\n+x\n"));
 
     expect(await getJson(`/api/projects/${P}/history/file/zzz.typ`)).toEqual([]);
   });
@@ -362,7 +338,6 @@ describe("file history", () => {
         avatarUrl: null,
         source: "edit",
         diffType: "modify",
-        unifiedDiff: null,
         createdAt: c,
       },
     ]);

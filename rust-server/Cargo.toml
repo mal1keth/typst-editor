@@ -41,6 +41,7 @@ http-body-util = "0.1.5"
 futures-util = "0.3.34"
 regex = "1.13"
 indexmap = "2.15"
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 zip = { version = "9.10.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3.24", features = ["fmt", "env-filter"] }

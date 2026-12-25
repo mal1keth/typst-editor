@@ -156,7 +156,7 @@ pub(crate) async fn record(state: &AppState, project_id: &str, user_id: &str, so
         summary: None,
         new_group: false,
     };
-    if let Err(e) = record_edit(&state.db, edit).await {
+    if let Err(e) = record_edit(&state.db, edit, None).await {
         tracing::warn!("Could not record edit history for {project_id}: {e}");
     }
 }
@@ -868,7 +868,7 @@ Start writing here.
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn concurrent_puts_chain_their_history_diffs() {
+    async fn concurrent_puts_chain_their_history() {
         let dir = tempfile::tempdir().unwrap();
         let st = test_state(dir.path());
         sql(&st, "INSERT INTO users (id, auth_provider, auth_provider_id, display_name) VALUES ('u','github','u','U'); \
@@ -886,32 +886,9 @@ Start writing here.
         for t in tasks {
             assert_eq!(t.await.unwrap().0, 200);
         }
-        let diffs: Vec<String> = st
-            .db
-            .call(|c| {
-                let mut q = c.prepare("SELECT unified_diff FROM edit_history_files")?;
-                let rows = q.query_map([], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
-                Ok(rows)
-            })
-            .await
-            .unwrap();
-        assert_eq!(diffs.len(), 8);
-        let pick = |d: &str, sign: char| -> String {
-            d.lines()
-                .find(|l| l.starts_with(sign) && l[1..].starts_with('v'))
-                .map(|l| l[1..].to_owned())
-                .unwrap()
-        };
-        let mut olds: Vec<String> = diffs.iter().map(|d| pick(d, '-')).collect();
-        let news: Vec<String> = diffs.iter().map(|d| pick(d, '+')).collect();
-        olds.sort();
-        olds.dedup();
-        assert_eq!(olds.len(), 8, "every diff must start from a different content");
-        for o in &olds {
-            assert!(o == "v0" || news.contains(o), "{o} is not the result of an earlier write");
-        }
-        let on_disk = st.storage.read_text("p", "main.typ").unwrap().unwrap();
-        assert!(news.contains(&on_disk));
-        assert!(!olds.contains(&on_disk), "the last diff must end at the content on disk");
+        // Every save started from the text of the one before it, so they are one entry.
+        let on_disk = st.storage.read_text("p", "main.typ").unwrap();
+        let kept = st.db.call(|c| Ok(crate::history::kept_texts(c))).await.unwrap();
+        assert_eq!(kept, [(Some("v0".into()), on_disk)]);
     }
 }

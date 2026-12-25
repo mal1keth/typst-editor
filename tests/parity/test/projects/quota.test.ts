@@ -1,5 +1,5 @@
 // D-440: the per-account disk quota and the free-disk guard on HTTP writes.
-import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { authCookie } from "../../src/auth.js";
@@ -171,33 +171,17 @@ describe("account quota and free-disk guard", () => {
   it("edit history counts against the quota (D-443.1)", async () => {
     const u = createUser(dbA, "U");
     const cookie = await authCookie(u);
-    // Varied text so each replacement diff really holds roughly the old and new text.
-    // S = 100 KB: a replacement diff holds the old and the new text (about 200 KB), under the 256 KiB per-row
-    // cap of D-445, so it is stored. D-446.5 prices a text replacement at new + min(old + new, 256 KiB) =
-    // 100000 + 200000 = 300000, minus the 100000 replaced: the cached usage grows by 200000 per replacement.
-    // 104096 after the seed measurement (h.txt plus the 4096 of main.typ), 904096 after four replacements, so
-    // each fits under 1 MiB (1048576); a fifth (1104096) would not, so there are four. A 230 KB text write
-    // costs 464096, so the cached figure says over; it is older than 2 s, so the walk measures again: files
-    // 104096 plus four history entries of about 200 KB is far over the quota, while the files alone
-    // (104096 + 230000) would fit, so only history makes it a 413.
-    const S = 100 * 1000;
-    const text = (seed: string) => {
-      let out = "";
-      for (let i = 0; out.length < S; i++) out += `${seed}${i * 7919 + seed.length}\n`;
-      return out.slice(0, S);
-    };
-    // The seed file goes in on disk, so no write has measured the account yet (D-440.4: growth adds file bytes
-    // to the cached usage, history bytes only enter at a measurement); the replacements do not grow the files.
-    const P = createProject(a, dbA, u, { "main.typ": "= H", "h.txt": text("alpha-") });
-    for (const seed of ["bravo-", "charlie-", "delta-", "echo-"]) {
-      expect((await put(a, cookie, P, "h.txt", text(seed))).status).toBe(200);
-    }
-    const files = statSync(join(projectDir(a, P), "h.txt")).size + statSync(join(projectDir(a, P), "main.typ")).size;
-    expect(files).toBeLessThan(MIB);
-    await new Promise((r) => setTimeout(r, 2500));
+    const P = createProject(a, dbA, u, { "main.typ": "= H" });
+    // A new 230 KB text costs 464096 (twice its size and a block), which fits under 1 MiB without the 700 KB of history.
+    dbA.prepare("INSERT INTO edit_history (id, project_id, group_id) VALUES ('hq', ?, 'gq')").run(P);
+    const text = dbA.prepare("INSERT INTO history_texts (project_id, hash, data) VALUES (?, ?, ?)").run(P, Buffer.alloc(32), Buffer.alloc(700_000));
+    dbA.prepare("INSERT INTO edit_history_files (id, history_id, file_path, after_id) VALUES ('fq', 'hq', 'a.typ', ?)").run(text.lastInsertRowid);
     const r = await put(a, cookie, P, "new.txt", "0123456789".repeat(23000));
     expect(r.status).toBe(413);
     expect(r.json()).toEqual(QUOTA);
+    const v = createUser(dbA, "V");
+    const Q = createProject(a, dbA, v, { "main.typ": "= H" });
+    expect((await put(a, await authCookie(v), Q, "new.txt", "0123456789".repeat(23000))).status).toBe(200);
   }, 20_000);
 
   it("deleting a document frees its files and its history within two seconds (D-443.1)", async () => {
