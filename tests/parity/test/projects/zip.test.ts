@@ -1,4 +1,4 @@
-// Zip export and import (D-312, D-313). Rust-only: Node v2 has neither route, so every row skips on Node (D-303).
+// Zip export and import (D-312, D-313).
 import { request as httpRequest, type ClientRequest, type IncomingMessage } from "node:http";
 import { mkdirSync, readFileSync, existsSync, readdirSync } from "node:fs";
 import { randomBytes } from "node:crypto";
@@ -17,7 +17,6 @@ import {
 } from "../../src/db.js";
 import { request, type Res } from "../../src/http.js";
 import { startServer, stopAll, type TestServer } from "../../src/server.js";
-import { TARGET } from "../../src/target.js";
 import { connect, serverText, syncDoc, until, updateFrame, type WsConn } from "../../src/ws.js";
 import { makeZip, readZip, type ZipEntry } from "../../src/zip.js";
 
@@ -40,7 +39,7 @@ beforeAll(async () => {
 afterAll(async () => {
   for (const c of conns) c.terminate();
   db?.close();
-  if (TARGET !== "node") await stopAll();
+  await stopAll();
 });
 
 const projectCount = (): number => (db.prepare("SELECT count(*) AS n FROM projects").get() as { n: number }).n;

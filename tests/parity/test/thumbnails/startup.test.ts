@@ -16,7 +16,7 @@ import { createProject, createUser, openDb, projectDir, type Db } from "../../sr
 import { writeFakeTypst } from "../../src/fake-typst.js";
 import { request } from "../../src/http.js";
 import { startServer, stopAll, type TestServer } from "../../src/server.js";
-import { REPO_ROOT, TARGET } from "../../src/target.js";
+import { REPO_ROOT } from "../../src/target.js";
 
 interface FakeTypstCall {
   pid: number;
@@ -229,7 +229,7 @@ describe("startup", () => {
     });
     await waitFor(() => readCalls(L4).length === 1, 15000, "one render");
     const arg = readCalls(L4)[0]?.args[4] ?? "";
-    const cwd = TARGET === "node" ? join(REPO_ROOT, "apps/server") : join(REPO_ROOT, "rust-server");
+    const cwd = join(REPO_ROOT, "rust-server");
     expect(isAbsolute(arg)).toBe(true);
     expect(arg).toBe(resolve(realpathSync(cwd), "../web/public/fonts/typst"));
   });

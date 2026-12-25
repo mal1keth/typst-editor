@@ -1,7 +1,7 @@
-// Rust-only (D-025, D-076 amended, D-084): a real SIGTERM against the server binary while a GitHub
+// D-025, D-076 amended, D-084: a real SIGTERM against the server binary while a GitHub
 // pull holds the project guard. The unsaved edits go to a recovery file outside the project tree,
 // the live file is left alone, the process exits 0, and the recovery file is logged. Row 2 covers a
-// document that is already unloading (GC) when SIGTERM arrives (N2). Node v2 has no shutdown save.
+// document that is already unloading (GC) when SIGTERM arrives (N2).
 import { afterAll, describe, expect, it } from "vitest";
 import { createServer, type Server } from "node:http";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
@@ -11,7 +11,6 @@ import { authCookie } from "../../src/auth.js";
 import { createProject, createUser, openDb, projectDir } from "../../src/db.js";
 import { request } from "../../src/http.js";
 import { startServer, stopAll, type TestServer } from "../../src/server.js";
-import { TARGET } from "../../src/target.js";
 import { connect, docText, syncDoc, updateFrame, type WsConn } from "../../src/ws.js";
 
 const conns: WsConn[] = [];
@@ -103,7 +102,7 @@ async function dirtyUnderAHeldGuard(gcMs: string, name: string) {
   return { server, projectId, writer, watcher, cookie };
 }
 
-describe.skipIf(TARGET !== "rust")("SIGTERM with the project guard held by a GitHub pull", () => {
+describe("SIGTERM with the project guard held by a GitHub pull", () => {
   it("writes a recovery file, leaves the live file alone, and the next start logs it", async () => {
     const { server, projectId, writer, cookie } = await dirtyUnderAHeldGuard("600000", "Rec1");
     const livePath = join(projectDir(server, projectId), "main.typ");

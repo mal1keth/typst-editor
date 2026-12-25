@@ -1,5 +1,4 @@
-// Parity (Rust only): Stage B access control, D-402 to D-405. Node keeps collaborators after a revoke, has no
-// collaborator routes, and never closes a socket on logout or expiry, so every block skips there.
+// Access control: D-402 to D-405, D-407 and D-408.
 import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { authCookie, tokenFor } from "../../src/auth.js";
@@ -13,7 +12,6 @@ import {
 } from "../../src/db.js";
 import { cookies, request } from "../../src/http.js";
 import { startServer, stopAll, type TestServer } from "../../src/server.js";
-import { TARGET } from "../../src/target.js";
 import { connect, type CloseInfo, type WsConn } from "../../src/ws.js";
 
 let server: TestServer;
@@ -82,7 +80,7 @@ const hasRow = (projectId: string, userId: string) =>
 const collabsUrl = (p: string) => `/api/projects/${p}/collaborators`;
 const SAME_ORIGIN = { "sec-fetch-site": "same-origin" };
 
-describe.skipIf(TARGET !== "rust")("GET collaborators (D-402.1)", () => {
+describe("GET collaborators (D-402.1)", () => {
   it("lists collaborators oldest first for the owner and an admin, without email or the owner", async () => {
     const s = await setup();
     const a = await member(s.projectId, "admin");
@@ -125,7 +123,7 @@ describe.skipIf(TARGET !== "rust")("GET collaborators (D-402.1)", () => {
   });
 });
 
-describe.skipIf(TARGET !== "rust")("DELETE collaborator (D-402.2)", () => {
+describe("DELETE collaborator (D-402.2)", () => {
   const del = (p: string, u: string, cookie: string) =>
     request(server, "DELETE", `${collabsUrl(p)}/${u}`, { cookie });
 
@@ -177,7 +175,7 @@ describe.skipIf(TARGET !== "rust")("DELETE collaborator (D-402.2)", () => {
   });
 });
 
-describe.skipIf(TARGET !== "rust")("sockets close on access changes (D-402.2, D-403, D-405)", () => {
+describe("sockets close on access changes (D-402.2, D-403, D-405)", () => {
   it("removing a collaborator closes their socket and a reconnect gets no sync", async () => {
     const s = await setup();
     const w = await member(s.projectId, "write");
@@ -258,7 +256,7 @@ describe.skipIf(TARGET !== "rust")("sockets close on access changes (D-402.2, D-
   });
 });
 
-describe.skipIf(TARGET !== "rust")("capped links are invitations (D-404)", () => {
+describe("capped links are invitations (D-404)", () => {
   const INVITATION = {
     error: "This link is an invitation: sign in and join to open it",
     joinRequired: true,
@@ -302,7 +300,7 @@ describe.skipIf(TARGET !== "rust")("capped links are invitations (D-404)", () =>
   });
 });
 
-describe.skipIf(TARGET !== "rust")("removals stick and joins never count twice (D-407)", () => {
+describe("removals stick and joins never count twice (D-407)", () => {
   const MOVED = { error: "You were removed from this project. Ask for a new link." };
   const makeLink = async (s: Setup, permission: "read" | "write") => {
     const res = await request(server, "POST", `/api/projects/${s.projectId}/shares`, {
@@ -392,7 +390,7 @@ describe.skipIf(TARGET !== "rust")("removals stick and joins never count twice (
   });
 });
 
-describe.skipIf(TARGET !== "rust")("a removed person's sign-in never re-opens the project through an old link (D-408)", () => {
+describe("a removed person's sign-in never re-opens the project through an old link (D-408)", () => {
   const MOVED = { error: "You were removed from this project. Ask for a new link." };
   const mintLink = async (cookie: string, projectId: string, permission: "read" | "write") => {
     const res = await request(server, "POST", `/api/projects/${projectId}/shares`, { cookie, json: { permission } });

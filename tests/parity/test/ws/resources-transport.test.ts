@@ -1,5 +1,4 @@
-// D-101/D-102 (R4-T1a): our own WebSocket transport for /ws/yjs. Rust-only (Node keeps
-// `ws`'s single 8 MiB limit for every socket): a read-only socket's frames and messages are
+// D-101/D-102 (R4-T1a): our own WebSocket transport for /ws/yjs. A read-only socket's frames and messages are
 // capped at 256 KiB (over it: 1009), writers keep 8 MiB, and a plain GET is still a 4xx.
 
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -7,7 +6,6 @@ import { authCookie } from "../../src/auth.js";
 import { addCollaborator, createProject, createShareLink, createUser, openDb, type Db } from "../../src/db.js";
 import { request } from "../../src/http.js";
 import { startServer, stopAll, type TestServer } from "../../src/server.js";
-import { TARGET } from "../../src/target.js";
 import { connect, type ConnectOptions, type WsConn } from "../../src/ws.js";
 
 const FILE = "main.typ";
@@ -16,7 +14,7 @@ const WRITER_MAX = 8 * 1024 * KIB;
 const OPEN = 1;
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
-describe.skipIf(TARGET === "node")("D-101/D-102: per-permission transport limits", () => {
+describe("D-101/D-102: per-permission transport limits", () => {
   let server: TestServer;
   let db: Db;
   let ownerId: string;

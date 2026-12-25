@@ -1,6 +1,4 @@
-// Parity: opening a file, the save timer, guest caps, write failures, GC and history on save
-// (plan §1 O1-O3, L2-L4, K2). Ports apps/server/test/ws-guest-limit.test.ts except :396-449 (UNIT_ONLY.md),
-// the CRLF test of ws-text-source.test.ts ("l."), and a history check of ws-review.test.ts's save path.
+// Opening a file, the save timer, guest caps, write failures, GC and history on save.
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -17,7 +15,6 @@ import {
   type Db,
 } from "../../src/db.js";
 import { request } from "../../src/http.js";
-import { TARGET } from "../../src/target.js";
 import { startServer, stopAll, type TestServer } from "../../src/server.js";
 import { closeClients, edit, loadWebClient, openClient, shim, type } from "../../src/web-client.js";
 import { connect, docText, settle, syncDoc, textHash, until, updateFrame, type ConnectOptions, type WsConn } from "../../src/ws.js";
@@ -258,8 +255,7 @@ describe("O2: building the document", () => {
   });
 });
 
-// D-213: the web client speaks v3; the frozen Node server speaks only v2.
-describe.skipIf(TARGET !== "rust")("K2: the web client's text source", () => {
+describe("K2: the web client's text source", () => {
   it("l. a CRLF file reaches the client as \\n and is saved without \\r", async () => {
     const user = createUser(db);
     const cookie = await authCookie(user);
@@ -500,8 +496,8 @@ describe("L3: a save or an open that the disk refuses", () => {
     await expectServerAnswers(fast);
   });
 
-  it.skipIf(TARGET === "node")(
-    "D-203: a failed save is retried by the server and lands on disk without another edit (Rust only)",
+  it(
+    "D-203: a failed save is retried by the server and lands on disk without another edit",
     async () => {
       const guest = createGuest(db);
       const projectId = createProject(fast, db, guest);
@@ -587,7 +583,6 @@ describe("history on save", () => {
     const { conn, doc } = await openSynced(fast, projectId, "main.typ", { cookie: await authCookie(user) });
     insert(conn, doc, 11, "!");
     await waitForFile(fast, projectId, "Hello world!");
-    // Node writes the files row in a second statement: wait for it, not just the entry (LEFT JOIN).
     await until(() => historyOf(projectId).some((r) => r.file_path === "main.typ"), "one history entry with its file", 5000);
     const [entry] = historyOf(projectId);
     expect(entry).toMatchObject({ user_id: user, source: "edit", file_path: "main.typ", diff_type: "modify" });
@@ -633,7 +628,7 @@ describe("history on save", () => {
     expect(diskOf(timer, projectId)).toBe("same");
   });
 
-  it("the first save of a file that was not on disk records an 'edit' entry typed 'modify' (Node does not use 'create' here)", async () => {
+  it("the first save of a file that was not on disk records an 'edit' entry typed 'modify'", async () => {
     const user = createUser(db);
     const projectId = createProject(fast, db, user, { "main.typ": "x" });
     const { conn, doc } = await openSynced(fast, projectId, "new.typ", { cookie: await authCookie(user) });

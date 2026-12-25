@@ -6,7 +6,6 @@ import { createGuest, createProject, createUser, openDb, projectDir, type Db } f
 import { startGithubMock, type GithubMock } from "../../src/github-mock.js";
 import { cookies, request, type Res } from "../../src/http.js";
 import { startServer, stopAll, type TestServer } from "../../src/server.js";
-import { TARGET } from "../../src/target.js";
 
 const PASSWORD = "correct horse battery staple 1";
 const HASH_2B_04 = "$2b$04$6d3Y2SBEnyNO35EyTqv86exRpdPdfksHIk1CBfHoNjVNW/uPrIG0m";
@@ -319,7 +318,7 @@ describe("logout", () => {
   }
 });
 
-describe.skipIf(TARGET !== "rust")("claim limits (D-444.8)", () => {
+describe("claim limits (D-444.8)", () => {
   it("a claim that would pass ACCOUNT_MAX_PROJECTS moves nothing and sign-in still succeeds", async () => {
     const limited = await startServer({ env: { ACCOUNT_MAX_PROJECTS: "2" } });
     const ldb = openDb(limited);
