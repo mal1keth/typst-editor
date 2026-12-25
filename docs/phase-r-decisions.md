@@ -2212,9 +2212,10 @@ Applies to: RV1.
 The last cut-over step (7), done once production ran Rust and protocol v3 was merged. Removed:
 `apps/server` (the Node server's code, tests and package), the root `Dockerfile` and `docker-entrypoint.sh` (the Node
 image), CI's Node steps (server tests, server type-check, the Node image job and the Node half of the parity job, now
-"Parity suite (Rust)"), `PARITY_TARGET=node`, and `tests/parity/test/compat/cross-server.test.ts`, which ran Node on a database Rust had migrated. Moved: the
-CRDT bench to `tests/parity/crdt-bench/` (its Yjs idle-server row is no longer measured) and the template test
-fixtures to `rust-server/tests/fixtures/templates/`. Compose builds `rust-server/Dockerfile`. The data path
+"Parity suite (Rust)"), `PARITY_TARGET=node`, and `tests/parity/test/compat/cross-server.test.ts`, which ran Node on a
+database Rust had migrated. Moved: the CRDT bench to `tests/parity/crdt-bench/` (its Yjs idle-server row is no longer
+measured; since removed, only the shapes the attack tests send are left, see `rust-server/docs/ws-limits.md`) and the
+template test fixtures to `rust-server/tests/fixtures/templates/`. Compose builds `rust-server/Dockerfile`. The data path
 (`/app/apps/server/data`, `WORKDIR /app/apps/server`) and the production volume are unchanged. A rollback is now to a
 previous Rust image tag, no longer to Node. D-401's additive-only schema rule existed for the Node rollback; relaxing it
 is now the owner's call (until then it still applies).
