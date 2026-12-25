@@ -1,6 +1,6 @@
 //! One rule at a time: a bit of LaTeX and the Typst it becomes.
 
-use latex_import::{convert, Converted, Limits};
+use latex_import::{convert, convert_document, Converted, Error, Limits};
 
 fn run(body: &str, more: &[(&str, &str)]) -> Converted {
     let tex = format!("\\documentclass{{article}}\n\\begin{{document}}\n{body}\n\\end{{document}}\n");
@@ -478,6 +478,31 @@ fn bibliography_fields() {
     }
 }
 
+/// Each of several documents finds its files next to it, then from the top.
+#[test]
+fn documents_in_folders() {
+    let doc = |body: &str| format!("\\documentclass{{article}}\\begin{{document}}{body}\\end{{document}}").into_bytes();
+    let files = vec![
+        ("main.tex".to_owned(), doc("Top \\input{intro} \\cite{a}")),
+        ("main.bbl".into(), b"\\begin{thebibliography}{1}\\bibitem{a} Work\\end{thebibliography}".to_vec()),
+        ("intro.tex".into(), b"top intro".to_vec()),
+        ("shared.tex".into(), b"shared".to_vec()),
+        ("v/paper.tex".into(), doc("\\input{intro} \\input{shared} \\input{../v/more}")),
+        ("v/intro.tex".into(), b"own intro".to_vec()),
+        ("v/more.tex".into(), b"more".to_vec()),
+        ("v/part.tex".into(), b"\\begin{document}".to_vec()),
+    ];
+    let of = |path: Option<&str>| convert_document(files.clone(), path.map(str::to_owned), Limits::default());
+    let main = of(None).unwrap();
+    assert!(text(&main).starts_with("Top top intro"), "{}", text(&main));
+    assert_eq!(main.documents, ["v/paper.tex", "v/part.tex"]);
+    let other = of(Some("v/paper.tex")).unwrap();
+    assert_eq!((text(&other).as_str(), &other.documents[0]), ("own intro shared more", &"main.tex".to_owned()));
+    for path in ["intro.tex", "paper.tex", "v/../v/paper.tex", ""] {
+        assert_eq!(of(Some(path)).unwrap_err(), Error::NotADocument, "{path}");
+    }
+}
+
 /// What can't be converted stays where it was, marked, and is in the report with its line.
 #[test]
 fn leftovers() {
@@ -495,7 +520,7 @@ fn leftovers() {
             "unconverted Some(4) The environment `tikzpicture`",
             "image Some(7) The image `no.png` can't be shown: no picture of this name is in the upload",
             "input Some(7) `lost` is not among the uploaded files",
-            "input None `extra.tex` is a document of its own and was not imported",
+            "document None `extra.tex` is a document of its own and was not imported",
             "reference Some(7) The reference `gone` points to nothing in the document",
         ]
     );

@@ -38,10 +38,10 @@ async function pick(label: "LaTeX file" | "Zip file") {
   await act(async () => input.dispatchEvent(new Event("change", { bubbles: true })));
   return file;
 }
-const importsAs = (report: string[]) =>
+const importsAs = (report: string[], documents: string[] = []) =>
   vi
     .spyOn(api.projects, "importLatex")
-    .mockResolvedValue({ id: "p1", name: "On x", report } as unknown as LatexImport);
+    .mockResolvedValue({ id: "p1", name: "On x", report, documents } as unknown as LatexImport);
 const openButton = () => [...host.querySelectorAll("button")].find((b) => b.textContent === "Open document");
 
 it("opens a LaTeX document that converted whole", async () => {
@@ -67,6 +67,41 @@ it("lists what was not converted before the document opens", async () => {
   expect(document.activeElement).toBe(openButton());
   await act(async () => openButton()!.click());
   expect(onOpenProject).toHaveBeenCalledWith("p1");
+});
+
+it("imports the other documents of a zip one by one, and goes on after a failure", async () => {
+  const send = importsAs([], ["a/main.tex", "b/main.tex", "c.tex"]);
+  const file = await pick("LaTeX file");
+  expect(onOpenProject).not.toHaveBeenCalled();
+  const items = () => [...host.querySelectorAll("[role=group] li")].map((li) => li.textContent);
+  const press = (label: string) =>
+    act(async () => [...host.querySelectorAll("button")].find((b) => b.textContent === label)!.click());
+
+  const list = vi.mocked(api.projects.list);
+  list.mockClear();
+  send.mockResolvedValueOnce({ id: "p2", name: "On x (a/main)", report: ["x"], documents: [] } as never);
+  await press("Import this one too");
+  expect(send).toHaveBeenLastCalledWith(file, undefined, "a/main.tex");
+  expect(items()[0]).toMatch(/^a\/main\.tex Imported as “On x \(a\/main\)”\. Its import-report\.md/);
+  expect(list).toHaveBeenCalledTimes(1);
+
+  let fail: (error: Error) => void = () => {};
+  send.mockReturnValueOnce(new Promise((_, reject) => (fail = reject)));
+  send.mockResolvedValueOnce({ id: "p4", name: "Notes (c)", report: [], documents: [] } as never);
+  await press("Import all");
+  const status = () => host.querySelector("[role=group] [role=status]")!;
+  expect([status().textContent, document.activeElement]).toEqual(["Importing 1 of 2…", status()]);
+  // One at a time.
+  await press("Import this one too");
+  expect(send).toHaveBeenCalledTimes(3);
+  await act(async () => fail(new ApiError("The LaTeX source is too large to convert", 400)));
+  expect(send.mock.calls.slice(2).map((c) => c[2])).toEqual(["b/main.tex", "c.tex"]);
+  expect(status().textContent).toBe("1 of 2 imported.");
+  expect(items().slice(1)).toEqual([
+    "b/main.tex Could not be imported. The LaTeX source is too large to convert Import this one too",
+    "c.tex Imported as “Notes (c)”. ",
+  ]);
+  expect(list).toHaveBeenCalledTimes(3);
 });
 
 it("replaces the report of the last import with the error of the next", async () => {

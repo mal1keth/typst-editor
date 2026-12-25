@@ -118,12 +118,16 @@ pub struct Converted {
     /// The document's title as plain text.
     pub title: Option<String>,
     pub notes: Vec<Note>,
+    /// The paths of the other documents in the upload.
+    pub documents: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
     /// No file with `\documentclass`.
     NoDocument,
+    /// The file asked for isn't a document in the upload.
+    NotADocument,
     /// A limit was reached; the text says which.
     Limit(&'static str),
 }
@@ -132,6 +136,7 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Error::NoDocument => f.write_str("No LaTeX document found: no file has \\documentclass"),
+            Error::NotADocument => f.write_str("That document is not in the upload"),
             Error::Limit(s) => f.write_str(s),
         }
     }
@@ -141,20 +146,25 @@ impl std::error::Error for Error {}
 
 /// Converts the project. `files` are (path, bytes) with paths already checked by the caller.
 pub fn convert(files: Vec<(String, Vec<u8>)>, limits: Limits) -> Result<Converted, Error> {
+    convert_document(files, None, limits)
+}
+
+/// As `convert`, for the document at `path` when there are several.
+pub fn convert_document(files: Vec<(String, Vec<u8>)>, path: Option<String>, limits: Limits) -> Result<Converted, Error> {
     let run = std::thread::Builder::new()
         .name("latex-import".into())
         .stack_size(STACK_BYTES)
-        .spawn(move || convert_here(files, limits));
+        .spawn(move || convert_here(files, path.as_deref(), limits));
     match run.map(|t| t.join()) {
         Ok(Ok(r)) => r,
         _ => Err(Error::Limit("The document could not be converted")),
     }
 }
 
-fn convert_here(files: Vec<(String, Vec<u8>)>, limits: Limits) -> Result<Converted, Error> {
+fn convert_here(files: Vec<(String, Vec<u8>)>, path: Option<&str>, limits: Limits) -> Result<Converted, Error> {
     let start = Instant::now();
-    let project = project::Project::new(files, limits.text_bytes)?;
-    let main = project.main().ok_or(Error::NoDocument)?;
+    let mut project = project::Project::new(files, limits.text_bytes)?;
+    let main = project.choose(path)?;
     let doc = text::parse(&project, main, limits, start)?;
     write::project(&project, doc, limits, start)
 }

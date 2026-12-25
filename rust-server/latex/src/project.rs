@@ -17,6 +17,8 @@ struct File {
 
 pub struct Project {
     files: Vec<File>,
+    /// The folder of the document being converted, which its files are looked for in first.
+    dir: String,
     by_path: HashMap<String, u16>,
     by_lower: HashMap<String, u16>,
 }
@@ -71,7 +73,7 @@ fn uncommented(text: &str) -> String {
 
 impl Project {
     pub fn new(files: Vec<(String, Vec<u8>)>, max_text: usize) -> Result<Project, Error> {
-        let mut p = Project { files: Vec::new(), by_path: HashMap::new(), by_lower: HashMap::new() };
+        let mut p = Project { files: Vec::new(), dir: String::new(), by_path: HashMap::new(), by_lower: HashMap::new() };
         let mut total = 0;
         for (path, bytes) in files.into_iter().take(usize::from(u16::MAX) - 1) {
             let id = p.files.len() as u16;
@@ -91,10 +93,15 @@ impl Project {
         Ok(p)
     }
 
-    /// The file `\input` or `\includegraphics` means by `name`, tried as written and with each of `exts`.
+    /// The file `\input` or `\includegraphics` means by `name`, tried as written and with each of `exts`:
+    /// next to the document, then from the top.
     pub fn find(&self, name: &str, exts: &[&str]) -> Option<u16> {
-        let name = tidy(name.trim().trim_matches('"'))?;
-        if name.is_empty() {
+        [&self.dir[..], ""].iter().find_map(|dir| self.find_in(dir, name.trim().trim_matches('"'), exts))
+    }
+
+    fn find_in(&self, dir: &str, name: &str, exts: &[&str]) -> Option<u16> {
+        let name = tidy(&format!("{dir}/{name}"))?;
+        if name == dir {
             return None;
         }
         let has = exts.iter().any(|e| ext(&name).eq_ignore_ascii_case(e));
@@ -140,8 +147,18 @@ impl Project {
         self.all_with_ext("tex").filter(|&id| uncommented(&self.text(id)).contains("\\begin{document}"))
     }
 
+    /// The document to convert: the one at `path`, or the main file.
+    pub fn choose(&mut self, path: Option<&str>) -> Result<u16, Error> {
+        let id = match path {
+            Some(path) => self.documents().find(|&id| self.path(id) == path).ok_or(Error::NotADocument)?,
+            None => self.main().ok_or(Error::NoDocument)?,
+        };
+        self.dir = self.path(id).rsplit_once('/').map_or("", |(dir, _)| dir).to_owned();
+        Ok(id)
+    }
+
     /// The document's main file: one that sets a class and isn't read by another.
-    pub fn main(&self) -> Option<u16> {
+    fn main(&self) -> Option<u16> {
         // arXiv's own note of which file is the top one.
         let note = self.find("00README.json", &["json"]).map(|id| self.text(id)).unwrap_or_default();
         let named = note.split('{').find(|file| file.contains("\"toplevel\"")).and_then(|file| {

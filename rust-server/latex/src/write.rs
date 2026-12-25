@@ -251,7 +251,7 @@ pub fn project(project: &Project, doc: Document, limits: Limits, start: Instant)
     let notes: Vec<Note> = report.found.into_iter().map(note).collect();
     files.push(("import-report.md".into(), report_text(&notes).into_bytes()));
     let title = plain_text(&doc.front.title).trim().to_owned();
-    Ok(Converted { files, title: (!title.is_empty()).then_some(title), notes })
+    Ok(Converted { files, title: (!title.is_empty()).then_some(title), notes, documents: doc.others.clone() })
 }
 
 /// The template with the parts that `main` needs.

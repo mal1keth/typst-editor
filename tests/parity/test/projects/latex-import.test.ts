@@ -44,6 +44,7 @@ interface Imported {
   name: string;
   mainFile: string;
   report: string[];
+  documents: string[];
 }
 
 const doc = (body: string) => `\\documentclass{article}\n\\title{On $x$ and y}\n\\begin{document}\n\\maketitle\n${body}\n\\end{document}\n`;
@@ -134,6 +135,38 @@ describe("LaTeX import", () => {
     expect([guest.status, guest.json<{ code: string }>().code]).toEqual([413, "guest_file_limit"]);
     const over = await importLatex(makeZip([{ name: "r.bib", data: Buffer.alloc(65 * 1024 * 1024, 32) }]));
     expect([over.status, over.json()]).toEqual([413, { error: "r.bib is 65 MB; files can be up to 64 MB." }]);
+  });
+
+  it("names the other documents of a zip and imports the one that is asked for", async () => {
+    const zip = makeZip([
+      { name: "paper/main.tex", data: doc("\\input{intro}") },
+      { name: "paper/intro.tex", data: "Long version." },
+      { name: "paper/jcs/main.tex", data: doc("\\input{intro}\\includegraphics{dot.png}") },
+      { name: "paper/jcs/intro.tex", data: "Short version." },
+      { name: "paper/dot.png", data: PNG },
+      { name: "paper/old/endless.tex", data: doc("\\def\\a{x\\a\\a}\\a") },
+    ]);
+    const first = (await importLatex(zip)).json<Imported>();
+    expect([first.name, first.report, first.documents]).toEqual(["On x and y", [], ["jcs/main.tex", "old/endless.tex"]]);
+
+    const res = await importLatex(zip, "?document=jcs%2Fmain.tex");
+    const second = res.json<Imported>();
+    expect([res.status, second.name, second.report]).toEqual([201, "On x and y (jcs/main)", []]);
+    expect(second.id).not.toBe(first.id);
+    const text = readFileSync(join(projectDir(server, second.id), "main.typ"), "utf8");
+    expect(text).toContain("Short version.");
+    expect(existsSync(join(projectDir(server, second.id), "dot.png"))).toBe(true);
+
+    const before = projectCount();
+    for (const [path, error] of [
+      ["intro.tex", "That document is not in the upload"],
+      ["../main.tex", "That document is not in the upload"],
+      ["old/endless.tex", "The document's macros expand without end"],
+    ] as const) {
+      const refused = await importLatex(zip, `?document=${encodeURIComponent(path)}`);
+      expect([refused.status, refused.json()]).toEqual([400, { error }]);
+    }
+    expect(projectCount()).toBe(before);
   });
 
   it("refuses what it can't convert and leaves no project", async () => {

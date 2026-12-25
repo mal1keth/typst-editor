@@ -2,6 +2,8 @@
 
 Someone brings a `.tex` file, or a zip of a LaTeX project, and gets a new project in Typst that compiles in the editor, reads like the original and is pleasant to edit. The button is "Import LaTeX" on the documents page, which sends the file to `POST /api/projects/import-latex`. If something didn't convert, the page lists it before the document opens.
 
+A zip can hold several documents: versions for different venues, or a supplement. The import takes the main one. The page then lists the others, and imports one or all of them on request, each as a project of its own, since a project has one main document. They aren't imported unasked, because many archives carry a journal's template and examples. The page sends the file again for each, with the document's path in `?document=`; the answer's `documents` lists the paths. The project is named after the title and the file, since versions of a paper share a title. Each import counts against the user's write budget with all that was unpacked.
+
 ## Build or reuse
 
 We write our own converter. What was compared:
@@ -77,7 +79,7 @@ Typst stops at the first error, so the converter only writes what it can vouch f
 
 Fields share large bibliographies: the one cryptographers use is 32 MB. Only the entries cited are kept, and a file the document doesn't use isn't read. In the conversion's process, a made-up one of 32 MB takes 0.4 s and 130 MB of memory, and one of 64 MB takes 1 s and 260 MB, or 450 MB if it isn't UTF-8. The slowest hostile one took 13 s. More than 64 MB would come close to the process's 1 GiB.
 
-Paths in `\input` and `\includegraphics` are looked up in the list of uploaded files. The converter never opens a path.
+Paths in `\input` and `\includegraphics` are looked up in the list of uploaded files, next to the document first and then from the top. The converter never opens a path.
 
 ## Test corpus
 
@@ -112,7 +114,6 @@ Left out on purpose, to keep the converter small. The first group stays in the o
 - References to a line of a code listing.
 - Theorems with their own numbering scheme (`\thetheorem` set to letters) are numbered 1, 2, 3.
 - Formulas aligned over several columns can be wider than the page.
-- A second document in the upload, such as a supplement, is named in the report and not converted.
 - A picture over 5 MB is not given to the browser's compiler. The compile stops with a message that names the pictures left out and the limit.
 - A picture file with the right header and damaged content stops the compile. Finding that out would need a decoder for each format.
 - The journal's look isn't copied: one template is used for all classes, with one or two columns as in the original.

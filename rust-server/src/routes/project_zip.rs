@@ -557,8 +557,8 @@ pub struct Archive {
     pub files: Vec<(String, Vec<u8>)>,
     pub stripped: Option<String>,
     pub main_file: String,
-    /// What a conversion has to tell the user.
-    pub report: Vec<String>,
+    /// What a conversion adds to the answer.
+    pub more: Value,
 }
 
 fn zip_time(t: SystemTime) -> ZipTime {
@@ -707,7 +707,7 @@ pub fn read_archive_counted(bytes: &[u8], limits: ImportLimits, inflated: &mut u
             .cloned()
             .ok_or_else(|| bad("The archive has no .typ file"))?
     };
-    Ok(Archive { files, stripped, main_file, report: Vec::new() })
+    Ok(Archive { files, stripped, main_file, more: Value::Null })
 }
 
 pub type Files = Vec<(String, Vec<u8>)>;
@@ -894,18 +894,17 @@ async fn import_zip(
     Query(q): Query<HashMap<String, String>>,
     body: Bytes,
 ) -> Result<(StatusCode, Json<Value>), AppError> {
-    let (project, _) = import(state, headers, q, body, read_archive_counted).await?;
-    Ok((StatusCode::CREATED, Json(project)))
+    Ok((StatusCode::CREATED, Json(import(state, headers, q, body, read_archive_counted).await?)))
 }
 
-/// Makes a project of what `read` finds in the body. Returns it with `read`'s report.
+/// Makes a project of what `read` finds in the body. Returns it with what `read` adds.
 pub async fn import(
     state: AppState,
     headers: HeaderMap,
     q: HashMap<String, String>,
     body: Bytes,
     read: impl FnOnce(&[u8], ImportLimits, &mut u64) -> Result<Archive, AppError> + Send + 'static,
-) -> Result<(Value, Vec<String>), AppError> {
+) -> Result<Value, AppError> {
     check_same_origin(&headers, &state.config.cors_origin)?;
     let s = require_auth(&state, &headers).await?;
     if !zip_content_type(&headers) {
@@ -983,7 +982,11 @@ pub async fn import(
     })
     .await?;
     state.thumbnails.notify_project_changed(&id);
-    Ok((project_value(&project)?, archive.report))
+    let mut answer = project_value(&project)?;
+    if let (Value::Object(answer), Value::Object(more)) = (&mut answer, archive.more) {
+        answer.extend(more);
+    }
+    Ok(answer)
 }
 
 #[cfg(test)]
