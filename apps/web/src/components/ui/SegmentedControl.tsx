@@ -51,6 +51,8 @@ export function SegmentedControl<T extends string>({
             value={option.value}
             checked={value === option.value}
             onChange={() => onChange(option.value)}
+            // The chosen one again: no change event, but it can mean something (Panes, while the preview has its own window).
+            onClick={() => value === option.value && onChange(value)}
             className="sr-only"
           />
           {option.label}

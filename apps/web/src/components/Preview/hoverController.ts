@@ -1,4 +1,4 @@
-/** Hover hit-test controller (docs/swarm/preview-hover H-005). Pure: no DOM. */
+/** Hover hit-test controller (docs/preview-hover-decisions.md H-005). Pure: no DOM. */
 import type { TextBox } from "@/lib/jump";
 
 export const MISS_RADIUS_PT = 2;

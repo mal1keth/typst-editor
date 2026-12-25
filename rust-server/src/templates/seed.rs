@@ -213,7 +213,7 @@ pub async fn seed_templates(state: &AppState) -> Result<SeedReport, AppError> {
     seed_from_dir(state, &state.config.templates_dir.clone()).await
 }
 
-/// Creates a template project for each `<dir>/<slug>/` not yet in the database. Never modifies an
+/// Creates a template project for each `<dir>/<slug>/` neither in the database nor deleted (D-500). Never modifies an
 /// existing slug. Problems are logged and reported in `invalid`.
 pub async fn seed_from_dir(state: &AppState, dir: &Path) -> Result<SeedReport, AppError> {
     let mut report = SeedReport::default();
@@ -266,7 +266,7 @@ enum Seeded {
     Created,
 }
 
-/// Creates the template project of one entry unless its slug exists. `owner_id` is looked up once per run.
+/// Creates the template project of one entry unless its slug exists or was deleted. `owner_id` is looked up once per run.
 async fn seed_entry(state: &AppState, dir: &Path, slug: &str, owner_id: &mut Option<String>) -> Result<Seeded, String> {
     let template_dir = dir.join(slug);
     if !fs::symlink_metadata(&template_dir).map_err(|e| e.to_string())?.is_dir() {
@@ -275,7 +275,8 @@ async fn seed_entry(state: &AppState, dir: &Path, slug: &str, owner_id: &mut Opt
     if !is_valid_template_slug(slug) {
         return Err("not a valid template slug".to_string());
     }
-    let present = "SELECT 1 FROM projects WHERE template_slug = ?1 LIMIT 1";
+    // D-500: a template its owner deleted counts as present.
+    let present = "SELECT 1 FROM projects WHERE template_slug = ?1 UNION ALL SELECT 1 FROM deleted_templates WHERE slug = ?1";
     if state.db.query_opt(present, [slug.to_string()], |_| Ok(())).await.map_err(|e| e.to_string())?.is_some() {
         return Ok(Seeded::Present);
     }

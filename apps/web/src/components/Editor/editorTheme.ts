@@ -3,8 +3,7 @@
  *
  * Every colour is a token from styles/tokens.css read through var(--…), so a
  * light/dark switch (data-theme on <html>) recolours the editor with no
- * rebuild. Values follow the spec's "Code editor theme" paragraph
- * (docs/superpowers/specs/2026-12-03-templates-and-paper-redesign-design.md).
+ * rebuild.
  *
  * Selected text: the editor uses the browser's native selection, painted in
  * --selection. Comments, keywords and syntax errors (--syntax-comment,

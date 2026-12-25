@@ -1,0 +1,412 @@
+# LaTeX's names, by what the converter does with them.
+#
+# `skip <args>` changes nothing the converter keeps; the arguments are read and dropped: `s` star,
+# `o` optional, `m` required, `l` a length after `=`, `n` a number, `t` one token, `e` up to the end of the line.
+
+: skip sm
+vspace addvspace
+
+: skip l
+textwidth linewidth columnwidth paperwidth paperheight vskip hskip kern parskip parindent baselineskip topmargin
+textheight oddsidemargin evensidemargin headheight headsep footskip leftskip rightskip abovedisplayskip
+belowdisplayskip abovedisplayshortskip belowdisplayshortskip tabcolsep itemsep parsep topsep hsize vsize hoffset
+voffset columnsep marginparwidth marginparsep topskip arraycolsep fboxsep fboxrule unitlength raise lower moveright
+moveleft leftmargin rightmargin arrayrulewidth belowcaptionskip abovecaptionskip floatsep textfloatsep intextsep jot
+multlinegap itemindent labelsep labelwidth listparindent partopsep lineskip lineskiplimit emergencystretch
+columnseprule mathsurround bibsep bibhang overfullrule hfuzz vfuzz parfillskip maxdepth spaceskip xspaceskip prevdepth
+mkern mskip medmuskip thinmuskip thickmuskip nulldelimiterspace
+
+: skip n
+pdfoutput pdfminorversion pdfcompresslevel pdfobjcompresslevel tolerance pretolerance hbadness vbadness widowpenalty clubpenalty interlinepenalty penalty looseness
+hyphenpenalty exhyphenpenalty displaywidowpenalty floatingpenalty interdisplaylinepenalty relpenalty binoppenalty
+righthyphenmin lefthyphenmin brokenpenalty
+
+: skip -
+bigskip medskip smallskip noindent indent clearpage cleardoublepage newpage eject sloppy fussy raggedbottom
+flushbottom null frenchspacing nonfrenchspacing leavevmode relax maketitle frontmatter mainmatter backmatter onecolumn
+allowbreak nobreak / @ - strut mathstrut protect unskip ignorespaces ignorespacesafterend listoffigures listoftables
+makeindex printindex onehalfspacing doublespacing singlespacing vfil vfill vfilneg vss hss goodbreak filbreak
+smallbreak medbreak bigbreak samepage balance flushend normalbaselines dotfill obeylines obeyspaces nointerlineskip
+offinterlineskip break supereject nofiles makeglossary makeglossaries printglossary printglossaries
+peerreviewmaketitle IEEEpeerreviewmaketitle IEEEoverridecommandlockouts raggedcolumns linenumbers nolinenumbers
+modulolinenumbers endgraf displaybreak sloppypar lineno tightlist swabfamily boldmath unboldmath selectfont
+copyrightspace iclrfinalcopy iclrpreprintcopy icmlfinalcopy nipsfinalcopy aistatsfinalcopy maketitlesupplementary
+noaffiliation phantomsection ucblue arraybackslash smartqed RaggedRight justifying raggedright mytitle abovespace
+belowspace EndOfBibitem NoStop compress makecover maketitleabstract DontPrintSemicolon SetAlgoLined SetAlgoNoLine
+LinesNumbered SetAlgoVlined SetAlgoNoEnd BlankLine LinesNotNumbered PrintSemicolon NoCaptionOfAlgo SetNoFillComment
+BlackBox authorcr alignauthor fnmsep qedsymbol name addr draft flushleft flushright endflushleft endflushright negthinspace negmedspace
+negthickspace hfil nobreakdash DOTSB NoValue displaylimits small footnotesize scriptsize tiny normalsize large Large
+centering normalfont upshape rmfamily mdseries xspace egroup bgroup begingroup endgroup hfill mit nonscript
+negthinspace ! / - ) ] raggedleft endcenter endthebibliography beginenvironment BooleanFalse BooleanTrue BibitemOpen
+bibitemOpen bibitemStop bibitemNoStop translation endbibitem endproof qedhere glsresetall glsunsetall glsdisablehyper
+glsenablehyper glsnohyper acresetall mn@urlcharsother theequation thepage thefigure thetable thesection thesubsection today mathstrut
+hfilneg
+
+: skip o
+nopagebreak pagebreak linebreak nolinebreak newrefsegment balancecolumns newrefsection endrefsection
+allowdisplaybreaks
+
+: skip om
+pagestyle thispagestyle pagenumbering hyphenation enlargethispage nocopyright pacs pagecolor usetikzlibrary
+stepcounter newlength newsavebox allsectionsfont sectionfont subsectionfont sisetup pgfplotsset tikzset hypersetup
+geometry definecolors tcbset tcbuselibrary setstretch linespread usefonttheme usecolortheme usetheme makesavenoteenv
+numberofauthors CopyrightYear crdata acmYear acmDOI acmISBN acmPrice acmJournal acmVolume acmNumber acmArticle
+acmMonth acmSubmissionID acmBadgeR setcopyright copyrightyear citestyle setcitestyle authorrunning titlerunning
+headnote IEEEcompsocitemizethanks IEEEcompsocthanksitem orcid orcidID ORCID printAffiliationsAndNotice terms
+additionalauthors titlenote offprints authorinfo icmltitlerunning fnref corref cormark fnmark tnoteref tnotemark
+authornotemark homepage urladdr preprint reportnumber proceeding shorttitle shortauthors shortauthor volume issue pubyear received accepted revised runningtitle runningauthor
+markright subclass MSC JEL vldbdoi vldbpages vldbvolume vldbissue vldbyear vldbauthors vldbtitle vldbavailabilityurl
+vldbpagestyle bstctlcite pubonline RestyleAlgo algnotext nllabel SetAlFnt SetAlCapFnt SetAlCapNameFnt SetCommentSty
+excludecomment includecomment providecolor AtBeginDocument AtEndDocument AtEndOfClass everypar ProvidesPackage
+NeedsTeXFormat message typeout special write openout inputencoding selectlanguage setdefaultlanguage setmainlanguage
+hyphenchar ConferenceName DeclareGraphicsExtensions Urlmuskip urlstyle microtypesetup SetWatermarkText
+SetWatermarkScale MakePerPage extrafloats enlargethispage* PACS lhead rhead chead lfoot rfoot cfoot graphicspath
+bibliographyunit ExecuteBibliographyOptions index glossary todo listoftodos missingfigure fancyhf fancyhead fancyfoot
+color noalign deleted nocopyright
+
+: skip omm
+setlength addtolength addtocounter settowidth settoheight fontsize markboth DeclareUnicodeCharacter algrenewtext
+AtBeginEnvironment AtEndEnvironment BeforeBeginEnvironment AfterEndEnvironment PassOptionsToPackage ProvidesClass
+WarningFilter SetKw SetKwInput SetKwInOut SetKwData SetKwFunction SetKwRepeat SetKwArray SetKwHangingKw SetKwRep
+conferenceinfo colorlet pdfbookmark bookmark setkeys DeclareSymbolFontAlphabet rule
+
+: skip ommm
+ccsdesc icmlsetsymbol icmlcorrespondingauthor definecolor addcontentsline crefname Crefname apptocmd pretocmd DeclareGraphicsRule SetKwComment
+
+: skip mmmmmmmm
+SetKwIF
+
+: skip smmmm
+SetKwFor SetKwBlock SetKwProg titlespacing
+
+: skip smommmmo
+titleformat
+
+: skip ommmmm
+patchcmd
+
+: skip moom
+newcolumntype
+
+: skip mm
+crefformat Crefformat creflabelformat crefrangeformat pgfmathsetmacro setmathfont newfontfamily floatname
+DeclareCaptionFormat DeclareCaptionLabelFormat DeclareCaptionFont DeclareCaptionStyle fancypagestyle ShortHeadings
+bibAnnoteFile bibAnnote bibcite defcitealias sbox
+
+: skip mmmmmmmmm
+newtheoremstyle
+
+: skip mo
+ProvidesFile
+
+: skip mmmm
+crefmultiformat DeclareMathSymbol DeclareMathDelimiter DeclareMathAccent
+
+: skip mmm
+DeclareFontFamily newfloat
+
+: skip mmmmm
+DeclareMathAlphabet DeclareSymbolFont
+
+: skip mmmmmm
+DeclareFontShape SetMathAlphabet SetSymbolFont jmlrheading
+
+: skip oomm
+algblock algblockdefx algdef algloopdefx
+
+: skip omoomm
+newtcolorbox newmdenv newtcbtheorem
+
+: skip som
+setmainfont setsansfont setmonofont captionsetup bibpunct restylefloat floatstyle acmConference
+
+: skip mo
+newcounter
+
+: skip m
+runtitle runauthor thanksref printead editor editors pagerange jdate firstpageno everymath everydisplay reserveinserts
+fvset arabic roman Roman alph Alph value refstepcounter BibitemShut SortNoop noopsort phantom hphantom vphantom binits
+epsscale
+
+: skip t
+newwrite newread newbox newdimen newskip newcount newtoks newhelp newinsert loadglsentries the number romannumeral
+
+: skip e
+tikzstyle catcode mathcode lccode uccode sfcode advance multiply divide setbox count dimen skip toks
+
+# Commands the converter handles by name.
+: known
+LARGE huge Huge part chapter section subsection subsubsection paragraph subparagraph appendix label hyperref
+hypertarget citeyearpar url href path nolinkurl footnote footnotetext footnotemark thanks includegraphics epsfig psfig
+epsfbox caption captionof subfigure subfloat subcaptionbox item verb lstinline mintinline title author date address
+email affiliation affil institute keywords abstract bibliography bibliographystyle printbibliography addbibresource
+bibitem newblock tableofcontents hspace hrulefill quad qquad newline and And textcolor SI si num ang qty unit ce frac
+dfrac tfrac cfrac binom sqrt left right middle operatorname overset underset stackrel limits nolimits not pmod mod tag
+nonumber notag intertext displaystyle textstyle scriptstyle boxed multicolumn multirow hline cline toprule midrule
+bottomrule cmidrule addlinespace State STATE If IF Else ELSE ElsIf ELSIF EndIf ENDIF For FOR ForAll FORALL EndFor
+ENDFOR While WHILE EndWhile ENDWHILE Repeat REPEAT Until UNTIL Require REQUIRE Ensure ENSURE Return RETURN Comment
+COMMENT Function EndFunction Procedure EndProcedure Loop LOOP EndLoop ENDLOOP Call KwIn KwOut KwData KwResult eIf
+ForEach tcp tcc begin end input include documentclass usepackage doi eprint Eprint enquote textquote acro ss ae AE oe
+OE aa AA o O l L S P dag ddag pounds
+
+# Environments a class may define again without a word about it.
+: environment
+document abstract figure table tabular equation align eqnarray gather multline itemize enumerate description verbatim
+thebibliography algorithm algorithmic lstlisting minipage center array cases matrix pmatrix bmatrix split aligned
+displaymath math tikzpicture subfigure quote quotation tabularx longtable titlepage frontmatter keywords appendix
+appendices subequations gathered alignedat smallmatrix vmatrix
+
+# Commands that keep the converter's meaning when the document defines them again.
+: own
+part chapter section subsection subsubsection paragraph subparagraph maketitle title author date thanks item caption
+label ref begin end input include includegraphics bibliography bibliographystyle footnote appendix tableofcontents par
+document enddocument thebibliography bibitem newblock hline cline toprule midrule bottomrule centering abstract left
+right frac \ ( ) [ ] documentclass usepackage newcommand renewcommand providecommand def let newenvironment
+newtheorem verb today columnwidth textwidth linewidth tabular figure table eqref text mbox address email affiliation
+affil keywords url href multicolumn multirow & % $ # _ { }   , ; ! bibinfo bibfield emph textbf bfseries itshape small
+large normalsize footnotesize rm bf it vspace hspace sum int bibcite href@noop proof endproof qed newpage clearpage
+textit cite mn@urlcharsother
+
+# Conditionals.
+: if
+if ifx ifnum ifdim ifcat ifodd ifmmode ifdefined ifcsname iftrue iffalse ifcase ifvoid ifhbox ifvbox ifhmode ifvmode
+ifinner ifeof ifpdf ifPDFTeX ifxetex ifluatex ifXeTeX ifLuaTeX ifpdftex
+
+# What is still run in the parts of a file that are otherwise passed over.
+: definition
+newcommand renewcommand providecommand DeclareRobustCommand def gdef edef xdef let newenvironment renewenvironment
+DeclareMathOperator newtheorem theoremstyle NewDocumentCommand RenewDocumentCommand DeclareDocumentCommand
+DeclarePairedDelimiter usepackage RequirePackage newif numberwithin declaretheorem endinput input
+
+# TeX's own commands, whose use in a definition means layout.
+: primitive
+hbox vbox vtop setbox advance hskip vskip kern penalty dimen count skip halign valign hss vss hfil global aftergroup
+futurelet everypar write expandafter catcode special pdfliteral rule settowidth setlength addtolength
+
+# Names that mean something in Typst's formulas.
+: taken
+frac binom vec mat cases sqrt root abs norm floor ceil round lr mid attach scripts limits stretch underline overline
+cancel op upright italic bold sans mono serif cal scr frak bb display inline script sscript class hat tilde macron dot
+breve caron acute grave circle arrow thin med thick quad wide space dif Dif text image table figure link ref cite list
+enum box block grid align place pad hide h v none auto true false let set show type sub super paper proof theorem
+unconverted algorithm subfigure appendix bar diaer planck star square triangle loop
+
+# Words that already name what a reference points at.
+: naming
+Figure Fig. Fig figure fig. FIG. Table Tab. table TABLE Section Sec. Sect. section sec. Sec § Subsection Chapter Ch.
+chapter Appendix App. appendix Theorem Thm. Thm theorem Lemma Lem. lemma Proposition Prop. proposition Corollary Cor.
+corollary Definition Def. definition Remark Rem. remark Example Ex. example Assumption assumption Claim claim
+Conjecture conjecture Algorithm Alg. algorithm Equation Eq. Eq Eqn. equation eq. eqn. Listing Part Step Problem
+Question Condition Hypothesis Property Fact Observation Note
+
+# Names a Typst variable or theorem function must not take.
+: typst
+proof paper part steps appendix reference tagged unconverted ref cite link table figure image list enum terms text par
+box block grid align place h v let set show if else for while in not and or as none auto true false return import
+include context break continue query counter state quote raw emph strong heading footnote outline document page math
+sym type str int regex label version assert panic repr eval plugin color stroke line rect circle path polygon curve
+square metadata locate layout measure highlight std in-section section-number equation-number theorem-like cite-prose
+cite-author cite-year cite-parts cite-text calc sys bibliography columns scale rotate move pad stack hide repeat skew
+colbreak pagebreak linebreak parbreak smallcaps sub super underline overline strike upper lower lorem numbering here
+target html pdf symbol array dictionary function bytes arguments module content datetime duration decimal float bool
+length ratio angle fraction selector tiling gradient alignment direction relative csv json read xml yaml toml cbor
+ellipse divider title luma rgb cmyk oklab oklch
+
+# Alphabets, and the names `Parser::font` has for them.
+: font
+mathbb=bb mathbbm=bb mathds=bb mathbbmss=bb Bbb=bb mathrm=rm mathup=rm symup=rm mathbf=bf mathbfup=bf symbf=bf
+boldsymbol=bm bm pmb=bm mathbfit=bm bmath=bm vect=bm vb=bm mathbold=bm mathcal=cal EuScript=cal mathcalligra=cal
+mathscr=scr mathfrak=frak frak mathsf=sf mathtt=tt mathit=it
+
+# Commands that change the rest of a group in a formula.
+: maths-switch
+rm bf bfseries=bf it itshape=it sl=it cal sf tt boldmath=bm displaystyle=display textstyle=inline scriptstyle=script
+scriptscriptstyle=script
+
+# Commands with one argument that are a function in Typst.
+: call
+hat widehat=hat tilde widetilde=tilde bar=macron vec=arrow overrightarrow=arrow dot ddot=dot.double dddot=dot.triple
+ddddot=dot.quad widebar=overline Bar=macron check=caron widecheck=caron breve acute grave mathring=circle overline overleftarrow=arrow.l
+overleftrightarrow=arrow.l.r underline underbar=underline underrightarrow=underline underleftarrow=underline overbrace
+underbrace overbracket underbracket overparen underparen cancel bcancel=cancel xcancel=cancel slashed=cancel
+
+# Arrows as long as what is above them.
+: arrow
+xrightarrow=-> xlongrightarrow=-> xhookrightarrow=arrow.r.hook xrightharpoonup=harpoon.rt xleftarrow=<-
+xleftrightarrow=<-> xRightarrow==> xLeftarrow=arrow.l.double xmapsto=|->
+
+# Signs after \not, by their Typst names; one word when `.not` is all it takes.
+: negated
+in in.rev subset supset subset.eq supset.eq equiv approx tilde.equiv divides parallel exists tilde.op=tilde.not
+<=lt.not >=gt.not ->=arrow.r.not
+
+# The last three digits of a \mathaccent.
+: accent-code
+05E=hat 362=hat 07E=tilde 365=tilde 016=macron 014=caron 015=breve 013=acute 012=grave 05F=dot 07F=dot.double
+017=circle 17E=arrow
+
+# Brackets of a fixed size.
+: big
+bigl Bigl biggl Biggl bigr Bigr biggr Biggr big Big bigg Bigg bigm Bigm biggm Biggm
+
+# Commands that a formula leaves to the text.
+: text-in-maths
+textbf textit emph textsl textsf texttt ref eqref cite citep citet cref Cref autoref footnote footnotemark href url includegraphics textsuperscript
+textsubscript verb
+
+# Commands that draw, whose source is kept.
+: drawing
+xymatrix diagram Diagram tikz chemfig young ytableau feynmandiagram pgfplotstabletypeset includestandalone pspicture
+
+# `shown <args>`: commands of which only one argument is kept: `A` that argument, text also in a formula; `M` part of the
+# formula. `p` is `(...)`, `b` the size of a TeX box.
+: shown A
+textrm textnormal textup textmd textsc text mbox fbox centerline leftline rightline nohyphens textlf textln
+bibnamefont bibfnamefont citenamefont natexlab mkbibemph textulc textsw textlatin textcyr textgreek dotuline uwave
+lowercasesmallcaps aap clap llap rlap tabnotetext sidecaption bibstring fnms snm bauthor beditor bsnm bfnm bsuffix
+bparticle byear btitle bbooktitle bpages bpublisher bjournal bvolume bissue bnumber bhowpublished bnote bseries
+bedition baddress blocation bschool binstitution borganization btype bmonth bchapter MakeUppercase uppercase
+MakeLowercase lowercase
+
+: shown bA
+hbox vbox vtop
+
+: shown pooA
+makebox framebox
+
+: shown moA
+scalebox
+
+: shown smmA
+resizebox
+
+: shown omA
+rotatebox foreignlanguage bibinfo bibfield colorbox
+
+: shown mooA
+raisebox
+
+: shown ooomA
+parbox pbox
+
+: shown mA
+adjustbox hyperlink href@noop
+
+: shown ommA
+fcolorbox
+
+: shown soA
+makecell shortstack thead added highlight specialcell
+
+: shown oAm
+replaced texorpdfstring
+
+: shown Mmmm
+mathchoice
+
+: shown M
+ensuremath mathnormal mathord mathopen mathclose mathpunct mathinner mathclap mathrlap mathllap vcenter
+substack
+
+: shown oM
+smash
+
+: shown mM
+cancelto
+
+# Commands that stand for a word or a sign.
+: text
+TeX LaTeX LaTeXe=LaTeX2ε BibTeX ldots=… dots=… textellipsis=… dotsc=… textemdash=— textendash=– textquoteright=’
+textquoteleft=‘ textquotedblleft=“ textquotedblright=” textquotesingle=' guillemotleft=« guillemotright=»
+textasciitilde=~ textasciicircum=^ textbar=| textless=< textgreater=> textunderscore=_ textbackslash=\
+textregistered=® texttrademark=™ textcopyright=© copyright=© textdegree=° degree=° textmu=µ textperiodcentered=·
+textbullet=• textsection=§ textparagraph=¶ textdagger=† textdaggerdbl=‡ textasteriskcentered=∗ textpm=± texttimes=×
+textonehalf=½ textordfeminine=ª textordmasculine=º textdollar=$ textpercent=% textnumero=№ slash=/ hyp=- lq=‘ rq=’
+th=þ dh=ð dj=đ DJ=Đ og=« fg=» i=ı j=ȷ refname=References bibname=References abstractname=Abstract figurename=Figure
+tablename=Table contentsname=Contents proofname=Proof appendixname=Appendix sectionname=Section
+algorithmname=Algorithm AND=and harvardand=& harvardyearleft=( harvardyearright=)
+
+# Commands that set their argument in another style.
+: style
+textbf=bold textit=italic emph=italic textsl=italic texttt=mono code=mono textsf=sans textsc=smallcaps underline
+uline=underline ul=underline sout=strike st=strike hl=highlight textsuperscript=super textsu=super up=super
+IEEEauthorrefmark=super textsubscript=sub
+
+# Commands that set the rest of the group in another style.
+: switch
+bf=bold bfseries=bold it=italic itshape=italic sl=italic slshape=italic em=italic tt=mono ttfamily=mono sf=sans
+sffamily=sans sc=smallcaps scshape=smallcaps rm=plain normalfont=plain upshape=plain mdseries=plain rmfamily=plain
+
+# Citations.
+: cite
+cite citep citealp parencite autocite Citep footcite supercite onlinecite citen citenum shortcite cites citeN
+smartcite Autocite Parencite footcitetext citenp citeNP citetalias citepalias citet=prose textcite=prose citealt=prose
+Citet=prose Textcite=prose citeasnoun=prose Citealt=prose citeauthor=author Citeauthor=author citeyear=year
+citeA=prose citedate=year fullcite=full bibentry=full nocite=hidden
+
+# References.
+: ref
+ref footref labelcref subref sref figref refeq eqref=equation pageref=page autoref=named Autoref=named cref=named Cref=named
+thref=named vref=named prettyref=named fref=named nameref=name
+
+# Uses of an acronym.
+: acronym
+ac gls Gls acp=plural glspl=plural Glspl=plural acs=short acrshort=short Acrshort=short acl=long acrlong=long
+Acrlong=long acf=full acrfull=full Acrfull=full glsreset=reset acreset=reset glsunset=unset acused=unset
+
+# Skipped commands that end a paragraph.
+: paragraph-end
+vspace vskip bigskip medskip smallskip clearpage newpage vfill maketitle pagebreak
+
+# Lengths that another length may be set to.
+: length
+textwidth linewidth columnwidth textheight paperwidth paperheight baselineskip hsize vsize parindent parskip z@ p@ @M fill
+smallskipamount medskipamount bigskipamount maxdimen tabcolsep headheight topmargin itemsep
+
+# siunitx's units and their prefixes.
+: unit
+kilo=k mega=M giga=G tera=T milli=m micro=µ nano=n pico=p femto=f centi=c meter=m metre=m second=s gram=g kilogram=kg
+ampere=A kelvin=K mole=mol hertz=Hz newton=N pascal=Pa joule=J watt=W volt=V tesla=T electronvolt=eV percent=%
+celsius=°C degreeCelsius=°C angstrom=Å litre=L liter=L minute=min hour=h per=/
+
+# Blocks of an algorithm, in lower case: the word before the condition and the one after it.
+: step-block
+if=if/then eif=if/then elsif=else_if/then elseif=else_if/then else for=for/do foreach=for_each/do forall=for_all/do
+while=while/do loop repeat begin switch=switch/do case=case/do
+
+# Words before a statement or the lists above an algorithm, in lower case.
+: step-word
+return print kwret=return require=Require: ensure=Ensure: input=Input: kwin=Input: kwinput=Input: output=Output:
+kwout=Output: kwoutput=Output: kwdata=Data: kwresult=Result:
+
+# Theorem-like environments that many classes define, in lower case.
+: theorem
+theorem=Theorem thm=Theorem lemma=Lemma lem=Lemma corollary=Corollary cor=Corollary proposition=Proposition
+prop=Proposition definition=Definition defn=Definition remark=Remark rem=Remark remarks=Remarks example=Example
+claim=Claim conjecture=Conjecture assumption=Assumption note=Note problem=Problem question=Question exercise=Exercise
+property=Property axiom=Axiom fact=Fact observation=Observation case=Case notation=Notation
+
+# Environments that are floats, by kind.
+: float
+figure wrapfigure=figure SCfigure=figure sidewaysfigure=figure figwindow=figure marginfigure=figure
+floatingfigure=figure teaserfigure=figure table wraptable=table sidewaystable=table SCtable=table margintable=table
+algorithm algorithm2e=algorithm algo=algorithm procedure=algorithm function=algorithm listing
+
+# Environments whose source is kept: drawings, tables with a syntax of their own, and formulas outside a formula.
+: drawing-env
+tikzpicture tikzcd pspicture picture pgfpicture axis xy diagram forest circuitikz asy feynman dependency scope CD
+fmffile psmatrix prooftree overpic ytableau gnuplot psfrags tblr longtblr tabbing deluxetable aligned split pmatrix
+bmatrix matrix cases vmatrix gathered smallmatrix
+
+# `content <args>`: environments of which only the content is kept, after these arguments; `g` is a group that may be missing.
+: content -
+measuredfigure small footnotesize scriptsize tiny large normalsize singlespace doublespace onehalfspace frontmatter mainmatter
+samepage sloppypar raggedright widetext refsection bibunit subappendices strip fullwidth linenumbers em bf it ruledtabular
+backmatter icmlauthorlist highlights graphicalabstract NoHyper body text subfigures subtables group savenotes
+: content o
+threeparttable ThreePartTable landscape titlepage barticle bbook binbook bincollection binproceedings bmisc bphdthesis
+bmastersthesis btechreport bunpublished bmanual bproceedings bother
+: content og
+multicols spacing addmargin adjustbox turn rotate resizebox scaletikzpicturetowidth otherlanguage addtolength column block
+: content ogg
+adjustwidth CJK changemargin

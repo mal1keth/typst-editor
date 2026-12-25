@@ -1,0 +1,95 @@
+# LaTeX import
+
+Someone brings a `.tex` file, or a zip of a LaTeX project, and gets a new project in Typst that compiles in the editor, reads like the original and is pleasant to edit.
+
+Status: arriving in parts. This page describes the whole.
+
+## Build or reuse
+
+We write our own converter. What was compared:
+
+| | Licence | What it is | On ten development papers |
+|---|---|---|---|
+| Pandoc 3.15 | GPL-2.0-or-later | Haskell program, 38 MB download | Good prose, and it expands the author's macros. None of the ten compiled: six refer to labels the output never defines (most are works that only the `.bbl` has), one refers to an equation Typst can't refer to, two name a file that isn't there, and one paper gave no output. Formulas it can't read stay as TeX. |
+| Tylax 0.3.8 | Apache-2.0 | Rust, built on MiTeX's parser | Fast. One of the ten compiled, with 2% of the paper's words, because it doesn't follow `\input`. The others stopped at LaTeX left in the Typst. It doesn't convert bibliographies. |
+| MiTeX | Apache-2.0 | Rust and WebAssembly, a Typst package | Meant to show LaTeX formulas inside Typst. Its output depends on the package's helper functions, so it isn't Typst a person would edit. Not run on papers. |
+| tex2typst (JavaScript) | Apache-2.0 | Formulas only | Not run on papers. |
+| tex2typst-rs, Latex2Typst | GPL-3.0 | Formulas only | Ruled out by licence. |
+
+Our converter compiled all ten. That comparison favours it, because it was written against these papers.
+
+**Pandoc as a separate program.** This repository is proprietary, so GPL code can't be linked in or copied. Running an unmodified `pandoc` program and exchanging files with it is normally treated as using a separate work, so it wouldn't put our code under the GPL. Shipping the binary in our Docker image is distributing it, though: the image would have to carry the licence text and the matching source or an offer of it. It would also add a large binary that reads untrusted input on the server, and we would still have to repair its output (bibliographies, figures, unresolved references) without control over its parser. That is most of the work of a converter.
+
+## Where it runs
+
+On the server, in Rust, as its own crate (`rust-server/latex`) with no dependencies.
+
+- **Safety.** The input is untrusted either way. Rust gives memory safety, the crate has no file, network or process access (it maps a list of files in memory to another list), and it works under fixed limits. TeX is never run.
+- **Checks already there.** Zip checks, the storage quota, the write budget and guest limits live on the server. A browser converter would need its result uploaded through them anyway.
+- **Bundle size.** Nothing is added to the web app.
+- **Cost.** A conversion is CPU work on a small machine. It shares the import slot, so one runs at a time, and it has a deadline.
+- **A process of its own.** The server runs its own binary again for each conversion, as the collaboration workers do, with a memory limit and a deadline. A mistake in the converter then costs one import and not the server.
+
+The crate has no dependencies, so it could be compiled to WebAssembly later.
+
+## What comes out
+
+- `main.typ`: the document. Plain Typst markup: headings, `@label` references, `$ ... $` formulas, `#figure`, `#table`.
+- `template.typ`: the page set-up and the few functions Typst has no built-in for (title block, theorem, proof, algorithm). Only the parts the document uses are written.
+- `references.bib`: the entries the paper cites, cleaned up so that Typst's strict parser accepts them. A `.bbl` with no `.bib` becomes a reference list in `main.typ`.
+- The images the document uses.
+- `import-report.md`: what didn't convert, with file and line.
+
+Choices:
+
+- **The author's macros are expanded.** `\R` becomes `RR`. Operators from `\DeclareMathOperator` become `#let` definitions, because that is how one would write them in Typst.
+- **An equation is numbered when it has a label.** Typst numbers all display equations or none; a rule in the template ties the number to the label. Numbered LaTeX equations with no label get one.
+- **`align` gets one number per block**, since Typst has no per-line numbers. If the text refers to several lines, the block is split after each of them so that every reference has its own number.
+- **"Figure~\ref{x}" becomes `@x`** and "Fig.~\ref{x}" becomes `@x[Fig.]`, so the word and number stay together.
+- **`.tex` line breaks are kept** inside paragraphs. TeX comments are left out.
+
+### What can't be converted
+
+Nothing is dropped silently. A construct the converter doesn't know (a `tikzpicture`, say) stays in place as `#unconverted(...)`, holding the original source; it shows as a marked box on the page, and it is listed in the report. EPS figures can't be shown by Typst: the report says so, and a marked box takes its place.
+
+### The output must compile
+
+Typst stops at the first error, so the converter only writes what it can vouch for: names from a table checked against Typst 0.14.2, references whose label it has written itself, bibliography entries it has parsed and rewritten, images whose header it has checked. Anything else becomes quoted text or an `#unconverted` box. The browser compiler the web app pins contains the same Typst version, 0.14.2.
+
+## How the converter works
+
+1. **Reader.** Turns files into TeX tokens on demand, so `verbatim` can read raw characters. `\input` pushes a file on a stack.
+2. **Expander.** Runs the author's `\newcommand`, `\def`, `\let`, `\newenvironment` and simple conditionals. From `.sty` and `.cls` files in the project it takes only plain definitions, not the ones that redo LaTeX's own commands.
+3. **Parser.** Builds a small document tree. Formulas become Typst strings as they are read.
+4. **Writer.** Resolves labels and citations, then writes Typst. Escaping depends on the neighbouring text, so it happens here and nowhere else.
+
+## Limits
+
+| | |
+|---|---|
+| Upload, file count, file size, total size, path checks | the zip import's (`routes/project_zip.rs`) |
+| Nesting of groups, environments, conditionals and files | fixed depth |
+| Macro expansions, tokens read, output size | fixed counts |
+| Time | one deadline, checked in every step |
+| Stack | nested constructs are counted and stop at a fixed depth; the conversion runs on a thread with a 32 MB stack, in its own process |
+
+Paths in `\input` and `\includegraphics` are looked up in the list of uploaded files. The converter never opens a path.
+
+## Test corpus
+
+`rust-server/latex/corpus/fetch.py` holds the rule and downloads the papers; `ids.tsv` lists them. Papers are never committed.
+
+- 25 arXiv categories in maths, physics, computer science, statistics, biology and economics, times four bands of years between 2009 and 2025: 100 slots.
+- For each slot, a hash of the category and band picks a month. The first paper submitted from then on whose main category matches and whose source is LaTeX is taken.
+- In each band 15 slots are for development and 10 are held out: 60 and 40. A hash of the slot decides, so the split was fixed before any paper was opened.
+- The held-out papers are run once, when the converter is finished.
+
+## Known gaps
+
+Left out on purpose, to keep the converter small. The first group stays in the output as a marked box with its source; the second is converted but looks different.
+
+- `tikzpicture`, `picture` and other drawings; EPS images; a few commands that only one test paper used.
+- Theorems with their own numbering scheme (`\thetheorem` set to letters) are numbered 1, 2, 3.
+- Formulas aligned over several columns can be wider than the page.
+- A second document in the upload, such as a supplement, is named in the report and not converted.
+- The journal's look isn't copied: one template is used for all classes, with one or two columns as in the original.

@@ -1,0 +1,180 @@
+//! The uploaded files: decoding, looking up names as TeX would, and choosing the main file.
+
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
+
+use crate::token::Pos;
+use crate::Error;
+
+struct File {
+    path: String,
+    bytes: Vec<u8>,
+    text: Option<Rc<str>>,
+}
+
+pub struct Project {
+    files: Vec<File>,
+    by_path: HashMap<String, u16>,
+    by_lower: HashMap<String, u16>,
+}
+
+fn ext(path: &str) -> &str {
+    path.rsplit('/').next().and_then(|n| n.rsplit_once('.')).map_or("", |(_, e)| e)
+}
+
+/// Files the converter reads as text.
+pub fn is_tex_name(path: &str) -> bool {
+    const TEXT: &str = " tex ltx latex sty cls bib bbl def clo tikz pgf pdf_tex pdf_t pstex_t txt json xxx ";
+    ext(path).is_empty() || TEXT.contains(&format!(" {} ", ext(path).to_ascii_lowercase()))
+}
+
+/// UTF-8, or Windows-1252 (which holds Latin-1) when the bytes aren't UTF-8.
+fn decode(b: &[u8]) -> String {
+    const HIGH: [char; 32] = [
+        '€', ' ', '‚', 'ƒ', '„', '…', '†', '‡', 'ˆ', '‰', 'Š', '‹', 'Œ', ' ', 'Ž', ' ', ' ', '‘', '’', '“', '”', '•', '–', '—',
+        '˜', '™', 'š', '›', 'œ', ' ', 'ž', 'Ÿ',
+    ];
+    let b = b.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(b);
+    let s: String = match std::str::from_utf8(b) {
+        Ok(s) => s.to_owned(),
+        Err(_) => b.iter().map(|&c| if (0x80..0xA0).contains(&c) { HIGH[c as usize - 0x80] } else { c as char }).collect(),
+    };
+    let s = if s.contains('\r') { s.replace("\r\n", "\n").replace('\r', "\n") } else { s };
+    // Control characters and the private-use characters the writer uses as marks have no place in the text.
+    s.replace(|c: char| c.is_control() && c != '\n' && c != '\t' || ('\u{e000}'..='\u{e0ff}').contains(&c), "")
+}
+
+/// `a/./b/../c` as `a/c`; None when it leaves the project.
+fn tidy(path: &str) -> Option<String> {
+    let mut out: Vec<&str> = Vec::new();
+    for p in path.split('/') {
+        match p {
+            "" | "." => {}
+            ".." => {
+                out.pop()?;
+            }
+            p => out.push(p),
+        }
+    }
+    Some(out.join("/"))
+}
+
+/// `text` without its comments, for looking at the file as a whole.
+fn uncommented(text: &str) -> String {
+    let comment = |l: &str| l.match_indices('%').find(|(i, _)| !l[..*i].ends_with('\\')).map_or(l.len(), |(i, _)| i);
+    text.lines().flat_map(|l| [&l[..comment(l)], "\n"]).collect()
+}
+
+impl Project {
+    pub fn new(files: Vec<(String, Vec<u8>)>, max_text: usize) -> Result<Project, Error> {
+        let mut p = Project { files: Vec::new(), by_path: HashMap::new(), by_lower: HashMap::new() };
+        let mut total = 0;
+        for (path, bytes) in files.into_iter().take(usize::from(u16::MAX) - 1) {
+            let id = p.files.len() as u16;
+            let is_text = is_tex_name(&path) && !bytes.contains(&0) || ext(&path).is_empty() && bytes.starts_with(b"\\");
+            if is_text {
+                total += bytes.len();
+                if total > max_text {
+                    return Err(Error::Limit("The LaTeX source is too large to convert"));
+                }
+            }
+            let text = is_text.then(|| decode(&bytes).into());
+            let clean = tidy(&path).unwrap_or_else(|| path.clone());
+            p.by_lower.entry(clean.to_lowercase()).or_insert(id);
+            p.by_path.insert(clean.clone(), id);
+            p.files.push(File { path: clean, bytes, text });
+        }
+        Ok(p)
+    }
+
+    /// The file `\input` or `\includegraphics` means by `name`, tried as written and with each of `exts`.
+    pub fn find(&self, name: &str, exts: &[&str]) -> Option<u16> {
+        let name = tidy(name.trim().trim_matches('"'))?;
+        if name.is_empty() {
+            return None;
+        }
+        let has = exts.iter().any(|e| ext(&name).eq_ignore_ascii_case(e));
+        let mut tries: Vec<String> = exts.iter().map(|e| format!("{name}.{e}")).collect();
+        tries.insert(if has { 0 } else { tries.len() }, name);
+        tries
+            .iter()
+            .find_map(|t| self.by_path.get(t))
+            .or_else(|| tries.iter().find_map(|t| self.by_lower.get(&t.to_lowercase())))
+            .copied()
+    }
+
+    pub fn is_text(&self, id: u16) -> bool {
+        self.files[id as usize].text.is_some()
+    }
+
+    pub fn text(&self, id: u16) -> Rc<str> {
+        self.files[id as usize].text.clone().unwrap_or_else(|| "".into())
+    }
+
+    pub fn path(&self, id: u16) -> &str {
+        &self.files[id as usize].path
+    }
+
+    pub fn bytes(&self, id: u16) -> &[u8] {
+        &self.files[id as usize].bytes
+    }
+
+    pub fn all_with_ext<'a>(&'a self, e: &'a str) -> impl Iterator<Item = u16> + 'a {
+        (0..self.files.len() as u16).filter(move |&i| ext(self.path(i)).eq_ignore_ascii_case(e))
+    }
+
+    pub fn place(&self, pos: Pos) -> Option<(String, u32)> {
+        let f = self.files.get(pos.file as usize)?;
+        let t = f.text.as_ref()?;
+        let upto = t.as_bytes().get(..pos.at as usize)?;
+        Some((f.path.clone(), upto.iter().filter(|&&b| b == b'\n').count() as u32 + 1))
+    }
+
+    /// Documents of their own among the files, such as a supplement.
+    pub fn documents(&self) -> impl Iterator<Item = u16> + '_ {
+        self.all_with_ext("tex").filter(|&id| uncommented(&self.text(id)).contains("\\begin{document}"))
+    }
+
+    /// The document's main file: one that sets a class and isn't read by another.
+    pub fn main(&self) -> Option<u16> {
+        // arXiv's own note of which file is the top one.
+        let note = self.find("00README.json", &["json"]).map(|id| self.text(id)).unwrap_or_default();
+        let named = note.split('{').find(|file| file.contains("\"toplevel\"")).and_then(|file| {
+            let name = file.split_once("\"filename\"")?.1.split('"').nth(1)?;
+            self.find(name, &["tex"])
+        });
+        let source = |&id: &u16| {
+            self.is_text(id) && matches!(&ext(self.path(id)).to_ascii_lowercase()[..], "tex" | "ltx" | "latex" | "txt" | "")
+        };
+        let texts: Vec<(u16, String)> =
+            (0..self.files.len() as u16).filter(source).map(|id| (id, uncommented(&self.text(id)))).collect();
+        // The names that some file reads.
+        let read: HashSet<&str> = texts
+            .iter()
+            .flat_map(|(_, t)| ["\\input{", "\\include{"].into_iter().flat_map(move |c| t.split(c).skip(1)))
+            .filter_map(|s| s.split(['}', '.']).next())
+            .collect();
+        let score = |&(id, ref t): &(u16, String)| {
+            if !t.contains("\\documentclass") && !t.contains("\\documentstyle") {
+                return None;
+            }
+            let path = self.path(id);
+            let base = path.strip_suffix(ext(path)).map_or(path, |p| p.trim_end_matches('.'));
+            let stem = base.rsplit('/').next().unwrap_or(base);
+            let lower = stem.to_ascii_lowercase();
+            let signs = [
+                (100, named == Some(id)),
+                (40, t.contains("\\begin{document}")),
+                (8, self.by_path.contains_key(&format!("{base}.bbl"))),
+                (6, matches!(&lower[..], "main" | "ms" | "paper" | "article" | "manuscript" | "arxiv")),
+                (-30, t.contains("{standalone}") || t.contains("{subfiles}")),
+                (-20, read.contains(stem) || read.contains(base)),
+                (-10, ["supp", "response", "template", "example", "sample", "cover"].iter().any(|w| lower.contains(w))),
+                (-4, lower.contains("old")),
+            ];
+            let sum: i32 = signs.iter().filter(|s| s.1).map(|s| s.0).sum();
+            Some(sum - 5 * path.matches('/').count() as i32 + (t.len() / 20_000).min(5) as i32)
+        };
+        texts.iter().rev().filter_map(|t| Some((score(t)?, t.0))).max_by_key(|s| s.0).map(|s| s.1)
+    }
+}

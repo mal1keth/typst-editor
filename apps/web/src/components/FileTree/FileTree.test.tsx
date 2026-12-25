@@ -135,7 +135,7 @@ describe("FileTree", () => {
     expect(on.onSelectFile.mock.calls).toEqual([["b.typ"]]);
     expect(await fire(button("b.typ"), "contextmenu")).toBe(false);
     expect(host.querySelector(".fixed")).toBeNull();
-    expect(host.querySelector('[draggable="true"], input, h2 + div')).toBeNull();
+    expect(host.querySelector('[draggable="true"], input, h2 + div > *')).toBeNull();
     expect(button("b.typ").querySelector("span")!.title).toBe("");
   });
 
