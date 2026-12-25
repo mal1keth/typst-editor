@@ -6,7 +6,7 @@ import { PaletteSwitch, ThemeSwitch } from "@/components/ui/ThemeSwitch";
 import { cx } from "@/components/ui/cx";
 import { ErrorsButton } from "./ErrorsButton";
 import { FilePaneToggle } from "./FilePaneToggle";
-import { ToolbarMenu, menuItemClasses } from "./ToolbarMenu";
+import { ToolbarMenu } from "./ToolbarMenu";
 
 type CompileMode = 'live' | 'manual';
 
@@ -99,6 +99,16 @@ export const Toolbar = memo(function Toolbar({
     </>
   );
 
+  const compileSwitch = (className?: string) => (
+    <SegmentedControl
+      label="Compile"
+      options={compileModes}
+      value={compileMode}
+      onChange={onCompileModeChange}
+      className={className}
+    />
+  );
+
   return (
     <header className="flex h-12 shrink-0 items-center gap-2 border-b border-hairline bg-ground px-2 sm:px-3">
       <FilePaneToggle collapsed={filePaneCollapsed} onToggle={onToggleFilePane} />
@@ -145,14 +155,7 @@ export const Toolbar = memo(function Toolbar({
             </Button>
           </div>
         )}
-        <div className="hidden lg:flex">
-          <SegmentedControl
-            label="Compile"
-            options={compileModes}
-            value={compileMode}
-            onChange={onCompileModeChange}
-          />
-        </div>
+        <div className="hidden lg:flex">{compileSwitch()}</div>
         <ErrorsButton count={errorCount} showing={showingCompilerOutput} onToggle={onCompilerOutput} />
         <div className="hidden items-center gap-1.5 lg:flex">
           {showHistory && (
@@ -198,70 +201,22 @@ export const Toolbar = memo(function Toolbar({
           <span className="hidden sm:inline">Download PDF</span>
         </Button>
         <ToolbarMenu>
-          {(close) => (
+          {(item) => (
             <div className="flex flex-col gap-1">
               {compileMode === 'manual' && (
-                <div className="flex flex-col sm:hidden">
-                  <button
-                    type="button"
-                    className={menuItemClasses}
-                    onClick={() => {
-                      onCompile();
-                      close();
-                    }}
-                  >
-                    Compile now
-                  </button>
-                </div>
+                <div className="flex flex-col sm:hidden">{item("Compile now", onCompile)}</div>
               )}
               <div className="flex flex-col gap-1 lg:hidden">
                 <div className="px-3 pt-1 pb-2">
                   {/* The group's legend already names it for screen readers. */}
                   <p aria-hidden="true" className="mb-1.5 text-[13px] font-medium text-ink">Compile</p>
-                  <SegmentedControl
-                    label="Compile"
-                    options={compileModes}
-                    value={compileMode}
-                    onChange={onCompileModeChange}
-                    className="w-full"
-                  />
+                  {compileSwitch("w-full")}
                 </div>
-                {showHistory && (
-                  <button
-                    type="button"
-                    aria-pressed={showingHistory}
-                    className={menuItemClasses}
-                    onClick={() => {
-                      onHistory?.();
-                      close();
-                    }}
-                  >
-                    History
-                  </button>
-                )}
+                {showHistory && item("History", onHistory, showingHistory)}
                 {showShareAndGitHub && (
                   <>
-                    <button
-                      type="button"
-                      aria-pressed={showingGitHub}
-                      className={menuItemClasses}
-                      onClick={() => {
-                        onGitHub();
-                        close();
-                      }}
-                    >
-                      {githubLabel}
-                    </button>
-                    <button
-                      type="button"
-                      className={menuItemClasses}
-                      onClick={() => {
-                        onShare();
-                        close();
-                      }}
-                    >
-                      Share
-                    </button>
+                    {item(githubLabel, onGitHub, showingGitHub)}
+                    {item("Share", onShare)}
                   </>
                 )}
                 <div aria-hidden="true" className="my-1 h-px bg-hairline" />

@@ -5,7 +5,6 @@
 //! `create_file`; the socket refusal of binary files (D-309) in ws/mod.rs.
 
 use std::path::Path as FsPath;
-use std::sync::Arc;
 
 use axum::extract::{OriginalUri, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -156,7 +155,7 @@ async fn upload(
     let overwrite = uri.0.query().is_some_and(|q| {
         q.split('&').any(|kv| matches!(kv.split_once('='), Some(("overwrite", "1" | "true"))))
     });
-    let guard = Arc::new(state.project_locks.lock(&id).await);
+    let guard = state.lock_project(&id).await?;
     state.collab.flush_locked(&guard, &id, Some(&file_path)).await;
     // D-434: the guest caps follow the project's owner; the write budget stays on the requester.
     let capped = project_owner_is_guest(&state.db, &id).await?;
@@ -230,7 +229,7 @@ async fn move_path(
     if to.starts_with(&format!("{from}/")) || to_full.starts_with(&from_full) {
         return Err(bad("Cannot move a folder into itself"));
     }
-    let guard = Arc::new(state.project_locks.lock(&id).await);
+    let guard = state.lock_project(&id).await?;
     state.collab.flush_locked(&guard, &id, Some(&from)).await;
     state.collab.flush_locked(&guard, &id, Some(&to)).await;
 
@@ -385,7 +384,7 @@ async fn duplicate(
     if let Some(t) = &explicit_to {
         state.storage.file_path(&id, t)?;
     }
-    let guard = Arc::new(state.project_locks.lock(&id).await);
+    let guard = state.lock_project(&id).await?;
     // The copy gets the live text.
     state.collab.flush_locked(&guard, &id, Some(&from)).await;
     if let Some(t) = &explicit_to {
