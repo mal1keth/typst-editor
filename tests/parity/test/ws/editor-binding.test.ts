@@ -2,20 +2,15 @@
 // (apps/web/src/lib/collaboration/editor-binding.ts) to the real web client (yjs-setup.ts),
 // against the parity server: the editors, the shared texts and the disk must converge. The page
 // is a jsdom document (src/web-client.ts loadEditorStack).
-// Ports apps/server/test/ws-editor-binding.test.ts (15 rows, same names and assertions).
-// Translation notes:
 // - A crash is the server process SIGKILLed (down) and a new one started on the same port and data
-//   dir (up); documents in memory go with the process, the files stay. The Node row's timers
-//   (_setYjsTimersForTests) are the server's env at start (YJS_SAVE_DEBOUNCE_MS, YJS_GC_MS).
+//   dir (up); documents in memory go with the process, the files stay.
 // - The disk is read from the project directory; "changed elsewhere" is a write into it.
-// D-213: the web client speaks v3 from Stage C; the frozen Node server speaks only v2, so these rows run against Rust only.
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { authCookie } from "../../src/auth.js";
 import { createProject, createShareLink, createUser, openDb, projectDir, type Db } from "../../src/db.js";
 import { startServer, stopAll, type TestServer } from "../../src/server.js";
-import { TARGET } from "../../src/target.js";
 import {
   closeClients,
   full,
@@ -97,7 +92,6 @@ async function down(r: Running): Promise<void> {
 /** The server comes back on the same port and data dir, with these timers. */
 async function up(r: Running, timers: Timers): Promise<void> {
   r.server = await startServer({
-    target: r.server.target,
     dataDir: r.server.dataDir,
     port: r.server.port,
     env: { ...r.server.env, ...timerEnv(timers) },
@@ -235,7 +229,6 @@ async function begin(
 }
 
 beforeAll(async () => {
-  if (TARGET !== "rust") return;
   stack = await loadEditorStack();
   client = stack.client;
   cm = stack.cm;
@@ -271,8 +264,7 @@ function lcg(seed: number): () => number {
   };
 }
 
-// D-213: the web client speaks v3 from Stage C; the frozen Node server speaks only v2, so these rows run against Rust only.
-describe.skipIf(TARGET !== "rust")("the editor bound to the shared text", () => {
+describe("the editor bound to the shared text", () => {
   it("three editors typing concurrently converge", async () => {
     const { projectId, list } = await begin({ [FILE]: INITIAL }, FAST, {}, {}, {});
     shim.messageDelayMs = 20;
@@ -315,7 +307,7 @@ describe.skipIf(TARGET !== "rust")("the editor bound to the shared text", () => 
     b.del(b.text().indexOf("l2") + 2, b.text().indexOf("l2") + 3);
 
     const expected = "l1Y\nXl2l3\n";
-    // N9 (D-065): Rust-only, a save keeps the CRLF style of the file (Node wrote "\n").
+    // N9 (D-065): a save keeps the CRLF style of the file.
     const expectedOnDisk = expected.replace(/\n/g, "\r\n");
     await until(() => converged(list) && disk(projectId) === expectedOnDisk, "convergence and disk", 8000);
     expect(texts(list)).toEqual(texts(list).map(() => ({ editor: expected, ytext: expected })));

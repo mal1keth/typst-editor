@@ -1,6 +1,4 @@
-// Rust-only socket tests of the measured-time budgets (plan §3.3; WS-10). Node v2 has no budgets, so the whole file is
-// skipped for PARITY_TARGET=node. It translates the socket-level rows of Phase C's ws-budget.test.ts (perf/phase-c @
-// 5508129): a stream of costly updates is cut off (1013, then 1008 for a session that keeps coming back), fresh sessions
+// Socket tests of the measured-time budgets: a stream of costly updates is cut off (1013, then 1008 for a session that keeps coming back), fresh sessions
 // of one account share a bucket, the process bucket sheds only the identity that spent most, a repeat kill starts a
 // cooldown, and an identity in debt is not served. D-086 (replacing D-077) keys budgets per share link: each link has its
 // own bucket, a minter's links share a parent of four buckets, and read-only sockets have their own `read:` identities,
@@ -23,7 +21,6 @@ import {
   type Db,
 } from "../../src/db.js";
 import { startServer, stopAll, type TestServer } from "../../src/server.js";
-import { TARGET } from "../../src/target.js";
 import { connect, docText, syncDoc, until, updateFrame, type CloseInfo, type ConnectOptions, type ServerMsg, type WsConn } from "../../src/ws.js";
 import { strItem, v1 } from "../../crdt-bench/shapes.js";
 
@@ -31,8 +28,8 @@ const FILE = "main.typ";
 const SLOW_DOWN = "Too many costly changes; slow down";
 const RESET = "Document reset; reconnect";
 const TOO_COSTLY = "Update too costly to apply; reconnect";
-/** D-133: the sender of the frame that reset the document gets its own reason on Rust; Node sends it RESET. */
-const SENDER_RESET = TARGET === "rust" ? "Update too costly to apply; document reset" : RESET;
+/** D-133: the sender of the frame that reset the document gets its own reason. */
+const SENDER_RESET = "Update too costly to apply; document reset";
 
 interface World {
   server: TestServer;
@@ -123,7 +120,7 @@ async function spendUntilClosed(c: WsConn, sc: number, from: number, count = BAT
   return Promise.race([c.closed, sleep(5_000).then(() => null)]);
 }
 
-describe.skipIf(TARGET !== "rust")("a stream of costly updates is cut off", () => {
+describe("a stream of costly updates is cut off", () => {
   it("one session: 1013, then 1013, then 1008 once it has been closed three times; an honest tab keeps editing", async () => {
     // Each update costs some tens of ms; this budget lasts a few of them.
     const w = await boot(["session_capacity_ms=100", "session_refill_ms=5"]);
@@ -226,7 +223,7 @@ describe.skipIf(TARGET !== "rust")("a stream of costly updates is cut off", () =
   }, 180_000);
 });
 
-describe.skipIf(TARGET !== "rust")("the budget follows the account, and the process as a whole", () => {
+describe("the budget follows the account, and the process as a whole", () => {
   it("each share link has its own bucket; a minter's links share four", async () => {
     const w = await boot(["identity_capacity_ms=80", "identity_refill_ms=0"]);
     const projectId = project(w);
@@ -380,7 +377,7 @@ const REFILL_MS_PER_S = 10;
 const closeOf = (c: WsConn, name: string): Promise<CloseInfo | string> =>
   Promise.race([c.closed, sleep(20_000).then(() => `${name} is still open after 20 s`)]);
 
-describe.skipIf(TARGET !== "rust")("an identity in debt is not served", () => {
+describe("an identity in debt is not served", () => {
   it("its fresh sockets' near-limit updates are not applied, and a socket opened in debt gets no sync", async () => {
     // No refill: the spender is closed by the first update that takes the bucket below zero, so the debt can be a few ms,
     // which any refill could repay before the other sockets are used. The bucket must cover the syncs before that.
@@ -506,7 +503,7 @@ async function typeWholeStates(w: World, session: string): Promise<CloseInfo | n
   return Promise.race([c.closed, until(() => savedUpTo(c, FRAMES), "every keystroke saved", 30_000).then(() => null)]);
 }
 
-describe.skipIf(TARGET !== "rust")("v2 whole-state frames (D-068.3)", () => {
+describe("v2 whole-state frames (D-068.3)", () => {
   it("an honest typist on a large document types steadily and is never told to slow down", async () => {
     const w = await boot(SHRUNK);
     const t0 = Date.now();
@@ -587,7 +584,7 @@ async function teacherTypes(w: World, projectId: string, every: number, stop: ()
   return seq;
 }
 
-describe.skipIf(TARGET === "node")("readers are never locked out as a link class (D-094 amended, X3)", () => {
+describe("readers are never locked out as a link class (D-094 amended, X3)", () => {
   it("(a) 200 viewers of one read link from distinct IPs, each reloading about once a minute: none refused", async () => {
     const w = await boot(COMPRESSED.limits, COMPRESSED.env);
     const projectId = project(w, lecture);

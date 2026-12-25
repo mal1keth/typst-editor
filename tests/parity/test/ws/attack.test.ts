@@ -1,14 +1,12 @@
-// Final acceptance of the WebSocket protections against Phase C's attack shapes, over v2 sockets (plan §5.2 WS-14,
-// §8.1 WS-14; perf/phase-c:docs/phase-c-for-rust.md items 1, 3 and 6 of "Acceptance tests for the Rust server").
-// Rust only: Node v2 has no protections at all (plan §3), so the whole file is skipped for PARITY_TARGET=node.
+// Final acceptance of the WebSocket protections against Phase C's attack shapes, over v2 sockets (I12a).
 //
-// Every attack shape of apps/server/scripts/crdt-bench/shapes.ts is sent by an attacker tab against the server's
+// Every attack shape of crdt-bench/shapes.ts is sent by an attacker tab against the server's
 // DEFAULT limits (EST-1's calibration on the chunked block list and the split-offset patch, D-082's apply deadline of
 // 600 ms): no YJS_TEST_LIMITS, except the rows that say why. Each row states its outcome:
 //   - "malformed": 1008 "Update could not be read" to the sender only (validation, §3.1);
 //   - "too big": 1009 from the 8 MiB message cap, before any parse (H5);
 //   - "refused": the estimate or a count refuses it before any apply, so the document is reset (D-051): 1013
-//     "Document reset; reconnect" to every other socket, and on Rust "Update too costly to apply; document reset"
+//     "Document reset; reconnect" to every other socket, and "Update too costly to apply; document reset"
 //     to the sender (D-133);
 //   - "killed": admitted, then killed by the apply deadline in the apply process (D-048), and reset the same way. Since
 //     the split-offset patch (D-091) no shape the default limits admit runs near 600 ms (the slowest, wideDelete(1.5M),
@@ -21,7 +19,7 @@
 // honest tab on the SAME document gets the reset, and its next sync has every edit it had sent; it then restores
 // the edit it had not sent yet.
 //
-// Round 2 rows (ws-review-fixes-plan-2.md §3): an empty-frame flood (D-083), one link's strikes leaving the minter's
+// Also: an empty-frame flood (D-083), one link's strikes leaving the minter's
 // other link editing (D-086, D-074), and a join that never closes a member still downloading its sync (D-087). The last
 // describe is the memory budget: relief in §3.4's order, and in-flight bytes counted but never refusing growth (D-089).
 //
@@ -35,7 +33,6 @@ import * as Y from "yjs";
 import { authCookie } from "../../src/auth.js";
 import { addCollaborator, createProject, createShareLink, createUser, openDb, type Db } from "../../src/db.js";
 import { startServer, stopAll, type TestServer } from "../../src/server.js";
-import { TARGET } from "../../src/target.js";
 import { connectV3, savedUpTo3, updateV3, type V3Conn } from "../../src/ws3.js";
 import type { TypistMessage } from "../../src/typist.js";
 import { connect, docText, syncDoc, until, updateFrame, type CloseInfo, type ServerMsg, type WsConn } from "../../src/ws.js";
@@ -68,19 +65,18 @@ import {
   type Built,
 } from "../../crdt-bench/shapes.js";
 
-const NODE = TARGET === "node";
 /** The release build (I12a): PARITY_RUST_PROFILE=release, or a RUST_SERVER_BIN under target/release. */
 const RELEASE = process.env.PARITY_RUST_PROFILE === "release" || /\/release\//.test(process.env.RUST_SERVER_BIN ?? "");
-if (!NODE && !RELEASE) console.log("attack.test.ts: the honest heavy rows (I12a) run on the release build only (PARITY_RUST_PROFILE=release)");
+if (!RELEASE) console.log("attack.test.ts: the honest heavy rows (I12a) run on the release build only (PARITY_RUST_PROFILE=release)");
 const FILE = "main.typ";
 const RESET = { code: 1013, reason: "Document reset; reconnect" };
 const MALFORMED = { code: 1008, reason: "Update could not be read" };
 const SLOW_DOWN = { code: 1013, reason: "Too many costly changes; slow down" };
 const TOO_COSTLY = { code: 1013, reason: "Update too costly to apply; reconnect" };
-/** D-133: the sender of the frame that reset the document gets its own reason on Rust; Node sends it RESET. */
-const SENDER_RESET = NODE ? RESET : { code: 1013, reason: "Update too costly to apply; document reset" };
-/** D-207: the sender of a frame refused by the HARD ceiling or the memory budget on Rust (Node has no such refusal). */
-const SIZE_LIMIT_CLOSE = NODE ? RESET : { code: 1013, reason: "Document too large; reconnect" };
+/** D-133: the sender of the frame that reset the document gets its own reason. */
+const SENDER_RESET = { code: 1013, reason: "Update too costly to apply; document reset" };
+/** D-207: the sender of a frame refused by the HARD ceiling or the memory budget. */
+const SIZE_LIMIT_CLOSE = { code: 1013, reason: "Document too large; reconnect" };
 /** D-082.1: the default apply deadline. */
 const DEADLINE_MS = 600;
 /**
@@ -574,7 +570,7 @@ async function runRow(row: Row, wire: "v2" | "v3", w: World): Promise<void> {
     a.terminate();
 }
 
-describe.skipIf(NODE)("attack shapes over v2 sockets, default limits (Rust only: Node v2 has no protections)", () => {
+describe("attack shapes over v2 sockets, default limits", () => {
   let w: World;
   let typist: Typist;
 
@@ -742,7 +738,7 @@ describe.skipIf(NODE)("attack shapes over v2 sockets, default limits (Rust only:
   }, 60_000);
 });
 
-describe.skipIf(NODE)("attack shapes with a v3 attacker (D-223; Rust only)", () => {
+describe("attack shapes with a v3 attacker (D-223)", () => {
   let w: World;
 
   beforeAll(async () => {
@@ -760,7 +756,7 @@ describe.skipIf(NODE)("attack shapes with a v3 attacker (D-223; Rust only)", () 
   }
 });
 
-describe.skipIf(NODE)("a join never closes a member still downloading its sync (D-087; Rust only)", () => {
+describe("a join never closes a member still downloading its sync (D-087)", () => {
   it("joins broadcast presence to a member whose own sync is still queued past sync_buffer_bytes: it is not closed", async () => {
     // YJS_SYNC_BUFFER_BYTES (a production env var) at 1 MB, and a 2 MB file: its sync is about 7 MB of JSON, more than
     // the loopback socket buffers take on Linux or macOS, so most of it stays queued in the server while the member
@@ -798,7 +794,7 @@ describe.skipIf(NODE)("a join never closes a member still downloading its sync (
 
 // ── I12a: honest heavy work at the default limits (release build) ─────────────────────────────────────────────────
 
-describe.skipIf(NODE || !RELEASE)("honest heavy work at the default limits is never refused (I12a; release build only)", () => {
+describe.skipIf(!RELEASE)("honest heavy work at the default limits is never refused (I12a; release build only)", () => {
   it("a replace-all of 10,000 on a 1 MB document fragmented by 10,000 edits is applied and saved", async () => {
     const w = await boot();
     const owner = createUser(w.db, "Owner");
@@ -948,7 +944,7 @@ function fragmentedFrames(target: number, seed: number): { frames: Uint8Array[];
   );
 }
 
-describe.skipIf(NODE)("the memory budget (§3.4): relief in order, RSS bounded (Rust only)", () => {
+describe("the memory budget (§3.4): relief in order, RSS bounded", () => {
   /**
    * YJS_MEMORY_BUDGET_MB for this row. D-092: the ledger counts each document again while its mirror is loaded, so
    * documents of 10k, 20k and 25k structs count about 9, 17 and 22 MiB with their mirrors (estimates of 2 × (structs ×

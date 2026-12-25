@@ -4,7 +4,6 @@ import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { request } from "../../src/http.js";
 import { startServer, stopAll, type TestServer } from "../../src/server.js";
-import { TARGET } from "../../src/target.js";
 
 // The shape of the built apps/web/dist/index.html.
 const INDEX_HTML = `<!doctype html>
@@ -146,8 +145,7 @@ describe("serving WEB_DIST", () => {
     expect(templates.headers["content-type"]).toMatch(/^application\/json/);
   });
 
-  // Node bug (parity inventory): the SPA fallback app.get("*") (app.ts:116) answers unknown /api/* and /ws/* GETs with index.html
-  it.skipIf(TARGET === "node")(
+  it(
     "unknown /api/* GETs are never answered with index.html",
     async () => {
       for (const p of [
@@ -166,8 +164,7 @@ describe("serving WEB_DIST", () => {
     },
   );
 
-  // Node bug (parity inventory): the SPA fallback app.get("*") (app.ts:116) answers unknown /api/* and /ws/* GETs with index.html
-  it.skipIf(TARGET === "node")(
+  it(
     "/ws/* GETs are never answered with index.html",
     async () => {
       for (const p of ["/ws/yjs/abc/main.typ", "/ws/other"]) {

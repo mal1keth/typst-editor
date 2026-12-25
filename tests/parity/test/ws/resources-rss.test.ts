@@ -1,4 +1,4 @@
-// D-114/D-123 (R4-A1, R4-A1b): RSS returns to the OS after a spike. Rust-only, release build, HEAVY_EXCLUSIVE, run once:
+// D-114/D-123 (R4-A1, R4-A1b): RSS returns to the OS after a spike. Release build, HEAVY_EXCLUSIVE, run once:
 //   HEAVY_EXCLUSIVE=1 bash .swarm/heavy.sh (build release first) then
 //   RUST_SERVER_BIN=rust-server/target/release/typst-editor-server PARITY_FINAL_RUN=1 vitest run test/ws/resources-rss.test.ts
 // Twenty documents of about 5 MB of yrs memory each are opened and closed; once they unload and 10 s pass,
@@ -11,7 +11,6 @@ import * as Y from "yjs";
 import { authCookie } from "../../src/auth.js";
 import { createProject, createUser, openDb, type Db } from "../../src/db.js";
 import { startServer, stopAll, type TestServer } from "../../src/server.js";
-import { TARGET } from "../../src/target.js";
 import { connect, updateFrame, type WsConn } from "../../src/ws.js";
 
 const MIB = 1024 * 1024;
@@ -40,7 +39,7 @@ function bigUpdate(): Uint8Array {
 }
 
 // D-123: glibc's malloc_trim (memtrim.rs, every 10 s) is what returns memory, so the row runs on Linux only.
-describe.skipIf(TARGET === "node" || process.env.PARITY_FINAL_RUN !== "1" || process.platform !== "linux")("D-123 (release): RSS after a spike", () => {
+describe.skipIf(process.env.PARITY_FINAL_RUN !== "1" || process.platform !== "linux")("D-123 (release): RSS after a spike", () => {
   let server: TestServer;
   let db: Db;
   let ownerId: string;
