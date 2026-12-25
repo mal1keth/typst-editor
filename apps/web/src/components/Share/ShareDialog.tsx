@@ -1,6 +1,6 @@
 import { useState, useEffect, type ButtonHTMLAttributes } from "react";
 import { api, type Collaborator, type ShareLink } from "@/lib/api";
-import { buttonClasses } from "@/components/ui/Button";
+import { Button } from "@/components/ui/Button";
 import { Notice } from "@/components/ui/Notice";
 
 interface Props {
@@ -113,13 +113,9 @@ export function ShareDialog({ projectId, onClose }: Props) {
             <option value="read">Read only</option>
             <option value="write">Read & Write</option>
           </select>
-          <button
-            onClick={handleCreate}
-            disabled={creating}
-            className={buttonClasses({ variant: "primary" })}
-          >
+          <Button variant="primary" onClick={handleCreate} disabled={creating}>
             Generate Link
-          </button>
+          </Button>
         </div>
 
         {links.length > 0 && (
@@ -216,15 +212,15 @@ export function ShareDialog({ projectId, onClose }: Props) {
                       {p.addedViaShareLink && " · Joined through a link"}
                     </div>
                     {confirming === p.userId && activeLink(p) && (
-                        <div className="mt-1 text-xs text-muted">
-                          They joined through a link that is still active: anyone with it can
-                          still open the project. Revoke the link to stop that.
-                          {othersVia(p) > 0 &&
-                            ` Revoking it also removes ${othersVia(p)} other ${
-                              othersVia(p) === 1 ? "person" : "people"
-                            } who joined through it.`}
-                        </div>
-                      )}
+                      <div className="mt-1 text-xs text-muted">
+                        They joined through a link that is still active: anyone with it can
+                        still open the project. Revoke the link to stop that.
+                        {othersVia(p) > 0 &&
+                          ` Revoking it also removes ${othersVia(p)} other ${
+                            othersVia(p) === 1 ? "person" : "people"
+                          } who joined through it.`}
+                      </div>
+                    )}
                   </div>
                 </div>
                 <div className="flex gap-1">

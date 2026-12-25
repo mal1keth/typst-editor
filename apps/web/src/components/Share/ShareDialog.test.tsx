@@ -64,6 +64,8 @@ afterEach(() => {
   act(() => root.unmount());
   container.remove();
   vi.clearAllMocks();
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
 });
 
 describe("ShareDialog people with access", () => {
@@ -209,6 +211,7 @@ describe("ShareDialog links", () => {
     await click("Generate Link");
     expect(mocks.sharesCreate.mock.calls).toEqual([["p1", "write"]]);
     expect(container.textContent).toContain("Active linksreadUsed 3xCopyRevokewriteUsed 0xCopyRevoke");
+    expect(container.textContent).not.toContain("Used 1x");
   });
 
   it("copies a link and says so for 2 seconds", async () => {
@@ -221,10 +224,10 @@ describe("ShareDialog links", () => {
     await click("Copy");
     expect(writeText).toHaveBeenCalledWith(`${window.location.origin}/s/t1`);
     expect(container.textContent).toContain("Copied!");
-    await act(async () => void vi.advanceTimersByTime(2000));
+    await act(async () => void vi.advanceTimersByTime(1999));
+    expect(container.textContent).toContain("Copied!");
+    await act(async () => void vi.advanceTimersByTime(1));
     expect(container.textContent).not.toContain("Copied!");
-    vi.useRealTimers();
-    vi.unstubAllGlobals();
   });
 
   it("asks about one link or person at a time, until cancelled, and says when revoking failed", async () => {

@@ -1,7 +1,6 @@
 import { useState, useEffect } from "react";
 import { api, type GithubRepo } from "../../lib/api";
-import { buttonClasses } from "@/components/ui/Button";
-import { cx } from "@/components/ui/cx";
+import { Button } from "@/components/ui/Button";
 
 interface Props {
   onClose: () => void;
@@ -168,13 +167,14 @@ export function ImportGitHubDialog({ onClose, onImported }: Props) {
               />
             </div>
 
-            <button
+            <Button
+              variant="primary"
               onClick={handleImport}
               disabled={importing || !projectName.trim()}
-              className={cx(buttonClasses({ variant: "primary" }), "w-full")}
+              className="w-full"
             >
               {importing ? "Importing…" : "Import Repository"}
-            </button>
+            </Button>
           </div>
         )}
       </div>

@@ -116,7 +116,7 @@ export function GitHubPanel({ projectId, onClose, onPullComplete, onBeforePush }
 
   const confirmPull = () => sync(setPulling, () => runPull(pullConfirm?.preview));
 
-  /** Saves the editor's text, so that the server pushes what is on screen, and pushes. */
+  /** Saves the editor's text, so that the server pushes what is on screen, pushes, and clears the message. */
   async function push(options?: { newBranch: string; openPullRequest: boolean }) {
     await onBeforePush?.();
     const result = await api.github.push(projectId, commitMsg.trim(), options);

@@ -84,6 +84,7 @@ beforeEach(() => {
 afterEach(() => {
   act(() => root.unmount());
   container.remove();
+  vi.unstubAllGlobals();
 });
 
 describe("GitHubPanel pull", () => {
@@ -208,7 +209,8 @@ describe("GitHubPanel push", () => {
     expect(button("Pushing…").disabled).toBe(true);
     expect(button("Pull").disabled).toBe(true);
     await act(async () => finish({}));
-    expect(mocks.push.mock.calls.map(([project, message]) => [project, message])).toEqual([["p1", "msg"], ["p1", "msg"]]);
+    const pushed = mocks.push.mock.calls.map(([project, message, options]) => [project, message, options]);
+    expect(pushed).toEqual([["p1", "msg", undefined], ["p1", "msg", undefined]]);
     expect(onBeforePush).toHaveBeenCalledTimes(2);
     expect(mocks.status).toHaveBeenCalledTimes(2);
     expect(container.querySelector<HTMLInputElement>('input[placeholder="Commit message…"]')!.value).toBe("");
@@ -252,10 +254,11 @@ describe("GitHubPanel link", () => {
     expect(mocks.pull).toHaveBeenCalledTimes(1);
     expect(onPullComplete).toHaveBeenCalledTimes(1);
     expect(button("Pull").disabled).toBe(false);
-    window.confirm = vi.fn(() => false);
+    const confirm = vi.fn(() => false);
+    vi.stubGlobal("confirm", confirm);
     await click("Unlink from GitHub");
     expect(mocks.unlink).not.toHaveBeenCalled();
-    window.confirm = vi.fn(() => true);
+    confirm.mockReturnValue(true);
     mocks.unlink.mockRejectedValueOnce(new Error("no"));
     await click("Unlink from GitHub");
     expect(container.textContent).toContain("no");
