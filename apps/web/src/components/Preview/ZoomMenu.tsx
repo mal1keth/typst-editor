@@ -49,7 +49,7 @@ export function ZoomMenu({ zoom, onZoom, className }: Props) {
               onZoom(to);
               close();
             }}
-            className={cx(buttonClasses({ variant: "ghost" }), "w-full justify-between")}
+            className={cx(buttonClasses({ variant: "ghost" }), "w-full justify-between!")}
           >
             {label}
             {hint && <span className="text-subtle pointer-coarse:hidden">{hint}</span>}
