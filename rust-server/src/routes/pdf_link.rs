@@ -5,7 +5,7 @@ use std::net::SocketAddr;
 
 use axum::body::Body;
 use axum::extract::{ConnectInfo, Path, State};
-use axum::http::{header, HeaderMap, HeaderName, StatusCode};
+use axum::http::{header, HeaderMap, HeaderName, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
@@ -27,7 +27,7 @@ use crate::time::now_iso;
 
 pub fn router() -> Router<AppState> {
     Router::new()
-        .route("/api/projects/{project_id}/pdf-link", get(show).put(store).delete(remove))
+        .route("/api/projects/{project_id}/pdf-link", get(show).post(store).put(store).delete(remove))
         .route("/pdf/{token}", get(open_pdf))
 }
 
@@ -42,10 +42,11 @@ async fn show(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<
     Ok(Json(state.db.query_opt(sql, [id], link_json).await?.unwrap_or(Value::Null)))
 }
 
-/// Stores the body as the project's PDF, and makes the link if there is none. The body limit of every
-/// `/api/` request (10 MiB) is the size limit.
+/// Stores the body as the project's PDF. POST makes the link if there is none; PUT only updates one. The
+/// body limit of every `/api/` request (10 MiB) is the size limit.
 async fn store(
     State(state): State<AppState>,
+    method: Method,
     headers: HeaderMap,
     Path(id): Path<String>,
     RawBody(pdf): RawBody,
@@ -55,6 +56,11 @@ async fn store(
         return Err(AppError::json(StatusCode::BAD_REQUEST, "This is not a PDF"));
     }
     let guard = state.lock_project(&id).await?;
+    // An update from a dialog left open must not make a removed link again.
+    let linked = state.db.query_opt("SELECT 1 FROM pdf_links WHERE project_id = ?1", [id.clone()], |_| Ok(())).await?;
+    if method == Method::PUT && linked.is_none() {
+        return Err(AppError::json(StatusCode::NOT_FOUND, "This PDF link was removed"));
+    }
     let (size, old) = (pdf.len() as u64, state.storage.pdf_size(&id)?);
     let added = quota::file_cost(size, old.is_none(), 0);
     quota::ensure(quota::check_project_write(&state.db, &state.storage, &id, added, old.unwrap_or(0)).await?)?;
@@ -148,7 +154,7 @@ mod tests {
         let st = AppState::new(config.unwrap()).unwrap();
         st.db
             .call(|c| {
-                for u in ["owner", "admin", "writer", "stranger"] {
+                for u in ["owner", "admin", "writer", "stranger", "guest"] {
                     c.execute("INSERT INTO users (id, auth_provider_id, display_name) VALUES (?1, ?1, ?1)", [u])?;
                 }
                 Ok(c.execute_batch(
@@ -177,7 +183,7 @@ mod tests {
 
     /// Stores `pdf` as the owner; the link's address.
     async fn publish(st: &AppState, pdf: &[u8]) -> String {
-        let (status, _, body) = send(st, "PUT", LINK, "owner", pdf).await;
+        let (status, _, body) = send(st, "POST", LINK, "owner", pdf).await;
         assert_eq!(status, 200, "{body:?}");
         let link: Value = serde_json::from_slice(&body).unwrap();
         format!("/pdf/{}", link["token"].as_str().unwrap())
@@ -221,6 +227,10 @@ mod tests {
         assert_eq!((removed.0, &removed.2[..]), (404, &b"404 Not Found"[..]));
         assert_eq!(removed, send(&st, "GET", "/pdf/never-existed", "", b"").await);
 
+        // An update does not bring it back.
+        assert_eq!(send(&st, "PUT", LINK, "admin", b"%PDF-1.7 late").await.0, 404);
+        assert_eq!(st.storage.pdf_size("p").unwrap(), None);
+
         // Made again: a new address, and the old one stays dead.
         let again = publish(&st, b"%PDF-1.7 three").await;
         assert_ne!(again, url);
@@ -231,17 +241,17 @@ mod tests {
     async fn only_people_who_manage_share_links_may_touch_it() {
         let dir = tempfile::tempdir().unwrap();
         let st = setup(dir.path()).await;
-        st.db.execute("UPDATE users SET auth_provider = 'guest' WHERE id = 'stranger'", []).await.unwrap();
+        st.db.execute("UPDATE users SET auth_provider = 'guest' WHERE id = 'guest'", []).await.unwrap();
         st.db
-            .execute("INSERT INTO projects (id, name, owner_id) VALUES ('g', 'G', 'stranger')", [])
+            .execute("INSERT INTO projects (id, name, owner_id) VALUES ('g', 'G', 'guest')", [])
             .await
             .unwrap();
-        for method in ["GET", "PUT", "DELETE"] {
+        for method in ["GET", "POST", "PUT", "DELETE"] {
             for (user, uri, want) in [
                 ("", LINK, 401),
                 ("writer", LINK, 403),
                 ("stranger", LINK, 403),
-                ("stranger", "/api/projects/g/pdf-link", 403),
+                ("guest", "/api/projects/g/pdf-link", 403),
             ] {
                 assert_eq!(send(&st, method, uri, user, b"%PDF-1.7").await.0, want, "{method} {uri} {user}");
             }
@@ -256,7 +266,7 @@ mod tests {
         let mut large = b"%PDF-1.7".to_vec();
         large.resize(crate::security::body_limit::MAX_REQUEST_BODY_BYTES + 1, 0);
         for (body, want) in [(&b""[..], 400), (b"<html>%PDF-1.7", 400), (&large, 413)] {
-            assert_eq!(send(&st, "PUT", LINK, "owner", body).await.0, want);
+            assert_eq!(send(&st, "POST", LINK, "owner", body).await.0, want);
         }
         assert_eq!(st.storage.pdf_size("p").unwrap(), None);
         assert_eq!(send(&st, "GET", LINK, "owner", b"").await.2, "null");

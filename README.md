@@ -97,7 +97,7 @@ typst.example.com {
 Once it's up:
 
 - `docker compose ps` shows the health check, which calls `/api/health`.
-- Everything the server keeps lives in the `app-data` volume: the SQLite database, project files and thumbnails. That's the thing to back up.
+- Everything the server keeps lives in the `app-data` volume: the SQLite database, project files, PDFs shared by link and thumbnails. That's the thing to back up.
 - On start the server turns each template folder in [`templates/`](templates/) that it hasn't seen before into a template project. It never overwrites one that already exists, so edits made in the app survive redeploys.
 - The WebSocket server has tuning knobs (`YJS_MEMORY_BUDGET_MB` and friends). The defaults in `docker-compose.yml` are sensible; [`rust-server/docs/ws-limits.md`](rust-server/docs/ws-limits.md) explains each one.
 

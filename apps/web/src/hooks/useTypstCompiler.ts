@@ -530,7 +530,8 @@ export function useTypstCompiler(
 /**
  * The document as a PDF: reuses the worker's already-loaded VFS and compiler state, so it needs no
  * remount or reset. `source` names where the files come from, as for compile, so that a
- * worker that was reset re-mounts a template or share link from the right URL.
+ * worker that was reset re-mounts a template or share link from the right URL. `fresh` loads every
+ * file from the server again: the worker's copies of files that aren't open may be old.
  */
 export async function makePdf(
   projectId: string,
@@ -538,10 +539,12 @@ export async function makePdf(
   activeFilePath: string | null,
   activeFileContent: string | null,
   source: { shareToken?: string; templateSlug?: string },
+  fresh = false,
 ): Promise<Blob> {
   const result = await sendToWorker({
     type: "compile",
     pdf: true,
+    needsMount: fresh,
     projectId,
     activeFilePath,
     activeFileContent,

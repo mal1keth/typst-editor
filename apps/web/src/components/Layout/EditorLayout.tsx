@@ -723,13 +723,14 @@ export function EditorLayout({
   );
 
   const currentPdf = useCallback(
-    () =>
+    (fresh?: boolean) =>
       makePdf(
         projectId,
         currentProject?.mainFile ?? "",
         activeBinary ? null : activeFilePath,
         contentRef.current,
         { shareToken, templateSlug },
+        fresh,
       ),
     [currentProject, projectId, activeFilePath, activeBinary, shareToken, templateSlug],
   );
@@ -1346,7 +1347,8 @@ export function EditorLayout({
       {showShare && !readOnly && (
         <ShareDialog
           projectId={projectId}
-          makePdf={currentPdf}
+          // The preview then shows what was published, and clicks in it work again.
+          makePdf={() => currentPdf(true).finally(triggerCompile)}
           onClose={() => setShowShare(false)}
         />
       )}

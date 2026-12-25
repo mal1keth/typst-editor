@@ -1,5 +1,5 @@
 import { useState, useEffect, type ButtonHTMLAttributes } from "react";
-import { api, type Collaborator, type PdfLink, type ShareLink } from "@/lib/api";
+import { api, type ApiError, type Collaborator, type PdfLink, type ShareLink } from "@/lib/api";
 import { Button } from "@/components/ui/Button";
 import { Notice } from "@/components/ui/Notice";
 
@@ -35,7 +35,7 @@ export function ShareDialog({ projectId, makePdf, onClose }: Props) {
   useEffect(() => {
     loadLinks();
     loadPeople();
-    api.pdfLink.get(projectId).then(setPdfLink, () => setPdfLink(undefined));
+    loadPdfLink();
   }, [projectId]);
 
   async function loadPeople() {
@@ -43,6 +43,16 @@ export function ShareDialog({ projectId, makePdf, onClose }: Props) {
       setPeople(await api.collaborators.list(projectId));
     } catch {
       setPeople(null);
+    }
+  }
+
+  async function loadPdfLink() {
+    try {
+      setPdfLink(await api.pdfLink.get(projectId));
+    } catch (e) {
+      setPdfLink(undefined);
+      // 403: not ours to manage; 404: a server without the route
+      if (![403, 404].includes((e as ApiError).status)) setError("Could not load the PDF link.");
     }
   }
 
@@ -75,6 +85,7 @@ export function ShareDialog({ projectId, makePdf, onClose }: Props) {
     try {
       setPdfLink(await action());
     } catch (e) {
+      await loadPdfLink();
       setError(e instanceof Error ? e.message : failure);
     } finally {
       setPdfBusy(false);
@@ -85,7 +96,7 @@ export function ShareDialog({ projectId, makePdf, onClose }: Props) {
     changePdf(async () => {
       const pdf = await makePdf();
       if (pdf.size > MAX_PDF_BYTES) throw new Error("This PDF is over 10 MB, too large for a link.");
-      return api.pdfLink.put(projectId, pdf);
+      return api.pdfLink.store(projectId, pdfLink ? "PUT" : "POST", pdf);
     }, "Could not make the PDF.");
 
   const handleRemovePdf = () =>
@@ -207,7 +218,8 @@ export function ShareDialog({ projectId, makePdf, onClose }: Props) {
             <h3 className="text-xs font-semibold text-muted">Link to the PDF only</h3>
             <p className="text-xs text-muted">
               Anyone with this link sees the PDF and nothing else: no source, files, history or
-              people. It shows a stored copy, which changes only when someone presses Update PDF.
+              people. The file is named after the project. It is a stored copy, which changes only
+              when someone presses Update PDF.
             </p>
             {pdfLink ? (
               <div className="rounded border border-hairline p-2">

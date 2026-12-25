@@ -155,10 +155,10 @@ export const api = {
   /** The public link that shows only the stored PDF; null when there is none. */
   pdfLink: {
     get: (projectId: string) => request<PdfLink | null>(`/projects/${projectId}/pdf-link`),
-    /** Store `pdf` as what the link shows, making the link if there is none. */
-    put: (projectId: string, pdf: Blob) =>
+    /** Store `pdf` as what the link shows: POST makes the link, PUT fails if it was removed meanwhile. */
+    store: (projectId: string, method: "POST" | "PUT", pdf: Blob) =>
       request<PdfLink>(`/projects/${projectId}/pdf-link`, {
-        method: "PUT",
+        method,
         headers: { "Content-Type": "application/pdf" },
         body: pdf,
       }),

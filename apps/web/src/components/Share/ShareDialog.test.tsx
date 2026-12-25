@@ -11,7 +11,7 @@ const mocks = vi.hoisted(() => ({
   collabList: vi.fn(),
   collabRemove: vi.fn(),
   pdfGet: vi.fn(),
-  pdfPut: vi.fn(),
+  pdfStore: vi.fn(),
   pdfRemove: vi.fn(),
   makePdf: vi.fn(),
 }));
@@ -20,7 +20,7 @@ vi.mock("@/lib/api", () => ({
   api: {
     shares: { list: mocks.sharesList, revoke: mocks.sharesRevoke, create: mocks.sharesCreate },
     collaborators: { list: mocks.collabList, remove: mocks.collabRemove },
-    pdfLink: { get: mocks.pdfGet, put: mocks.pdfPut, remove: mocks.pdfRemove },
+    pdfLink: { get: mocks.pdfGet, store: mocks.pdfStore, remove: mocks.pdfRemove },
   },
 }));
 
@@ -63,7 +63,7 @@ beforeEach(() => {
   mocks.sharesList.mockResolvedValue([]);
   mocks.sharesRevoke.mockResolvedValue({ ok: true });
   mocks.collabRemove.mockResolvedValue({ ok: true });
-  mocks.pdfGet.mockRejectedValue(new Error("Forbidden"));
+  mocks.pdfGet.mockRejectedValue(Object.assign(new Error("Forbidden"), { status: 403 }));
 });
 
 afterEach(() => {
@@ -280,23 +280,39 @@ describe("ShareDialog PDF link", () => {
     expect(text()).not.toContain("Link to the PDF only");
   });
 
+  it("says when it could not be loaded", async () => {
+    mocks.pdfGet.mockRejectedValue(Object.assign(new Error("x"), { status: 500 }));
+    await mount();
+    expect(text()).toContain("Could not load the PDF link.");
+  });
+
+  it("shows that someone else removed the link when an update fails", async () => {
+    mocks.pdfGet.mockResolvedValueOnce(link).mockResolvedValue(null);
+    mocks.makePdf.mockResolvedValue(new Blob(["%PDF-1.7"]));
+    mocks.pdfStore.mockRejectedValue(new Error("This PDF link was removed"));
+    await mount();
+    await click("Update PDF");
+    expect(text()).toContain("This PDF link was removed");
+    expect(text()).toContain("Create PDF link");
+  });
+
   it("creates, copies, updates and removes the link", async () => {
     const pdf = new Blob(["%PDF-1.7"]);
     const writeText = vi.fn();
     vi.stubGlobal("navigator", { clipboard: { writeText } });
     mocks.pdfGet.mockResolvedValue(null);
     mocks.makePdf.mockResolvedValue(pdf);
-    mocks.pdfPut.mockResolvedValue(link);
+    mocks.pdfStore.mockResolvedValue(link);
     mocks.pdfRemove.mockResolvedValue({ ok: true });
     await mount();
     await click("Create PDF link");
-    expect(mocks.pdfPut).toHaveBeenCalledWith("p1", pdf);
+    expect(mocks.pdfStore).toHaveBeenCalledWith("p1", "POST", pdf);
     expect(text()).toContain("Last updated");
     expect(text()).toContain("2026");
     await click("Copy PDF link");
     expect(writeText).toHaveBeenCalledWith(`${window.location.origin}/pdf/tok`);
     await click("Update PDF");
-    expect(mocks.pdfPut).toHaveBeenCalledTimes(2);
+    expect(mocks.pdfStore).toHaveBeenLastCalledWith("p1", "PUT", pdf);
     await click("Remove PDF link");
     expect(mocks.pdfRemove).not.toHaveBeenCalled();
     await click("Confirm: stop this link for good");
@@ -313,7 +329,7 @@ describe("ShareDialog PDF link", () => {
     mocks.makePdf.mockResolvedValueOnce({ size: 10 * 1024 * 1024 + 1 });
     await click("Update PDF");
     expect(text()).toContain("over 10 MB");
-    expect(mocks.pdfPut).not.toHaveBeenCalled();
+    expect(mocks.pdfStore).not.toHaveBeenCalled();
     expect(text()).toContain("Copy PDF link");
   });
 });

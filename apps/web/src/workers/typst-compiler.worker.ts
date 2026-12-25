@@ -330,8 +330,9 @@ async function handleMessage(e: MessageEvent) {
       // Update active file with latest editor content.
       // Skip if just mounted — the file is already in the VFS from the mount,
       // and double-calling addSource() for the same path triggers a WASM bug in
-      // typst.ts 0.7.0-rc2 where labels get registered twice.
-      if (!justMounted && msg.activeFilePath && msg.activeFileContent !== null) {
+      // typst.ts 0.7.0-rc2 where labels get registered twice. A PDF takes it: the text
+      // may not be saved yet, and the reset below clears the labels.
+      if ((!justMounted || msg.pdf) && msg.activeFilePath && msg.activeFileContent !== null) {
         const addSource = perf?.begin("tp:worker:add-source");
         c.addSource("/" + msg.activeFilePath, msg.activeFileContent);
         jump.setSource(msg.activeFilePath, msg.activeFileContent);
