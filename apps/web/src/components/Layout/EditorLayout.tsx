@@ -26,7 +26,7 @@ import { Notice, NoticeButton, noticeActionClasses } from "@/components/ui/Notic
 import { CollabNoticeView } from "@/components/Collab/CollabNoticeView";
 import { downloadText } from "@/lib/download";
 import { setInlineFile } from "@/components/Collab/inlineFile";
-import { getCollabNotices, subscribeCollabNotices } from "@/lib/collaboration/yjs-setup";
+import { discardCollaborations, getCollabNotices, subscribeCollabNotices } from "@/lib/collaboration/yjs-setup";
 import { SegmentedControl } from "@/components/ui/SegmentedControl";
 import { useProjectStore } from "@/stores/projectStore";
 import { useAuthStore } from "@/stores/authStore";
@@ -619,6 +619,16 @@ export function EditorLayout({
       openFile(path);
     }
   }, [flushSave, openFile, instant, activeFilePath]);
+
+  const handleRestored = useCallback((path: string, created: boolean) => {
+    void useProjectStore.getState().refreshFiles();
+    if (!created || path !== activeFilePath) return;
+    // Somebody else deleted the file while it was open here, which ended its connection: open it anew.
+    cancelPendingSave();
+    discardCollaborations(projectId, path);
+    useProjectStore.setState({ activeFilePath: null, activeFileContent: null });
+    void openFile(path);
+  }, [activeFilePath, cancelPendingSave, openFile, projectId]);
 
   const handleShare = useCallback(() => setShowShare(true), []);
   const handleToggleGitHub = useCallback(() => setShowGitHub(prev => !prev), []);
@@ -1249,6 +1259,8 @@ export function EditorLayout({
             <HistoryView
               projectId={projectId}
               selectedFile={historySelectedFile}
+              onSelectFile={setHistorySelectedFile}
+              onRestored={handleRestored}
               fileFilter={historyFileFilter}
               onClearFileFilter={() => setHistoryFileFilter(null)}
               onClose={() => { setShowHistory(false); setHistoryFileFilter(null); setHistorySelectedFile(null); }}

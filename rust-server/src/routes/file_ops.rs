@@ -86,7 +86,7 @@ fn occupied(full: &FsPath) -> bool {
 }
 
 /// `project_files` upsert of one file row.
-async fn upsert_file_row(state: &AppState, id: &str, path: &str, size: i64) -> Result<(), AppError> {
+pub(crate) async fn upsert_file_row(state: &AppState, id: &str, path: &str, size: i64) -> Result<(), AppError> {
     state
         .db
         .execute(

@@ -17,12 +17,12 @@ use crate::auth::session::{authorize, require_auth};
 use crate::db::models::{get_project, Permission, ProjectRow, PROJECT_COLUMNS};
 use crate::error::AppError;
 use crate::guests::{guest_at_project_limit, guest_limit_error, guest_write_limit_error, project_owner_is_guest};
-use crate::history::{record_edit, DiffType, EditSource, FileChange, RecordEdit};
+use crate::history::{kept_text, record_edit, DiffType, EditSource, FileChange, RecordEdit};
 use crate::http::json::{field, js_trim, opt_str, truthy, JsonBody};
 use crate::line_endings::{apply_eol, detect_eol, normalize_eol};
 use crate::new_project::{create_with_files, NewProject};
 use crate::quota;
-use crate::routes::file_ops::{exists_conflict, parent_blocked};
+use crate::routes::file_ops::{exists_conflict, parent_blocked, upsert_file_row};
 use crate::routes::project_read::{all_files_body, file_not_found, file_response, project_with_files};
 use crate::security::content_disposition::content_disposition;
 use crate::security::paths::{decode_path_tail, resolve_project_path};
@@ -498,6 +498,57 @@ async fn put_file(
         )
         .await?;
     Ok(Json(json!({ "ok": true, "path": file_path })))
+}
+
+/// Puts a text of the history back into its file (D-505): a save like any other, with an entry of its own, so
+/// it is undone by putting the text before it back. `groupId` is null when the file already has the text.
+pub(crate) async fn revert_file(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    JsonBody(body): JsonBody,
+) -> Result<Json<Value>, AppError> {
+    let s = authorize(&state, &headers, &id, Permission::Write).await?;
+    let (Some(path), Some(text)) = (opt_str(&body, "path")?, opt_str(&body, "text")?) else {
+        return Err(bad("Path and text are required"));
+    };
+    check_path_length(path)?;
+    let guard = state.lock_project(&id).await?;
+    // The unsaved typing this replaces goes to the disk and the history first.
+    state.collab.flush_locked(&guard, &id, Some(path)).await;
+    let taken = state
+        .storage
+        .with_path(&id, path, |st, id, path| {
+            let full = st.file_path(id, path)?;
+            if full.is_dir() || parent_blocked(&st.project_dir(id)?, &full) {
+                return Ok(true);
+            }
+            // Bytes that are not text are in no history: a restore over them could not be undone.
+            Ok(st.read_bytes(id, path)?.is_some_and(|bytes| String::from_utf8(bytes).is_err()))
+        })
+        .await?;
+    if taken {
+        let msg = "Something else has this file's name or its folder's name now. Rename that first, then restore the file.";
+        return Err(AppError::json_code(StatusCode::CONFLICT, msg, "exists"));
+    }
+    let Some(kept) = kept_text(&state.db, &id, text).await? else {
+        return Err(AppError::json(StatusCode::NOT_FOUND, "This version is no longer in the history"));
+    };
+    let old = state.storage.with_path(&id, path, Storage::read_text).await?;
+    if old.as_deref().map(normalize_eol).as_ref() == Some(&kept) {
+        return Ok(Json(json!({ "groupId": null, "created": false })));
+    }
+    let content = apply_eol(&kept, detect_eol(old.as_deref().unwrap_or(""))).into_owned();
+    check_guest_caps(&state, &id, path, content.len()).await?;
+    let group = nanoid::nanoid!();
+    write_text(&state, &guard, &id, path, &content).await?;
+    let size = content.len() as i64;
+    let created = old.is_none();
+    let diff_type = if created { DiffType::Create } else { DiffType::Modify };
+    let change = FileChange { path: path.to_owned(), diff_type, old_content: old, new_content: Some(content) };
+    record(&state, &id, &s.user_id, EditSource::Revert, Some(group.clone()), change).await;
+    upsert_file_row(&state, &id, path, size).await?;
+    Ok(Json(json!({ "groupId": group, "created": created })))
 }
 
 async fn create_file(

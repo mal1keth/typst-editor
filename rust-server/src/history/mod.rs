@@ -215,6 +215,8 @@ pub enum EditSource {
     GithubPull,
     FileCreate,
     FileDelete,
+    /// A text of the history put back (D-505).
+    Revert,
 }
 
 impl EditSource {
@@ -224,6 +226,7 @@ impl EditSource {
             EditSource::GithubPull => "github_pull",
             EditSource::FileCreate => "file_create",
             EditSource::FileDelete => "file_delete",
+            EditSource::Revert => "revert",
         }
     }
 }
@@ -361,19 +364,22 @@ fn halved(edit: &RecordEdit) -> bool {
     matches!(&edit.files[..], [FileChange { old_content: Some(old), new_content: Some(new), .. }] if new.len() * 2 < old.len())
 }
 
-/// The group an edit joins by itself: its user's, open for five minutes from its first save.
+/// The group an edit joins by itself: its user's, open for five minutes from its first save. A revert ends it.
 fn open_group(c: &Connection, edit: &RecordEdit) -> rusqlite::Result<Option<String>> {
     if edit.source != EditSource::Edit || edit.new_group || edit.user_id.is_none() || halved(edit) {
         return Ok(None);
     }
-    c.prepare_cached(
-        "SELECT h.group_id FROM edit_history h WHERE h.project_id = ?1 AND h.user_id = ?2 AND h.source = 'edit' \
-         AND h.created_at > datetime('now', '-5 minutes') AND NOT EXISTS (SELECT 1 FROM edit_history o \
-         WHERE o.group_id = h.group_id AND o.created_at <= datetime('now', '-5 minutes')) \
-         ORDER BY h.created_at DESC, h.rowid DESC LIMIT 1",
-    )?
-    .query_row(params![edit.project_id, edit.user_id], |r| r.get(0))
-    .optional()
+    let last: Option<(String, bool)> = c
+        .prepare_cached(
+            "SELECT h.group_id, h.source = 'edit' FROM edit_history h \
+             WHERE h.project_id = ?1 AND h.user_id = ?2 AND h.source IN ('edit', 'revert') \
+             AND h.created_at > datetime('now', '-5 minutes') AND NOT EXISTS (SELECT 1 FROM edit_history o \
+             WHERE o.group_id = h.group_id AND o.created_at <= datetime('now', '-5 minutes')) \
+             ORDER BY h.created_at DESC, h.rowid DESC LIMIT 1",
+        )?
+        .query_row(params![edit.project_id, edit.user_id], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?;
+    Ok(last.and_then(|(group, is_edit)| is_edit.then_some(group)))
 }
 
 fn plan(c: &Connection, edit: &RecordEdit, hashes: &[[Option<Hash>; 2]], group: Option<&str>) -> rusqlite::Result<Plan> {
@@ -546,6 +552,11 @@ pub struct GroupFile {
     pub diff: Option<String>,
     /// Part of the change (or all of it) is too large to show, or was too large to keep.
     pub too_large: bool,
+    /// The hashes of the texts before and after the file's last entry, when it keeps them.
+    pub before: Option<String>,
+    pub after: Option<String>,
+    /// Something else changed the file in between, so `before` is not where the group began.
+    pub interrupted: bool,
 }
 
 /// How long a request waits for its turn to compute diffs.
@@ -585,31 +596,51 @@ pub async fn group_files(db: &Db, project_id: String, group_id: String, path: Op
     .await
 }
 
+/// The text of the project's history with this hash (hex), if it is still kept.
+pub async fn kept_text(db: &Db, project_id: &str, hash: &str) -> Result<Option<String>, AppError> {
+    let ids = (project_id.to_owned(), hash.to_owned());
+    let sql = "SELECT data FROM history_texts WHERE project_id = ?1 AND hash = unhex(?2)";
+    let data: Option<Vec<u8>> = db.call(move |c| Ok(c.query_row(sql, ids, |r| r.get(0)).optional()?)).await?;
+    data.map(|data| texts::expand(&data)).transpose()
+}
+
 type Texts = [Option<Vec<u8>>; 2];
 type StoredFile = (GroupFile, Option<Texts>, Vec<String>);
 
 /// Per file the compressed texts of its last entry, if it has any, and the stored diffs of the entries before,
 /// oldest first: the newest `MAX_DIFF_BYTES` of them, so an old group of a thousand saves is not read whole.
 fn read_group(c: &Connection, project: &str, group: &str, path: Option<&str>) -> rusqlite::Result<Vec<StoredFile>> {
-    type Row = (String, String, String, [Option<i64>; 2], bool);
+    type Row = (String, String, String, [Option<i64>; 2], bool, [Option<String>; 2]);
     let rows: Vec<Row> = c
         .prepare_cached(
-            "SELECT f.file_path, f.diff_type, f.id, f.before_id, f.after_id, COALESCE(h.summary LIKE '%KiB not kept)', 0) \
-             FROM edit_history h JOIN edit_history_files f ON f.history_id = h.id \
+            "SELECT f.file_path, f.diff_type, f.id, f.before_id, f.after_id, COALESCE(h.summary LIKE '%KiB not kept)', 0), \
+             lower(NULLIF(hex(b.hash), '')), lower(NULLIF(hex(a.hash), '')) FROM edit_history h JOIN edit_history_files f ON f.history_id = h.id \
+             LEFT JOIN history_texts b ON b.id = f.before_id LEFT JOIN history_texts a ON a.id = f.after_id \
              WHERE h.project_id = ?1 AND h.group_id = ?2 AND (?3 IS NULL OR f.file_path = ?3) \
              ORDER BY f.file_path, h.created_at DESC, h.rowid DESC",
         )?
-        .query_map(params![project, group, path], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, [r.get(3)?, r.get(4)?], r.get(5)?)))?
+        .query_map(params![project, group, path], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, [r.get(3)?, r.get(4)?], r.get(5)?, [r.get(6)?, r.get(7)?]))
+        })?
         .collect::<rusqlite::Result<_>>()?;
     let mut stored = c.prepare_cached("SELECT unified_diff FROM edit_history_files WHERE id = ?1")?;
     let mut files = Vec::new();
     for entries in rows.chunk_by(|a, b| a.0 == b.0) {
         let has_texts = |ids: &[Option<i64>; 2]| ids.iter().any(Option::is_some);
         let (last, first) = (&entries[0], &entries[entries.len() - 1]);
-        let mut file = GroupFile { path: last.0.clone(), diff_type: first.1.clone(), diff: None, too_large: false };
+        let [before, after] = last.5.clone();
+        let mut file = GroupFile {
+            path: last.0.clone(),
+            diff_type: first.1.clone(),
+            diff: None,
+            too_large: false,
+            before,
+            after,
+            interrupted: entries.len() > 1,
+        };
         let texts = if has_texts(&last.3) { Some([texts::load(c, last.3[0])?, texts::load(c, last.3[1])?]) } else { None };
         let (mut diffs, mut size) = (Vec::new(), 0);
-        for (_, _, id, ids, not_kept) in &entries[usize::from(texts.is_some())..] {
+        for (_, _, id, ids, not_kept, _) in &entries[usize::from(texts.is_some())..] {
             let diff: Option<String> = stored.query_row([id], |r| r.get(0))?;
             size += diff.as_ref().map_or(0, String::len);
             // An earlier entry has its texts still when its diff was too large to replace them.
