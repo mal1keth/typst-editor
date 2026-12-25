@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::sync::watch;
+use tokio::sync::{watch, OwnedMutexGuard};
 
 use crate::auth::last_seen::LastSeenThrottle;
 use crate::config::Config;
@@ -129,6 +129,14 @@ impl AppState {
             project_locks,
         })
     }
+
+    /// The project's lock, for a request that writes its files. 404 when the project was deleted while the
+    /// request waited: writing then would bring its folder back.
+    pub async fn lock_project(&self, id: &str) -> Result<Arc<OwnedMutexGuard<()>>, AppError> {
+        let guard = Arc::new(self.project_locks.lock(id).await);
+        let exists = self.db.query_opt("SELECT 1 FROM projects WHERE id = ?1", [id.to_owned()], |_| Ok(())).await?;
+        exists.map(|()| guard).ok_or_else(AppError::project_not_found)
+    }
 }
 
 #[cfg(test)]
@@ -139,6 +147,61 @@ mod tests {
         let data = dir.to_string_lossy().into_owned();
         let config = Config::from_lookup(move |k| (k == "DATA_DIR").then(|| data.clone())).unwrap();
         AppState::new(config).unwrap()
+    }
+
+    /// The project is deleted while requests that write its files wait for its lock.
+    #[tokio::test]
+    async fn a_waiting_write_does_not_bring_a_deleted_project_back() {
+        use axum::body::Body;
+        use axum::http::{Request, StatusCode};
+        use tower::ServiceExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        state
+            .db
+            .call(|c| {
+                Ok(c.execute_batch(
+                    "INSERT INTO users (id, auth_provider_id, display_name) VALUES ('u1', 'p', 'U'); \
+                     INSERT INTO projects (id, name, owner_id) VALUES ('p1', 'P', 'u1');",
+                )?)
+            })
+            .await
+            .unwrap();
+        state.storage.write_file("p1", "a.typ", b"A").unwrap();
+        let app = crate::build_app(state.clone());
+        let jwt = crate::auth::jwt::sign_session(&state.config.jwt_secret, "u1", None, crate::auth::jwt::SESSION_TTL_SECS);
+
+        let guard = state.project_locks.lock("p1").await;
+        let mut waiting = tokio::task::JoinSet::new();
+        for (method, path, body) in [
+            ("PUT", "files/a.typ", r#"{"content":"B"}"#),
+            ("POST", "files", r#"{"path":"b.typ"}"#),
+            ("DELETE", "files/a.typ", ""),
+            ("PUT", "upload/c.typ", "C"),
+            ("POST", "move", r#"{"from":"a.typ","to":"d.typ"}"#),
+            ("POST", "duplicate", r#"{"from":"a.typ"}"#),
+        ] {
+            let req = Request::builder()
+                .method(method)
+                .uri(format!("/api/projects/p1/{path}"))
+                .header("cookie", format!("token={jwt}"))
+                .header("content-type", "application/json")
+                .body(Body::from(body))
+                .unwrap();
+            let app = app.clone();
+            waiting.spawn(async move { (method, path, app.oneshot(req).await.unwrap().status()) });
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(waiting.try_join_next().is_none(), "every request waits for the lock");
+        state.db.execute("DELETE FROM projects", []).await.unwrap();
+        state.storage.delete_project_dir("p1").unwrap();
+        drop(guard);
+        while let Some(done) = waiting.join_next().await {
+            let (method, path, status) = done.unwrap();
+            assert_eq!(status, StatusCode::NOT_FOUND, "{method} {path}");
+        }
+        assert!(!state.storage.project_dir("p1").unwrap().exists());
     }
 
     /// A `fmt` writer that collects its output.
