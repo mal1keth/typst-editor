@@ -114,6 +114,7 @@ Left out on purpose, to keep the converter small. The first group stays in the o
 - References to a line of a code listing.
 - Theorems with their own numbering scheme (`\thetheorem` set to letters) are numbered 1, 2, 3.
 - Formulas aligned over several columns can be wider than the page.
+- A caption with no figure around it (`\captionof`) gets one made for it. In a list inside a box, a quotation or a minipage it doesn't, and loses its number. In a list item that has a `\label` and starts with a picture, the figure is empty and the picture stands beside it.
 - A picture over 5 MB is not given to the browser's compiler. The compile stops with a message that names the pictures left out and the limit.
 - A picture file with the right header and damaged content stops the compile. Finding that out would need a decoder for each format.
 - The journal's look isn't copied: one template is used for all classes, with one or two columns as in the original.
