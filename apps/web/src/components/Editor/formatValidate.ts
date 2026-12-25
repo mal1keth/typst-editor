@@ -740,8 +740,7 @@ function sameSpan(a: EditSpan, b: EditSpan): boolean {
 }
 
 /** D-053(b): the start of the first content block that holds a syntax error, or null. */
-function brokenContentBlockStart(root: TNode): number | null {
-  const errors = collectErrors(root);
+function brokenContentBlockStart(root: TNode, errors: { from: number; to: number }[]): number | null {
   if (errors.length === 0) return null;
   let first: number | null = null;
   walk(root, (n) => {
@@ -758,14 +757,12 @@ interface ParsedEdit {
   beforeRoot: TNode;
   afterRoot: TNode;
   info: EditInfo;
-  /** brokenContentBlockStart of the whole `before`. */
-  broken: number | null;
   /** Where the region starts in the document; only offsets positions in reasons. */
   base: number;
 }
 
 /** The checks of D-041, D-044, D-048(c) and D-053. */
-function validateParsed({ before, after, beforeRoot, afterRoot, info, broken, base }: ParsedEdit): Validation {
+function validateParsed({ before, after, beforeRoot, afterRoot, info, base }: ParsedEdit): Validation {
   // (a) No new errors, and none inside an edit span.
   const errsBefore = collectErrors(beforeRoot);
   const errsAfter = collectErrors(afterRoot);
@@ -776,6 +773,7 @@ function validateParsed({ before, after, beforeRoot, afterRoot, info, broken, ba
   }
 
   // D-053(b): nothing inside, or after the start of, a content block with a syntax error (an unclosed `[`).
+  const broken = brokenContentBlockStart(beforeRoot, errsBefore);
   if (broken !== null && info.parts.some((p) => p.span.beforeTo > broken || p.span.beforeFrom >= broken)) {
     return fail("the edit is after an unclosed content block");
   }
@@ -869,9 +867,7 @@ function validateParsed({ before, after, beforeRoot, afterRoot, info, broken, ba
 
 /** The whole-document validator: parses all of `before` and `after`. */
 export function validateEditFull(before: string, after: string, info: EditInfo): Validation {
-  const beforeRoot = parseTypst(before);
-  const afterRoot = parseTypst(after);
-  return validateParsed({ before, after, beforeRoot, afterRoot, info, broken: brokenContentBlockStart(beforeRoot), base: 0 });
+  return validateParsed({ before, after, beforeRoot: parseTypst(before), afterRoot: parseTypst(after), info, base: 0 });
 }
 
 // ------------------------------------------------------------ slicing (D-055)
@@ -884,8 +880,8 @@ export function validateEditFull(before: string, after: string, info: EditInfo):
 interface WholeBefore {
   text: string;
   root: TNode;
-  /** D-053(b) on the whole text (undefined: not computed yet). */
-  broken?: number | null;
+  /** Whether the text has a syntax error (undefined: not looked yet). */
+  hasErrors?: boolean;
   /** Valid cut points: Parbreaks directly in the root Markup, ending at a line start. */
   cuts?: TNode[];
 }
@@ -901,16 +897,15 @@ export function parseBefore(text: string): TNode {
   return wholeBefore(text).root;
 }
 
-function brokenOf(w: WholeBefore): number | null {
-  if (w.broken === undefined) w.broken = brokenContentBlockStart(w.root);
-  return w.broken;
-}
-
 function cutsOf(w: WholeBefore): TNode[] {
   if (!w.cuts) {
     // A cut must leave the next block at column 0, so that indentation can't
     // join it to an item before the cut (and nothing after it is whitespace).
-    w.cuts = w.root.children.filter((n) => n.kind === "Parbreak" && n.from > 0 && n.to < w.text.length && w.text.charAt(n.to - 1) === "\n");
+    // Nor may a comment follow: an indented block after it joins the item before it.
+    w.cuts = w.root.children.filter(
+      (n, i, all) =>
+        n.kind === "Parbreak" && n.from > 0 && n.to < w.text.length && w.text.charAt(n.to - 1) === "\n" && !/Comment$/.test(all[i + 1]!.kind),
+    );
   }
   return w.cuts;
 }
@@ -966,15 +961,28 @@ function sameTop(whole: TNode[], slice: TNode[], d: number): boolean {
   );
 }
 
+/** Whether a `[` or `]` directly in the root Markup has no partner there. Typst pairs them across paragraphs. */
+function unpaired(root: TNode, text: string): boolean {
+  let open = 0;
+  for (const n of root.children) {
+    const c = text.slice(n.from, n.to);
+    if (c === "[") open++;
+    if (c === "]" && --open < 0) return true;
+  }
+  return open > 0;
+}
+
 /**
  * D-055: the region to parse, or null for the whole document. The region is
  * the top-level blocks the edit touches plus one on each side, cut at
  * Parbreaks directly in the root Markup of `before`. The cut Parbreaks are
  * part of the region, and the region of `after` must start and end with them
- * as root Parbreaks too; otherwise the edit reaches across a cut.
+ * as root Parbreaks too; otherwise the edit reaches across a cut. A document
+ * with a syntax error is parsed whole, and so is one whose region has an unpaired
+ * bracket: a `[` pairs with a `]` any number of blocks after it.
  */
 function planSlice(before: string, after: string, info: EditInfo, w: WholeBefore): ParsedEdit | null {
-  if (info.parts.length === 0) return null;
+  if (info.parts.length === 0 || (w.hasErrors ??= collectErrors(w.root).length > 0)) return null;
   const pos = positions(info);
   const lo = Math.min(...pos.before);
   const hi = Math.max(...pos.before);
@@ -995,11 +1003,11 @@ function planSlice(before: string, after: string, info: EditInfo, w: WholeBefore
   const top = w.root.children.filter((n) => n.from >= from && n.to <= to);
   if (!sameTop(top, beforeRoot.children, from)) return null;
   const afterRoot = parseTypst(aText);
+  if (unpaired(beforeRoot, bText) || unpaired(afterRoot, aText)) return null;
   const first = afterRoot.children[0];
   const last = afterRoot.children.at(-1);
   if (l && !(first?.kind === "Parbreak" && first.from === 0 && first.to === l.to - l.from)) return null;
   if (r && !(last?.kind === "Parbreak" && last.from === aText.length - (r.to - r.from))) return null;
-  const broken = brokenOf(w);
   const shift = (pos: number) => pos - from;
   return {
     before: bText,
@@ -1007,7 +1015,6 @@ function planSlice(before: string, after: string, info: EditInfo, w: WholeBefore
     beforeRoot,
     afterRoot,
     info: { parts: info.parts.map((p) => mapPart(p, shift, shift)) },
-    broken: broken === null ? null : broken - from,
     base: from,
   };
 }
@@ -1023,6 +1030,6 @@ export function validateEdit(before: string, after: string, info: EditInfo): Val
   const w = wholeBefore(before);
   const slice = planSlice(before, after, info, w);
   return validateParsed(
-    slice ?? { before, after, beforeRoot: w.root, afterRoot: parseTypst(after), info, broken: brokenOf(w), base: 0 },
+    slice ?? { before, after, beforeRoot: w.root, afterRoot: parseTypst(after), info, base: 0 },
   );
 }
