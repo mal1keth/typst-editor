@@ -551,6 +551,7 @@ impl Writer<'_> {
 
     /// Display formulas. Lines that references tell apart are written as separate formulas.
     fn display(&mut self, eqs: &[Eq]) -> String {
+        self.now.uses.insert("formulas");
         let first = self.first.clone();
         let is_ref = |e: &Eq| e.target.is_some_and(|t| first.referenced.contains(&t));
         let own = |e: &Eq| e.before.is_some() || e.tag.is_some();

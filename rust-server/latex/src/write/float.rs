@@ -77,13 +77,13 @@ impl Writer<'_> {
         caption: Option<&[Inl]>,
         target: usize,
         wide: bool,
-        at: At,
+        floats: bool,
     ) -> String {
         let inner = self.arrange(body);
         let l = self.label(target);
         // A reference to a part needs the figure around it.
-        if caption.is_none() && l.is_empty() && !body.iter().any(|b| self.has_named_part(b)) {
-            // Nothing to number.
+        let numbered = caption.is_some() || !l.is_empty() || body.iter().any(|b| self.has_named_part(b));
+        if !numbered && !wide {
             return if inner.starts_with('[') { format!("#align(center){inner}") } else { format!("#align(center, {inner})") };
         }
         let kind = match kind {
@@ -96,11 +96,15 @@ impl Writer<'_> {
             FloatKind::Listing => "kind: \"listing\",\nsupplement: [Listing]",
         };
         let mut a = vec![kind.to_owned()];
-        if at.top {
+        if !numbered {
+            a.push("numbering: none".into());
+        }
+        if floats || wide {
+            self.now.uses.insert("floats");
             a.push("placement: auto".into());
-            if wide && self.doc.class.two_columns {
-                a.push("scope: \"parent\"".into());
-            }
+        }
+        if wide {
+            a.push("scope: \"parent\"".into());
         }
         a.push(inner);
         if let Some(c) = caption {

@@ -25,8 +25,9 @@
   restart: (figure.where(kind: image), figure.where(kind: table)),
   body,
 ) = {
+  let margin = if columns == 1 { (x: 1.1in, y: 1in) } else { (x: 0.75in, y: 1in) }
   set document(title: title)
-  set page(paper: paper, columns: columns, numbering: "1", margin: if columns == 1 { (x: 1.1in, y: 1in) } else { (x: 0.75in, y: 1in) })
+  set page(paper: paper, columns: columns, numbering: "1", margin: margin)
   set text(font: "New Computer Modern", size: size)
   set par(justify: true, first-line-indent: 1.2em, spacing: 0.65em)
   set enum(full: true, numbering: (..n) => {

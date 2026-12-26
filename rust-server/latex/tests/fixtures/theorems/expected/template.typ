@@ -25,8 +25,9 @@
   restart: (figure.where(kind: "theorem"),),
   body,
 ) = {
+  let margin = if columns == 1 { (x: 1.1in, y: 1in) } else { (x: 0.75in, y: 1in) }
   set document(title: title)
-  set page(paper: paper, columns: columns, numbering: "1", margin: if columns == 1 { (x: 1.1in, y: 1in) } else { (x: 0.75in, y: 1in) })
+  set page(paper: paper, columns: columns, numbering: "1", margin: margin)
   set text(font: "New Computer Modern", size: size)
   set par(justify: true, first-line-indent: 1.2em, spacing: 0.65em)
   set enum(full: true, numbering: (..n) => {
@@ -47,6 +48,31 @@
   show figure: set block(breakable: true, above: 1.5em, below: 1.5em)
   show figure.where(kind: table): set figure.caption(position: top)
   show figure.caption: set text(size: 0.9em)
+  // Typst draws a float that is taller than the page over itself. So its text gets a little smaller,
+  // or its pictures do. If that isn't enough, it breaks over pages: where it is written when it is as
+  // wide as a column, else on pages of its own.
+  show figure: it => {
+    if it.placement == none { return it }
+    let parts = if it.kind == table { (it.caption, it.body) } else { (it.body, it.caption) }
+    let whole = parts.join(v(it.gap, weak: true))
+    let shown((size, share)) = pad(x: (100% - share) / 2, align(center, text(size: size, whole)))
+    let smaller = (0.95em, 0.9em, 0.85em, 0.8em, 0.75em).map(size => (size, 100%))
+    let narrower = if it.kind == table { () } else { (90%, 80%, 70%, 60%, 50%, 40%, 30%, 20%).map(share => (1em, share)) }
+    context {
+      let height = page.height - 2 * margin.y - 2em.to-absolute()
+      let in-column = columns == 2 and it.scope == "column"
+      let width = (page.width - 2 * margin.x) * if in-column { 0.48 } else { 1 }
+      let need(look) = measure(width: width, shown(look)).height
+      let full = need((1em, 100%))
+      let looks = if full <= height { ((1em, 100%),) } else if full < 2 * height { smaller + narrower } else { narrower }
+      let look = looks.find(look => need(look) <= height)
+      if look == none { return if columns == 2 and not in-column { page(columns: 1, whole) } else { block(width: 100%, align(center, whole)) } }
+      // Typst checks whether a float fits below a title or a wide figure only in the first column.
+      // So a high one is a block, which moves on to the next column when it has a height.
+      if in-column and need(look) > 0.4 * height { return block(height: need(look), breakable: false, shown(look)) }
+      if look == (1em, 100%) { it } else { place(it.placement, scope: it.scope, float: true, shown(look)) }
+    }
+  }
   set heading(numbering: section-numbering)
   show heading.where(level: 1): it => {
     for what in restart { counter(what).update(0) }
@@ -117,7 +143,11 @@
   },
 )
 
-#let proof(title: [Proof], body) = block(width: 100%, [_#title._#h(0.5em)#body#h(1fr)$square.stroked$])
+// It is no block, so that figures in it can float.
+#let proof(title: [Proof], body) = {
+  let gap = block(above: 0.65em, below: 0em)
+  gap + [_#title._#h(0.5em)#body#h(1fr)$square.stroked$] + gap
+}
 
 // An algorithm written as a nested list; its lines are numbered through.
 #let steps(body) = {

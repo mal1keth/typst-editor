@@ -5,7 +5,7 @@ usage: python3 -I run.py <corpus dir> <ids.tsv> <dev|held> <convert binary> [id 
 
 Needs `typst` 0.14.2 and `pdftotext` on PATH. Writes <corpus>/out/<half>/<id>/ and results.tsv there.
 """
-import collections, json, os, re, shutil, signal, statistics, subprocess, sys, time
+import collections, html, json, os, re, shutil, signal, statistics, subprocess, sys, time
 
 import importlib.util
 
@@ -102,12 +102,32 @@ def pages(pdf):
     return int(m[1]) if m else 0
 
 
+def misplaced(pdf):
+    """How many words stand on another one, by more than half of the lower one's height, and how many off
+    the page. Indices above each other count too, so only words of three letters are looked at."""
+    r = subprocess.run(["pdftotext", "-bbox-layout", str(pdf), "-"], capture_output=True, timeout=120)
+    over = off = 0
+    for page in r.stdout.decode("utf-8", "replace").split("<page ")[1:]:
+        width, height = map(float, re.match(r'width="([\d.]+)" height="([\d.]+)"', page).groups())
+        words = re.findall(r'<word xMin="(\S+)" yMin="(\S+)" xMax="(\S+)" yMax="(\S+)">(.*?)</word>', page)
+        boxes = sorted([float(y), float(x), float(y2), float(x2)] for x, y, x2, y2, w in words if WORD.search(html.unescape(w)))
+        off += sum(x < -1 or y < -1 or x2 > width + 1 or y2 > height + 1 for y, x, y2, x2 in boxes)
+        for i, (y, x, y2, x2) in enumerate(boxes):
+            for v, u, v2, u2 in boxes[i + 1 :]:
+                if v >= y2:
+                    break
+                if min(y2, v2) - v > min(y2 - y, v2 - v) / 2 and min(x2, u2) - max(x, u) > 1:
+                    over += 1
+                    break
+    return over, off
+
+
 def one(corpus, half, pid, tool):
     src = corpus / "src" / pid
     out = corpus / "out" / half / pid
     shutil.rmtree(out, ignore_errors=True)
     out.mkdir(parents=True)
-    r = {"id": pid, "converts": 0, "compiles": 0, "ms": 0, "errors": 0, "words": 0, "kept": 0.0, "refs": 0, "cites": 0, "marked": 0, "pages": 0}
+    r = {"id": pid, "converts": 0, "compiles": 0, "ms": 0, "errors": 0, "words": 0, "kept": 0.0, "refs": 0, "cites": 0, "marked": 0, "pages": 0, "over": 0, "off": 0}
     t = time.monotonic()
     try:
         p = subprocess.run([tool, str(src), str(out)], capture_output=True, text=True, timeout=120)
@@ -136,6 +156,7 @@ def one(corpus, half, pid, tool):
     if r["errors"] == 0 and pdf.exists():
         r["compiles"] = 1
         r["pages"] = pages(pdf)
+        r["over"], r["off"] = misplaced(pdf)
         # Words are counted in a copy without hyphenation, which would break them.
         flat = file.with_name("words.typ")
         flat.write_text(main.replace("\n\n", "\n#set text(hyphenate: false)\n\n", 1))
@@ -173,11 +194,11 @@ def main():
         r = one(corpus, half, pid, tool)
         r["cat"] = cat
         results.append(r)
-        print(f"{pid:14} {cat:20} conv {r['converts']} comp {r['compiles']} err {r['errors']:3} {r['ms']:6} ms  kept {r['kept']:.3f} of {r['words']:6}  refs {r['refs']:3} cites {r['cites']:3} marked {r['marked']:3} pages {r['pages']:3}  {r.get('why', '')[:90]}", flush=True)
+        print(f"{pid:14} {cat:20} conv {r['converts']} comp {r['compiles']} err {r['errors']:3} {r['ms']:6} ms  kept {r['kept']:.3f} of {r['words']:6}  refs {r['refs']:3} cites {r['cites']:3} marked {r['marked']:3} pages {r['pages']:3} over {r['over']:3} off {r['off']:3}  {r.get('why', '')[:90]}", flush=True)
     if not results:
         return
     if not only:
-        keys = ["id", "cat", "converts", "compiles", "errors", "ms", "words", "kept", "refs", "cites", "marked", "pages"]
+        keys = ["id", "cat", "converts", "compiles", "errors", "ms", "words", "kept", "refs", "cites", "marked", "pages", "over", "off"]
         lines = ["\t".join(keys)] + ["\t".join(f"{r[k]:.4f}" if k == "kept" else str(r[k]) for k in keys) for r in results]
         (corpus / "out" / half / "results.tsv").write_text("\n".join(lines) + "\n")
     n = len(results)
@@ -187,6 +208,7 @@ def main():
         k = sorted(r["kept"] for r in good)
         print(f"text kept: median {statistics.median(k):.3f}, lowest {k[0]:.3f}, 10th percentile {k[len(k) // 10]:.3f}")
         print(f"unresolved references {sum(r['refs'] for r in good)}, citations {sum(r['cites'] for r in good)}, marked leftovers {sum(r['marked'] for r in good)} in {sum(r['marked'] > 0 for r in good)} papers")
+        print(f"words over others {sum(r['over'] for r in good)} in {sum(r['over'] > 0 for r in good)} papers, off the page {sum(r['off'] for r in good)} in {sum(r['off'] > 0 for r in good)}")
     ms = sorted(r["ms"] for r in results)
     print(f"time: median {statistics.median(ms):.0f} ms, longest {ms[-1]} ms")
 

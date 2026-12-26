@@ -185,12 +185,13 @@ impl Parser<'_> {
             let labels: Vec<String> =
                 items.iter().map(|i| i.label.as_deref().map(plain_text).unwrap_or_default().trim().to_owned()).collect();
             let patterns = ["(1)", "1.", "1)", "(i)", "(a)", "i)", "a)", "(A)", "(I)", "a.", "i.", "[1]"];
-            patterns.into_iter().find(|p| labels.len() > 1 && labels.iter().enumerate().all(|(k, l)| *l == number_text(p, k + 1)))
+            let numbers = |p: &str, from: usize| labels.iter().enumerate().all(|(k, l)| *l == number_text(p, from + k));
+            (1..=26).find_map(|from| Some((patterns.into_iter().find(|p| numbers(p, from))?, from)))
         } else {
             None
         };
-        let kind = if let Some(p) = by_hand {
-            ListKind::Numbers(Some(p.to_owned()).filter(|p| p != "1."), 1)
+        let kind = if let Some((p, from)) = by_hand {
+            ListKind::Numbers(Some(p.to_owned()).filter(|p| p != "1."), from)
         } else if any_label || base.contains("desc") {
             ListKind::Terms
         } else if numbered {
