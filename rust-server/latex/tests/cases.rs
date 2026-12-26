@@ -598,6 +598,14 @@ fn figures_over_both_columns() {
     let (a, b) = (figure("a"), figure("b\\caption{B}"));
     let (wide_a, wide_b) = (wide("[a]"), wide("[b],\n  caption: [B]"));
     assert_eq!(run(&format!("{a}{b}")), format!("{wide_a}\n\n{wide_b}"));
+    // Typst would put one that floats below the wide one, where there may be no room.
+    let next = figure("c\\caption{C}").replace('*', "");
+    let stays = "#figure(\n  kind: image,\n  [c],\n  caption: [C],\n)";
+    let floats = stays.replace("  [c]", "  placement: auto,\n  [c]");
+    assert_eq!(
+        run(&format!("{b}\\newpage{next}x{next}")),
+        format!("{wide_b}\n\n#colbreak(weak: true)\n\n{stays}\n\nx\n\n{floats}")
+    );
     // Out of the list, which is as wide as its column.
     let list = format!("\\begin{{itemize}}\\item x {a}\\item y {b}\\end{{itemize}}");
     assert_eq!(run(&format!("{list} z")), format!("- x\n- y\n\n{wide_a}\n\n{wide_b}\n\nz"));

@@ -456,11 +456,17 @@ impl<'a> Writer<'a> {
     fn blocks(&mut self, v: &[Blk], at: At) -> String {
         let mut out: Vec<String> = Vec::new();
         let mut last = None;
+        let mut after_wide = false;
         for b in v {
             if !self.check(1) {
                 break;
             }
-            let mut s = self.block(b, at);
+            // Right after a figure over both columns, Typst puts another below it in the second column,
+            // whether it fits there or not. So that one doesn't float.
+            let float = if let Blk::Float { wide, .. } = b { Some(*wide && self.doc.class.two_columns) } else { None };
+            let mut s = self.block(b, At { top: at.top && !(after_wide && float == Some(false)), ..at });
+            let between = float.is_some() || matches!(b, Blk::PageEnd(_)) || s.trim().is_empty();
+            after_wide = float == Some(true) || after_wide && between;
             self.check(s.len());
             if !s.trim().is_empty() {
                 // Two lists in a row would become one.
