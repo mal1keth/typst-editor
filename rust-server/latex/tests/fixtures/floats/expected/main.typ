@@ -74,3 +74,31 @@ See @tab:a.
   [a], [b],
   [c], [d, with more words in it],
 ))
+
+#figure(
+  kind: image,
+  numbering: none,
+  placement: auto,
+  scope: "parent",
+  [
+    #block(width: 100%, stroke: 0.5pt, inset: 8pt)[
+      #set align(start)
+      The first half of a box, without a caption.
+    ]
+  ],
+)
+
+- A figure in a list.
+
+#figure(
+  kind: image,
+  placement: auto,
+  scope: "parent",
+  [
+    #block(width: 100%, stroke: 0.5pt, inset: 8pt)[
+      #set align(start)
+      The second half.
+    ]
+  ],
+  caption: [A box in two halves.],
+)

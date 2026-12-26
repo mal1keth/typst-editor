@@ -25,8 +25,9 @@
   restart: (math.equation,),
   body,
 ) = {
+  let margin = if columns == 1 { (x: 1.1in, y: 1in) } else { (x: 0.75in, y: 1in) }
   set document(title: title)
-  set page(paper: paper, columns: columns, numbering: "1", margin: if columns == 1 { (x: 1.1in, y: 1in) } else { (x: 0.75in, y: 1in) })
+  set page(paper: paper, columns: columns, numbering: "1", margin: margin)
   set text(font: "New Computer Modern", size: size)
   set par(justify: true, first-line-indent: 1.2em, spacing: 0.65em)
   set enum(full: true, numbering: (..n) => {
@@ -47,6 +48,11 @@
   show figure: set block(breakable: true, above: 1.5em, below: 1.5em)
   show figure.where(kind: table): set figure.caption(position: top)
   show figure.caption: set text(size: 0.9em)
+  // A formula wider than its column gets smaller.
+  show math.equation.where(block: true): it => layout(space => {
+    let width = measure(it).width
+    if width <= space.width { it } else { text(size: 1em * (space.width / width), it) }
+  })
   set heading(numbering: section-numbering)
   // An equation is numbered when it has a label.
   set math.equation(numbering: if math.equation in restart { equation-number } else { "(1)" })

@@ -15,8 +15,9 @@
   size: 10pt,
   body,
 ) = {
+  let margin = if columns == 1 { (x: 1.1in, y: 1in) } else { (x: 0.75in, y: 1in) }
   set document(title: title)
-  set page(paper: paper, columns: columns, numbering: "1", margin: if columns == 1 { (x: 1.1in, y: 1in) } else { (x: 0.75in, y: 1in) })
+  set page(paper: paper, columns: columns, numbering: "1", margin: margin)
   set text(font: "New Computer Modern", size: size)
   set par(justify: true, first-line-indent: 1.2em, spacing: 0.65em)
   set enum(full: true, numbering: (..n) => {
@@ -78,9 +79,10 @@
 #let unconverted(source) = {
   let source = if type(source) == str { source } else { source.text }
   let lines = source.split("\n")
-  let shown = lines.slice(0, calc.min(lines.len(), 12)).join("\n")
+  // A long path can break after `/` and `_`.
+  let shown = lines.slice(0, calc.min(lines.len(), 12)).join("\n").replace(regex("[/_]"), m => m.text + sym.zws)
   if lines.len() == 1 and source.len() < 80 {
-    return highlight(fill: rgb("#fde2b3"), text(font: "DejaVu Sans Mono", size: 0.8em, fill: rgb("#7a3e00"), source))
+    return highlight(fill: rgb("#fde2b3"), text(font: "DejaVu Sans Mono", size: 0.8em, fill: rgb("#7a3e00"), shown))
   }
   block(width: 100%, fill: rgb("#fff4e0"), stroke: 0.5pt + rgb("#d98200"), inset: 8pt, breakable: true, {
     set align(start)

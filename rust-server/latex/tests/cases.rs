@@ -289,6 +289,18 @@ x
 ]"#,
         ),
         (
+            r#"\begin{description}\item[A:] \leavevmode\par \begin{enumerate}\item[1)] x\end{enumerate}\item[B:] \begin{enumerate}\item[2)] y\item[3)] z\end{enumerate}\end{description}"#,
+            r#"/ A: #[
+    #set enum(numbering: "1)", full: false)
+    + x
+  ]
+/ B: #[
+    #set enum(numbering: "1)", full: false, start: 2)
+    + y
+    + z
+  ]"#,
+        ),
+        (
             r#"\begin{enumerate}[start=99999999999]\item a\end{enumerate}"#,
             r#"#[
   #set enum(start: 9999)
@@ -393,6 +405,31 @@ x
 )"#,
         ),
     ]);
+}
+
+/// `figure*` is as wide as the page, with a caption or without, and wherever it stands.
+#[test]
+fn figures_over_both_columns() {
+    let start = "\\documentclass[twocolumn]{article}\\begin{document}";
+    let run = |body: &str| {
+        let c = convert(vec![("main.tex".into(), format!("{start}{body}\\end{{document}}").into())], Limits::default()).unwrap();
+        file(&c, "main.typ").split_once(")\n\n").unwrap().1.trim().to_owned()
+    };
+    let figure = |text: &str| format!("\\begin{{figure*}}{text}\\end{{figure*}}");
+    let wide = |name: &str| {
+        let numbering = if name.contains("caption") { "" } else { "  numbering: none,\n" };
+        format!("#figure(\n  kind: image,\n{numbering}  placement: auto,\n  scope: \"parent\",\n  {name},\n)")
+    };
+    let (a, b) = (figure("a"), figure("b\\caption{B}"));
+    let (wide_a, wide_b) = (wide("[a]"), wide("[b],\n  caption: [B]"));
+    assert_eq!(run(&format!("{a}{b}")), format!("{wide_a}\n\n{wide_b}"));
+    // Out of the list, which is as wide as its column.
+    let list = format!("\\begin{{itemize}}\\item x {a}\\item y {b}\\end{{itemize}}");
+    assert_eq!(run(&format!("{list} z")), format!("- x\n- y\n\n{wide_a}\n\n{wide_b}\n\nz"));
+    let indented = wide_a.replace('\n', "\n  ");
+    assert_eq!(run(&format!("\\begin{{proof}}x {a} y\\end{{proof}}")), format!("#proof[\n  x\n\n  {indented}\n\n  y\n]"));
+    // One column: where it stands.
+    assert_eq!(text(&self::run(&a, &[])), "#align(center)[a]");
 }
 
 /// Two pictures side by side keep a caption and a number each.

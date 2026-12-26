@@ -57,6 +57,8 @@ struct Pass {
     names: HashSet<String>,
     all_names: HashSet<String>,
     notes: Vec<(&'static str, String, Pos)>,
+    /// Figures over both columns that wait for the end of the list or box they are in.
+    wide: Vec<String>,
     /// Equations that got a label here, by the file they are in.
     unnamed: (String, usize),
     /// The files that another document has with another text.
@@ -456,16 +458,18 @@ impl<'a> Writer<'a> {
             }
             let mut s = self.block(b, at);
             self.check(s.len());
-            if s.trim().is_empty() {
-                continue;
+            if !s.trim().is_empty() {
+                // Two lists in a row would become one.
+                let list = list_at(Some(b), false);
+                if list.is_some() && list == last && !s.starts_with("#[") {
+                    s = format!("#[\n{}\n]", indent(&s, 2));
+                }
+                last = list_at(Some(b), true);
+                out.push(s);
             }
-            // Two lists in a row would become one.
-            let list = list_at(Some(b), false);
-            if list.is_some() && list == last && !s.starts_with("#[") {
-                s = format!("#[\n{}\n]", indent(&s, 2));
+            if at.top {
+                out.append(&mut self.now.wide);
             }
-            last = list_at(Some(b), true);
-            out.push(s);
         }
         out.join("\n\n")
     }
@@ -515,7 +519,13 @@ impl<'a> Writer<'a> {
             }
             Blk::List { kind, items } => self.list(kind, items, at),
             Blk::Float { kind, body, caption, target, wide, here } => {
-                self.float(*kind, body, caption.as_deref(), *target, *wide, At { top: at.top && !here, ..at })
+                let wide = *wide && doc.class.two_columns;
+                let s = self.float(*kind, body, caption.as_deref(), *target, wide, at.top && !here);
+                if wide && !at.top {
+                    self.now.wide.push(s);
+                    return String::new();
+                }
+                s
             }
             Blk::Caption { text, .. } => {
                 self.now.notes.push(("changed", format!("A caption lost its number: {}", plain_text(text)), Pos::NONE));
@@ -570,7 +580,7 @@ impl<'a> Writer<'a> {
             }
             Blk::Proof { title, body } => {
                 self.now.uses.insert("proof");
-                format!("#proof{}{}", self.title(title.as_ref()), self.content(body, at))
+                format!("#proof{}{}", self.title(title.as_ref()), brackets(&self.blocks(body, at)))
             }
             Blk::Aligned(how, v) => {
                 // A formula or a figure is centered already.

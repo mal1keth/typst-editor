@@ -51,6 +51,9 @@ Choices:
 - **An equation is numbered when it has a label.** Typst numbers all display equations or none; a rule in the template ties the number to the label. Numbered LaTeX equations with no label get one.
 - **`align` gets one number per block**, since Typst has no per-line numbers. If the text refers to several lines, the block is split after each of them so that every reference has its own number.
 - **"Figure~\ref{x}" becomes `@x`** and "Fig.~\ref{x}" becomes `@x[Fig.]`, so the word and number stay together.
+- **A figure taller than the page gets smaller text, down to three quarters, or smaller pictures.** Typst never breaks a floating figure: it draws what doesn't fit over the rest. If that isn't enough, the figure stands where it is written and breaks over columns and pages. The template measures this, so it holds after an edit too. In two columns, a figure higher than 60% of a column doesn't float either, because Typst doesn't check whether it fits below a title or a wide figure.
+- **`figure*` is as wide as the page**, with a caption or without. In a list or a box Typst can't do that, so the figure comes after the list or box.
+- **A formula wider than its column is made smaller**, and its number with it. TeX lets it run over the margin.
 - **`.tex` line breaks are kept** inside paragraphs. TeX comments are left out.
 
 ### What can't be converted
@@ -119,7 +122,7 @@ Left out on purpose, to keep the converter small. The first group stays in the o
 - `tikzpicture`, `picture` and other drawings; EPS images; a few commands that only one test paper used.
 - References to a line of a code listing.
 - Theorems with their own numbering scheme (`\thetheorem` set to letters) are numbered 1, 2, 3.
-- Formulas aligned over several columns can be wider than the page.
+- Tables and rows of boxes can be wider than the page.
 - A caption with no figure around it (`\captionof`) gets one made for it. In a list inside a box, a quotation or a minipage it doesn't, and loses its number. In a list item that has a `\label` and starts with a picture, the figure is empty and the picture stands beside it.
 - A picture over 5 MB is not given to the browser's compiler. The compile stops with a message that names the pictures left out and the limit.
 - A picture file with the right header and damaged content stops the compile. Finding that out would need a decoder for each format.

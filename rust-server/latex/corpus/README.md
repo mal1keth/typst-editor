@@ -39,6 +39,8 @@ no TeX.
   a perfect conversion scores about 0.98 to 1.
 - **refs**, **cites**: references and citations that point to nothing. Some are broken in the paper too.
 - **marked**: pieces left in the output as `#unconverted(...)`.
+- **over**, **off**: words of three letters or more that stand on another word, and that are off the
+  page. Pictures aren't looked at.
 - **ms**: time for the conversion alone.
 
 CI doesn't use any of this. It runs the fixtures in `tests/fixtures`, which were written for it.
