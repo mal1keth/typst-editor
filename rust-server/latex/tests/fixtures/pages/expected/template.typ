@@ -74,8 +74,8 @@
       if look == none { return if columns == 2 and not in-column { page(columns: 1, whole) } else { block(width: 100%, align(center, whole)) } }
       // Typst checks whether a float fits below a title or a wide figure only in the first column.
       // So a high one is a block, which moves on to the next column when it has a height.
-      // One that leaves only a few lines below it has the page for itself.
-      if not in-column and need(look) > 0.85 * height {
+      // One that leaves only a few lines below it has the page for itself, unless a footnote needs them.
+      if not in-column and need(look) > 0.85 * height and not repr(whole).contains("footnote(") {
         return place(it.placement, scope: it.scope, float: true, block(height: height + 2em.to-absolute(), align(horizon, shown(look))))
       }
       if in-column and need(look) > 0.4 * height { return block(height: need(look), breakable: false, shown(look)) }
@@ -88,14 +88,14 @@
     if width <= space.width { it } else { text(size: 1em * (space.width / width), it) }
   })
   // A line whose formula has high or deep indices gets the space that keeps them off its neighbours,
-  // from an empty box after the formula. 0.3em of it is there already.
+  // from an empty box after the formula. 0.2em of it is there already.
   show math.equation.where(block: false): it => it + context {
     let beyond(baseline) = {
       let line = measure({ set par(leading: 0pt); it + box(height: 20em, baseline: baseline) })
-      calc.max(0pt, line.height - 20.3em.to-absolute())
+      calc.max(0pt, line.height - 20.2em.to-absolute())
     }
     let (above, below) = (beyond(20em), beyond(0em))
-    if above > 0.7em.to-absolute() or below > 0pt { sym.wj + box(height: above + below, baseline: below) }
+    if above > 0.8em.to-absolute() or below > 0.3em.to-absolute() { sym.wj + box(height: above + below, baseline: below) }
   }
   set heading(numbering: section-numbering)
   // An equation is numbered when it has a label.

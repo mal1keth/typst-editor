@@ -62,8 +62,8 @@
       if look == none { return if columns == 2 and not in-column { page(columns: 1, whole) } else { block(width: 100%, align(center, whole)) } }
       // Typst checks whether a float fits below a title or a wide figure only in the first column.
       // So a high one is a block, which moves on to the next column when it has a height.
-      // One that leaves only a few lines below it has the page for itself.
-      if not in-column and need(look) > 0.85 * height {
+      // One that leaves only a few lines below it has the page for itself, unless a footnote needs them.
+      if not in-column and need(look) > 0.85 * height and not repr(whole).contains("footnote(") {
         return place(it.placement, scope: it.scope, float: true, block(height: height + 2em.to-absolute(), align(horizon, shown(look))))
       }
       if in-column and need(look) > 0.4 * height { return block(height: need(look), breakable: false, shown(look)) }

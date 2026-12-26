@@ -592,7 +592,7 @@ impl<'a> Writer<'a> {
             }
             Blk::Aligned(how, v) => {
                 // A formula or a figure is centered already.
-                let own = v.iter().all(|b| matches!(b, Blk::Table(_) | Blk::Float { .. }))
+                let own = v.iter().all(|b| matches!(b, Blk::Table(_) | Blk::Float { .. } | Blk::PageEnd(_)))
                     || v.iter()
                         .all(|b| matches!(b, Blk::Par(v) if v.iter().all(|i| matches!(i, Inl::Display(_) | Inl::Space(_)))));
                 if own && *how == "center" {

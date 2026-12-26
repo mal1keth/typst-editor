@@ -334,6 +334,7 @@ impl Parser<'_> {
                 f.blocks.clear();
                 f.in_line.clear();
                 f.files.clear();
+                f.page_end = None;
                 self.silent = self.x.r.opened.clone();
                 self.x.report.found.iter_mut().filter(|n| n.kind == "unconverted").for_each(|n| n.kind = "preamble");
                 let v = self.flow(End::File);
@@ -518,13 +519,15 @@ impl Parser<'_> {
                 let mut body = self.flow(End::Env);
                 self.cur = was;
                 self.x.close_group();
-                // The end mark comes with the proof.
+                // The end mark comes with the proof, and stands before a break.
+                let page_end = body.pop_if(|b| matches!(b, Blk::PageEnd(_)));
                 if let Some(Blk::Par(v)) = body.last_mut() {
                     let text = tidy(std::mem::take(v));
                     let own = matches!(&text[..], [.., Inl::Fill, Inl::Math(m)] if m.starts_with("square"));
                     *v = text[..text.len() - if own { 2 } else { 0 }].to_vec();
                 }
                 f.block(Blk::Proof { title, body });
+                f.blocks.extend(page_end);
             }
             "appendix" | "appendices" => {
                 f.block(Blk::Appendix);

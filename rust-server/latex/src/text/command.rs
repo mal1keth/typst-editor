@@ -807,20 +807,31 @@ impl Parser<'_> {
         }
         if let Some(spec) = names::skipped(n) {
             // `\pagebreak[2]` is only a hint.
-            let hint = n == "pagebreak" && self.x.opt().is_some();
+            let hint = n == "pagebreak" && self.x.opt().is_some_and(|how| plain(&how) != "4");
             if let Some(end) = names::get("page-end", n).filter(|_| !hint && !self.in_float) {
+                // Many of them take far more memory than their tokens.
+                self.x.count(20);
                 f.settle();
                 f.page_end = Some((f.line.len(), end == "page"));
             }
             // What ends a paragraph in LaTeX ends it here.
             let apart = names::is("apart", n);
             if names::is("paragraph-end", n) || apart && f.line.iter().all(|i| matches!(i, Inl::Space(_))) {
-                self.x.count(20);
                 f.par();
-            } else if apart {
-                f.space(false);
             }
             self.read(spec);
+            let word = |t: &Token| matches!(t.tok, Tok::Ch(c, _) if c.is_alphanumeric()) || t.cat() == Some(Cat::Math);
+            if let Some(t) = apart.then(|| self.x.raw()).flatten() {
+                if word(&t) {
+                    f.space(false);
+                }
+                self.x.r.push(t);
+            }
+            // The title comes before all text here, and so before a break in front of it.
+            if n == "maketitle" && f.blocks.iter().all(|b| matches!(b, Blk::PageEnd(_))) {
+                f.blocks.clear();
+                f.files.iter_mut().for_each(|file| file.0 = 0);
+            }
             self.nothing_left(f);
             return;
         }

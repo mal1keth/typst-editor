@@ -512,7 +512,15 @@ fn ends_of_pages() {
         ("\\pagebreak a\\pagebreak[2]\n\nb", &format!("{end}\n\na\n\nb")),
         ("a\\vfill b\\vskip 2mm c\\hrule d", "a\n\nb\n\nc\n\nd"),
         ("a\\bigskip b \\smallskip c\\vspace{2mm}d", "a b c d"),
+        ("a\\vspace{2mm}, b\\bigskip\\footnote{c}", "a, b#footnote[c]"),
+        ("a\n\n\\pagebreak[4] b", &format!("a\n\n{end}\n\nb")),
+        // Not between the title and the text, or the text and its end mark.
+        ("\\clearpage\\maketitle a", "a"),
+        ("\\begin{proof}a \\qed\\clearpage\\end{proof}", &format!("#proof[a]\n\n{end}")),
     ]);
+    let early = "\\documentclass{own}Printed $x$ \\textbf{b} \\pagebreak\\begin{document}a\\end{document}";
+    let c = convert(vec![("main.tex".into(), early.into())], Limits::default()).unwrap();
+    assert!(!file(&c, "main.typ").contains("break"));
     let two = "\\documentclass[twocolumn]{article}\\begin{document}a\\newpage b\\clearpage c\\end{document}";
     let c = convert(vec![("main.tex".into(), two.into())], Limits::default()).unwrap();
     assert!(file(&c, "main.typ").ends_with(&format!("a\n\n#colbreak(weak: true)\n\nb\n\n{end}\n\nc\n")));

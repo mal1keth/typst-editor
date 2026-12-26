@@ -177,7 +177,7 @@ impl Flow {
         let (before, after): (Vec<_>, Vec<_>) =
             self.in_line.drain(..).filter(|m| m.0 <= first || m.0 >= last).partition(|m| m.0 <= first);
         self.files.extend(before.into_iter().map(|m| (self.blocks.len(), m.1, m.2)));
-        let page_end = self.page_end.take().filter(|(from, _)| line[*from..].iter().all(blank));
+        let page_end = self.page_end.take().filter(|(from, _)| line.iter().skip(*from).all(blank));
         let v = sized(tidy(line));
         if !v.is_empty() {
             self.blocks.push(Blk::Par(v));
