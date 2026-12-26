@@ -1,7 +1,7 @@
 //! Running text: escaping, styles, references, citations and formulas.
 
 use super::{indent, path, string, At, Writer};
-use crate::math::Eq;
+use crate::math::{breakable, Eq};
 use crate::names;
 use crate::text::{only_space, plain_text, Blk, FloatKind, Image, Inl, RefKind, Style, TargetKind};
 use crate::token::Pos;
@@ -204,7 +204,13 @@ impl Writer<'_> {
                     if m.contains('^') && m.contains('_') {
                         self.now.uses.insert("stacked");
                     }
-                    let m = self.fill(m);
+                    // In em. A list or a box has less room than its column.
+                    let room = 0.7 * 72.0 * doc.class.page.column(doc.class.two_columns) / doc.class.size.unwrap_or(10.0);
+                    let m = breakable(m.trim(), room, |name| {
+                        // `math.op("Tr")`
+                        Some(doc.operators.get(name)?.split('"').nth(1)?.chars().count())
+                    });
+                    let m = self.fill(&m);
                     let m = m.trim();
                     if only_space(m) {
                         out.push_str(if out.is_empty() { "" } else { " #h(1em) " });

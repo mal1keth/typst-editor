@@ -218,6 +218,17 @@ impl Page {
         })
     }
 
+    /// The width of a column of text in inches, about.
+    pub fn column(&self, two_columns: bool) -> f64 {
+        let (left, right) = self.margins()[0].unwrap_or(if two_columns { (0.75, 0.75) } else { (1.1, 1.1) });
+        let text = self.paper.2 - left - right;
+        if two_columns {
+            (text - self.gap().unwrap_or(0.28)) / 2.0
+        } else {
+            text
+        }
+    }
+
     /// The space between two columns in inches.
     pub fn gap(&self) -> Option<f64> {
         Some(inches(self.get("columnsep"))).filter(|g| (0.0..1.5).contains(g))

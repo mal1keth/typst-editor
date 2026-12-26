@@ -122,12 +122,51 @@ def misplaced(pdf):
     return over, off
 
 
+def sticking_out(file, out):
+    """How many lines go past the sides of their column by more than 10pt. What is as wide as two columns is
+    hidden in a copy, which keeps its place."""
+    main = file.read_text()
+    paper = re.search(r"^#show: paper(\.with\(\n.*?^\))?", main, re.M | re.S)
+    if not paper:
+        return 0
+    given = dict(re.findall(r"^  (margin|columns|column-gap): (.*),$", paper[0], re.M))
+    sides = {k: 72 * float(v) for k, v in re.findall(r"(\w+): ([\d.]+)in", given.get("margin", "left: 1.1in, right: 1.1in, top: 1in, bottom: 1in"))}
+    copy = file.with_name("columns.typ")
+    hide = "#show figure.where(scope: \"parent\"): hide\n#show place.where(scope: \"parent\"): hide\n"
+    # A title page can't be hidden, a title above the columns can.
+    copy.write_text(main[: paper.start()] + hide + main[paper.start() :].replace("  title-page: true,\n", "", 1))
+    pdf = out / "columns.pdf"
+    subprocess.run(["typst", "compile", "--ignore-system-fonts", "--root", str(out), str(copy), str(pdf)], capture_output=True, timeout=180)
+    if not pdf.exists():
+        return 0
+    r = subprocess.run(["pdftotext", "-bbox", str(pdf), "-"], capture_output=True, timeout=120)
+    n = 0
+    for page in r.stdout.decode("utf-8", "replace").split("<page ")[1:]:
+        width, height = map(float, re.match(r'width="([\d.]+)" height="([\d.]+)"', page).groups())
+        left, right = sides["left"], width - sides["right"]
+        edges = [right + 10]
+        if given.get("columns") == "2":
+            gap = 72 * float(given.get("column-gap", "0.28in")[:-2])
+            edges.append((left + right - gap) / 2 + min(10, gap - 1))
+        found = set()
+        for x, y, x2, y2 in re.findall(r'<word xMin="(\S+)" yMin="(\S+)" xMax="(\S+)" yMax="(\S+)">', page):
+            x, x2, y = float(x), float(x2), (float(y) + float(y2)) / 2
+            if sides["top"] < y < height - sides["bottom"]:
+                found |= {(e, round(y / 6)) for e in edges if x < e < x2}
+                if x < left - 10:
+                    found.add((0, round(y / 6)))
+                if x >= right + 10:
+                    found.add((edges[0], round(y / 6)))
+        n += len(found)
+    return n
+
+
 def one(corpus, half, pid, tool):
     src = corpus / "src" / pid
     out = corpus / "out" / half / pid
     shutil.rmtree(out, ignore_errors=True)
     out.mkdir(parents=True)
-    r = {"id": pid, "converts": 0, "compiles": 0, "ms": 0, "errors": 0, "words": 0, "kept": 0.0, "refs": 0, "cites": 0, "marked": 0, "pages": 0, "over": 0, "off": 0}
+    r = {"id": pid, "converts": 0, "compiles": 0, "ms": 0, "errors": 0, "words": 0, "kept": 0.0, "refs": 0, "cites": 0, "marked": 0, "pages": 0, "over": 0, "off": 0, "out": 0}
     t = time.monotonic()
     try:
         p = subprocess.run([tool, str(src), str(out)], capture_output=True, text=True, timeout=120)
@@ -157,6 +196,7 @@ def one(corpus, half, pid, tool):
         r["compiles"] = 1
         r["pages"] = pages(pdf)
         r["over"], r["off"] = misplaced(pdf)
+        r["out"] = sticking_out(file, out)
         # Words are counted in a copy without hyphenation, which would break them.
         flat = file.with_name("words.typ")
         flat.write_text(main.replace("\n\n", "\n#set text(hyphenate: false)\n\n", 1))
@@ -194,11 +234,11 @@ def main():
         r = one(corpus, half, pid, tool)
         r["cat"] = cat
         results.append(r)
-        print(f"{pid:14} {cat:20} conv {r['converts']} comp {r['compiles']} err {r['errors']:3} {r['ms']:6} ms  kept {r['kept']:.3f} of {r['words']:6}  refs {r['refs']:3} cites {r['cites']:3} marked {r['marked']:3} pages {r['pages']:3} over {r['over']:3} off {r['off']:3}  {r.get('why', '')[:90]}", flush=True)
+        print(f"{pid:14} {cat:20} conv {r['converts']} comp {r['compiles']} err {r['errors']:3} {r['ms']:6} ms  kept {r['kept']:.3f} of {r['words']:6}  refs {r['refs']:3} cites {r['cites']:3} marked {r['marked']:3} pages {r['pages']:3} over {r['over']:3} off {r['off']:3} out {r['out']:3}  {r.get('why', '')[:90]}", flush=True)
     if not results:
         return
     if not only:
-        keys = ["id", "cat", "converts", "compiles", "errors", "ms", "words", "kept", "refs", "cites", "marked", "pages", "over", "off"]
+        keys = ["id", "cat", "converts", "compiles", "errors", "ms", "words", "kept", "refs", "cites", "marked", "pages", "over", "off", "out"]
         lines = ["\t".join(keys)] + ["\t".join(f"{r[k]:.4f}" if k == "kept" else str(r[k]) for k in keys) for r in results]
         (corpus / "out" / half / "results.tsv").write_text("\n".join(lines) + "\n")
     n = len(results)
@@ -209,6 +249,7 @@ def main():
         print(f"text kept: median {statistics.median(k):.3f}, lowest {k[0]:.3f}, 10th percentile {k[len(k) // 10]:.3f}")
         print(f"unresolved references {sum(r['refs'] for r in good)}, citations {sum(r['cites'] for r in good)}, marked leftovers {sum(r['marked'] for r in good)} in {sum(r['marked'] > 0 for r in good)} papers")
         print(f"words over others {sum(r['over'] for r in good)} in {sum(r['over'] > 0 for r in good)} papers, off the page {sum(r['off'] for r in good)} in {sum(r['off'] > 0 for r in good)}")
+        print(f"lines out of their column {sum(r['out'] for r in good)} in {sum(r['out'] > 0 for r in good)} papers")
     ms = sorted(r["ms"] for r in results)
     print(f"time: median {statistics.median(ms):.0f} ms, longest {ms[-1]} ms")
 

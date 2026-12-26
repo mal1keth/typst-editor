@@ -61,6 +61,7 @@ Choices:
 - **A figure taller than the page gets smaller text, down to three quarters, or smaller pictures.** Typst never breaks a floating figure: it draws what doesn't fit over the rest. If that isn't enough, it breaks: where it is written when it is one column wide, on pages of its own when it is as wide as two. The template measures this, so it holds after an edit too. In two columns, a figure higher than 40% of a column doesn't float either, because Typst doesn't check whether it fits below a title or a wide figure. Nor does one that comes right after a wide figure. One as wide as the page that takes more than 85% of its height gets a page of its own, unless it has a footnote.
 - **`figure*` is as wide as the page**, with a caption or without. In a list or a box Typst can't do that, so the figure comes after the list or box.
 - **A formula wider than its column is made smaller**, and its number with it. TeX lets it run over the margin.
+- **A list in brackets that is wide for its column is cut after its commas**: `$(a, b)$` becomes `$\(a,$ $b\)$`. Typst doesn't break a formula in brackets, and with one wider than the line it doesn't break the paragraph at all. The width is a guess from the letters; shorter lists stay as they are.
 - **`.tex` line breaks are kept** inside paragraphs. TeX comments are left out.
 
 ### What can't be converted

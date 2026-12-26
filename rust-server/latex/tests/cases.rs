@@ -493,6 +493,36 @@ fn pages() {
     assert_eq!(page("\\documentclass{own}\\begin{document}\\setlength{\\textwidth}{6in}", &[]), unknown);
 }
 
+/// Typst doesn't break a formula in brackets, so a wide list in the text is cut after its commas.
+#[test]
+fn wide_lists_in_the_text() {
+    let start = "\\documentclass[twocolumn]{article}\\newcommand\\s[1]{\\mathsf{#1}}\\DeclareMathOperator\\Rec{Reconstruct}\\begin{document}";
+    let written = |tex: &str| {
+        let c = convert(vec![("main.tex".into(), format!("{start}{tex}\\end{{document}}").into())], Limits::default()).unwrap();
+        file(&c, "main.typ").split_once(")\n\n").unwrap().1.trim().to_owned()
+    };
+    let list = "\\s{Prepare}, \\s{Collect}, f(x, y), \\s{PreCompute}, \\s{Reconstruct}";
+    let cut = "sans(\"Prepare\"),$ $sans(\"Collect\"),$ $f(x, y),$ $sans(\"PreCompute\"),$ $sans(\"Reconstruct\")";
+    for (tex, want) in [
+        (format!("$T = ({list})$."), format!("$T = \\({cut}\\)$.")),
+        (format!("$({list})_i^2$"), format!("$\\({cut}\\)_i^2$")),
+        (format!("$({list}, x_{{j_k}})$"), format!("$\\({cut},$ $x_(j_k)\\)$")),
+        (format!("$\\{{{list}\\}}$"), format!("$\\{{{cut}\\}}$")),
+        (format!("$\\langle {list} \\rangle$"), format!("$\\⟨{cut}\\⟩$")),
+        (format!("$\\left[{list}\\right)$"), format!("$\\[{cut}\\)$")),
+        (format!("$(a, ({list}))$"), format!("$\\(a,$ $\\({cut}\\)\\)$")),
+        (format!("${list}$"), format!("${cut}$")),
+        // An operator is as wide as what it shows.
+        ("$(\\Rec, \\Rec, \\Rec)$".into(), "$\\(Rec,$ $Rec,$ $Rec\\)$".into()),
+        // What fits stays, and so do the arguments of a call and a formula of its own.
+        ("$(x_1, x_2, \\dots, x_n) \\in \\{0, 1\\}$".into(), "$(x_1, x_2, dots.h, x_n) in {0, 1}$".into()),
+        (format!("$\\overline{{{list}}}$"), format!("$overline({})$", cut.replace("$ $", " ").replace("),", ")\\,"))),
+        (format!("\\[({list})\\]"), format!("$ ({}) $", cut.replace("$ $", " "))),
+    ] {
+        assert_eq!(written(&tex), want, "{tex}");
+    }
+}
+
 /// `\newpage` and the like end the paragraph, and the page where Typst allows it. What only makes space
 /// keeps the words around it apart.
 #[test]

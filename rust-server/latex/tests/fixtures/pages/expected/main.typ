@@ -17,6 +17,7 @@ The end of a column.
 #colbreak(weak: true)
 
 The next one, with $cal(F)_(mono(Z))^(cal(R)_Q)$ below $sans("ct")_(b_(i_0))$.
+A scheme has the parts $T = \(sans("Prepare"),$ $sans("Collect"),$ $sans("Inspect"),$ $sans("Answer"),$ $sans("Reconstruct")\)$.
 
 #figure(
   kind: image,
