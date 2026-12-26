@@ -1,0 +1,43 @@
+% A title page without \title, sizes, marks set apart from their notes, and arrays with lines around them.
+\documentclass[11pt,a4paper]{article}
+\usepackage[hmargin={2.5cm,3cm},vmargin=1in]{geometry}
+\newcommand{\NIZK}{\mathcal{F}^{\mathcal{R}_Q}_{\mathtt{NIZK}}}
+\begin{document}
+\begin{center}
+{\LARGE Counting Pebbles in the Dark\\ and Telling Nobody\par}
+\vskip 1em
+{\large Ada Example\footnotemark[1]\quad Bo Sample\footnotemark[2]\quad Cy Case\footnotemark[1]\par}
+{\small 26 December 2026\par}
+\end{center}
+\footnotetext[1]{Institute of Pebbles, \texttt{ada@example.org}.}
+\footnotetext[2]{School of the Dark.}
+
+\begin{abstract}
+We count pebbles in the dark, and tell nobody how many there are.
+\end{abstract}
+
+\section{Introduction}
+
+The parties hold $ct_{a_0}$ and $ct_{a_1}$, and ask the ideal functionality $\NIZK$ whether the pebbles were counted
+as they should be, which $\NIZK$ answers with yes or no for each of the pebbles $p_1, \dots, p_n$ in turn.
+
+{\Large\bfseries A line that stands alone}
+
+A word in {\large the middle} of a line does not. The two games are
+\[
+  \begin{array}{|l|}
+    \hline
+    \underline{\mathsf{Game}_0(\lambda)} \\
+    x \gets \{0,1\}^\lambda \\
+    \text{return } A(x) \\
+    \hline
+  \end{array}
+  \approx
+  \begin{array}{|l|l|}
+    \hline
+    y \gets 0 & \text{one} \\ \hline
+    \frac{y}{2} & \text{two} \\ \hline
+  \end{array}
+\]
+and $\left[\begin{array}{c|c} A & B \\ \hline C & D \end{array}\right]$ is a matrix.
+\end{document}

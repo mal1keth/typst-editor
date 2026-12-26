@@ -151,22 +151,27 @@ impl Parser<'_> {
     pub(super) fn set_class(&mut self, c: &str, o: &str) {
         let name = c.trim().to_ascii_lowercase();
         let opts: Vec<&str> = o.split(',').map(str::trim).collect();
-        let has = |x: &str| opts.contains(&x);
+        let has = |x: &str| opts.iter().any(|o| o.strip_prefix("format=").unwrap_or(o) == x);
         self.class.two_columns |= has("twocolumn")
             || has("reprint")
             || name.starts_with("ieeetran") && !has("onecolumn") && !has("draftcls")
             || matches!(name.as_str(), "sig-alternate" | "acm_proc_article-sp" | "mnras" | "emulateapj" | "aa" | "epl");
-        self.class.two_columns |= name == "acmart" && (has("sigconf") || has("sigplan"));
-        self.class.size = if has("12pt") || name.ends_with("12") {
-            Some("12pt")
-        } else if has("11pt") {
-            Some("11pt")
-        } else if self.class.two_columns || has("9pt") {
-            Some("9.5pt")
-        } else {
-            None
-        };
-        self.class.paper = Some(if has("a4paper") { "a4" } else { "us-letter" });
+        self.class.two_columns |=
+            name == "acmart" && !has("sigchi-a") && ["sig", "acmtog", "acmengage"].iter().any(|f| o.contains(f));
+        let size = [9.0, 10.0, 11.0, 12.0].into_iter().find(|s| has(&format!("{s}pt")) || *s == 12.0 && name.ends_with("12"));
+        let page = &mut self.x.page;
+        page.size = size.unwrap_or(match &name[..] {
+            "acmart" if !["acmsmall", "acmlarge", "sigplan", "acmengage"].iter().any(|f| has(f)) => 9.0,
+            "mnras" | "mn2e" => 9.0,
+            "svjour3" if !self.class.two_columns && !has("smallextended") => 9.5,
+            _ if name.starts_with("revtex") && has("preprint") => 12.0,
+            _ => 10.0,
+        });
+        // The class says so in its file, which few papers bring.
+        if name == "elsarticle" {
+            page.set_paper("a4paper");
+        }
+        opts.iter().for_each(|o| page.set_paper(o));
         self.class.chapters = matches!(name.as_str(), "book" | "report" | "memoir" | "scrbook" | "scrreprt" | "amsbook")
             || name.contains("thesis")
             || name == "svmono";
@@ -178,6 +183,9 @@ impl Parser<'_> {
             "mnras" | "emulateapj" | "aastex" | "aastex62" | "aastex63" | "aastex631" | "aa" | "imsart" | "acmart@"
         ) || has("authoryear");
         self.x.load(c.trim(), "cls");
+        let known =
+            self.x.page.set_class(if name.starts_with("ieeetran") { "ieeetran" } else { &name }, &has, self.class.two_columns);
+        self.class.size = Some(if known || size.is_some() || !self.class.two_columns { self.x.page.size } else { 9.5 });
     }
 
     pub(super) fn float(&mut self, mut kind: FloatKind, name: &str, f: &mut Flow) {
@@ -477,7 +485,14 @@ impl Parser<'_> {
             "abstract" | "abstracts" | "onecolabstract" | "@twocolumnfalse" => {
                 self.x.opt();
                 let v = self.page();
-                if base == "abstract" && self.front.summary.is_empty() {
+                f.par();
+                let text = |b: &Blk| !flatten(vec![b.clone()]).is_empty();
+                if base == "abstract" && self.front.title.is_empty() && f.blocks.iter().any(text) {
+                    // Below a title made by hand.
+                    let head = Blk::Par(vec![Inl::Styled(Style::Strong, vec![Inl::Text("Abstract".into())])]);
+                    f.block(Blk::Aligned("center", vec![head]));
+                    f.block(Blk::Quote(v));
+                } else if base == "abstract" && self.front.summary.is_empty() {
                     self.front.summary = v;
                     self.summary_from = self.x.r.current();
                 } else {

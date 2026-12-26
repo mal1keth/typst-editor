@@ -3,7 +3,7 @@
 use super::{indent, path, string, At, Writer};
 use crate::math::Eq;
 use crate::names;
-use crate::text::{only_space, plain_text, FloatKind, Image, Inl, RefKind, Style, TargetKind};
+use crate::text::{only_space, plain_text, Blk, FloatKind, Image, Inl, RefKind, Style, TargetKind};
 use crate::token::Pos;
 
 /// Text as markup. `before` is what it follows; `next` is the character after it, if known.
@@ -201,6 +201,9 @@ impl Writer<'_> {
                 Inl::Space(nl) => if *nl && !at.term { "\n" } else { " " }.into(),
                 Inl::Nbsp => "~".into(),
                 Inl::Math(m) => {
+                    if m.contains('^') && m.contains('_') {
+                        self.now.uses.insert("stacked");
+                    }
                     let m = self.fill(m);
                     let m = m.trim();
                     if only_space(m) {
@@ -255,6 +258,19 @@ impl Writer<'_> {
                 }
                 // A footnote belongs right after the word.
                 Inl::Note(b) => format!("#footnote[{}]", self.blocks(b, At::default()).trim()),
+                Inl::Mark(i) => {
+                    let (text, times) = &doc.marks[*i];
+                    if text.is_empty() {
+                        continue;
+                    }
+                    let name = if *times > 1 { format!("note-{i}") } else { String::new() };
+                    if self.now.noted.insert(*i) {
+                        let label = if name.is_empty() { name } else { format!(" <{name}>") };
+                        format!("#footnote[{}]{label}", self.blocks(text, At::default()).trim())
+                    } else {
+                        format!("#footnote(<{name}>)")
+                    }
+                }
                 Inl::Code(s) if s.contains('`') || s.trim() != s || s.is_empty() => format!("#raw({})", string(s)),
                 Inl::Code(s) => format!("`{s}`"),
                 Inl::Image(im) => {
@@ -378,6 +394,7 @@ impl Writer<'_> {
         }
         let f = match style {
             Style::Color(c) => format!("text(fill: {c})"),
+            Style::Size(z) => format!("text(size: {z})"),
             Style::Mono => "text(font: \"DejaVu Sans Mono\", size: 0.8em)".into(),
             // The others have the names of Typst's functions.
             s => format!("{s:?}").to_lowercase(),
@@ -535,6 +552,16 @@ impl Writer<'_> {
         let mut out = parts.next().unwrap_or_default().to_owned();
         for p in parts {
             let (n, rest) = p.split_once('\u{e001}').unwrap_or((p, ""));
+            let doc = self.doc;
+            let held = n.parse::<usize>().ok().and_then(|n| doc.held.get(n)).map(Vec::as_slice);
+            if let Some([Inl::Blocks(b)]) = held {
+                if let [Blk::Table(t)] = &b[..] {
+                    self.now.uses.insert("ruled");
+                    out.push_str(&format!("#ruled({})", self.table(t)));
+                    out.push_str(rest);
+                    continue;
+                }
+            }
             let body = self.held(n.parse().ok());
             // Only a call can stand in a formula as it is.
             let call = body.starts_with("#unconverted(\"") && body.ends_with("\")");

@@ -14,8 +14,9 @@
     Squares, twice.
   ],
   keywords: [squares, tests],
+  margin: (left: 0.68in, right: 0.68in, top: 0.75in, bottom: 1in),
   columns: 2,
-  size: 9.5pt,
+  column-gap: 0.17in,
 )
 
 = Figures
@@ -83,6 +84,7 @@ See @tab:a.
   [
     #block(width: 100%, stroke: 0.5pt, inset: 8pt)[
       #set align(start)
+      #set par(justify: false)
       The first half of a box, without a caption.
     ]
   ],
@@ -97,6 +99,7 @@ See @tab:a.
   [
     #block(width: 100%, stroke: 0.5pt, inset: 8pt)[
       #set align(start)
+      #set par(justify: false)
       The second half.
     ]
   ],

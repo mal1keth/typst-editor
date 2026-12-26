@@ -5,6 +5,7 @@
   authors: (
     (name: [F. Example]),
   ),
+  margin: (left: 1.86in, right: 1.86in, top: 1.69in, bottom: 1.69in),
 )
 
 #cite(<doe2020>, form: "prose") said it first, others later @roe-smith:21 @doe2020. See also

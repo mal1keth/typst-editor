@@ -15,7 +15,7 @@ fn file<'a>(c: &'a Converted, name: &str) -> &'a str {
 
 /// The document's text, without the lines every document starts with.
 fn text(c: &Converted) -> String {
-    std::str::from_utf8(&c.files[0].1).unwrap().split_once("#show: paper\n\n").unwrap().1.trim().to_owned()
+    std::str::from_utf8(&c.files[0].1).unwrap().split_once("\n)\n\n").unwrap().1.trim().to_owned()
 }
 
 fn check(cases: &[(&str, &str)]) {
@@ -97,7 +97,7 @@ fn text_and_escapes() {
         ("a% comment\nb\n\n= c", "ab\n\n\\= c"),
         ("\\url{http://a.b/c_d} \\href{https://a.b}{x}", "#link(\"http://a.b/c_d\") #link(\"https://a.b\")[x]"),
         ("a\\footnote{b} c", "a#footnote[b] c"),
-        ("a\\footnotemark\n\n\\footnotetext{b}\n\nc", "a\n\n#place(hide[#footnote[b]])\n\nc"),
+        ("a\\footnotemark\n\n\\footnotetext{b}\n\nc", "a#footnote[b]\n\nc"),
         ("\\begin{itemize}\\item a\\item b\\end{itemize}", "- a\n- b"),
         ("\\begin{enumerate}\\item a\\begin{enumerate}\\item b\\end{enumerate}\\end{enumerate}", "+ a\n\n  + b"),
         ("\\section{A} x \\subsection*{B}", "= A\n\nx\n\n#heading(level: 2, numbering: none)[B]"),
@@ -405,6 +405,123 @@ x
 )"#,
         ),
     ]);
+}
+
+/// The page is as large as the class, `geometry` or the lengths make it; what can't be read changes nothing.
+#[test]
+fn pages() {
+    let page = |start: &str, more: &[(&str, &str)]| {
+        let mut files = vec![("main.tex".to_owned(), format!("{start}\\begin{{document}}a\\end{{document}}").into_bytes())];
+        files.extend(more.iter().map(|(p, s)| ((*p).to_owned(), s.as_bytes().to_vec())));
+        let c = convert(files, Limits::default()).unwrap();
+        let Some((_, args)) = file(&c, "main.typ").split_once("paper.with(\n") else { return String::new() };
+        let args = args.split_once("\n)\n").unwrap().0;
+        args.replace("  ", "")
+            .replace("margin: (left: ", "")
+            .replace(['\n', ')'], " ")
+            .replace("in", "")
+            .trim_end_matches([',', ' '])
+            .to_owned()
+    };
+    let unknown = "";
+    for (start, want) in [
+        // The classes' own sizes.
+        ("\\documentclass{article}", "1.86, right: 1.86, top: 1.69, bottom: 1.69"),
+        ("\\documentclass[12pt,a4paper]{article}", "paper: \"a4\", 1.44, right: 1.44, top: 1.76, bottom: 1.76 , size: 12pt"),
+        ("\\documentclass{llncs}", "1.85, right: 1.85, top: 1.7, bottom: 1.7"),
+        ("\\documentclass[conference]{IEEEtran}", "0.68, right: 0.68, top: 0.75, bottom: 1 , columns: 2, column-gap: 0.17"),
+        (
+            "\\documentclass[format=sigconf]{acmart}",
+            "0.75, right: 0.75, top: 1.16, bottom: 1.18 , columns: 2, column-gap: 0.33, size: 9pt",
+        ),
+        (
+            "\\documentclass[twocolumn]{article}\\usepackage{usenix-2020-09}",
+            "0.75, right: 0.75, top: 1, bottom: 1 , columns: 2, column-gap: 0.33",
+        ),
+        ("\\documentclass{own}", unknown),
+        // `geometry`.
+        ("\\documentclass{own}\\usepackage[margin=1in]{geometry}", "1, right: 1, top: 1, bottom: 1"),
+        (
+            "\\documentclass{own}\\usepackage[a4paper]{geometry}\\geometry{hmargin={2cm,3cm},top=1in}",
+            "paper: \"a4\", 0.79, right: 1.18, top: 1, bottom: 2.1",
+        ),
+        ("\\documentclass{own}\\usepackage[total={6in,8in}]{geometry}", "1.25, right: 1.25, top: 1.2, bottom: 1.8"),
+        (
+            "\\documentclass{own}\\newcommand\\m{2in}\\usepackage[inner=\\m,textwidth=.5\\paperwidth,vmargin=1in]{geometry}",
+            "2, right: 2.25, top: 1, bottom: 1",
+        ),
+        ("\\documentclass{own}\\usepackage[margin=\\wide]{geometry}", unknown),
+        ("\\documentclass{own}\\usepackage[margin=9in]{geometry}", unknown),
+        // LaTeX's lengths.
+        (
+            "\\documentclass[11pt]{article}\\setlength{\\textwidth}{6.5in}\\oddsidemargin=0pt",
+            "1, right: 1, top: 1.76, bottom: 1.76 , size: 11pt",
+        ),
+        (
+            "\\documentclass{article}\\addtolength\\textwidth{1in}\\addtolength\\oddsidemargin{-.5in}",
+            "1.36, right: 1.36, top: 1.69, bottom: 1.69",
+        ),
+        (
+            "\\documentclass{own}\\setlength{\\textwidth}{\\paperwidth}\\addtolength{\\textwidth}{-2in}",
+            "1, right: 1, top: 1, bottom: 1",
+        ),
+        ("\\documentclass{own}\\setlength{\\textwidth}{\\wide}", unknown),
+        ("\\documentclass{article}\\usepackage{fullpage}", "1, right: 1, top: 1, bottom: 1.42"),
+    ] {
+        assert_eq!(page(start, &[]), want, "{start}");
+    }
+    let own = "\\documentclass{own}\\usepackage{own}";
+    let style = "\\newif\\ifwide\\DeclareOption{x}{\\textwidth 1in}\\textwidth 6 true in\\def\\x#1{\\textwidth=#1}\\setlength\\topmargin{0pt}";
+    assert_eq!(page(own, &[("own.sty", style)]), "1.25, right: 1.25, top: 1, bottom: 1");
+    // Under a condition it may not hold.
+    assert_eq!(page(own, &[("own.sty", "\\textwidth 6in\\ifwide\\textwidth 7in\\fi")]), unknown);
+    // The text's own changes are not the page's.
+    assert_eq!(page("\\documentclass{own}\\begin{document}\\setlength{\\textwidth}{6in}", &[]), unknown);
+}
+
+/// `mat` draws no lines around an array, so one that has them is a table.
+#[test]
+fn ruled_arrays() {
+    let array = |spec: &str, rows: &str| text(&run(&format!("$\\begin{{array}}{{{spec}}}{rows}\\end{{array}}$"), &[]));
+    assert_eq!(
+        array("|c|c|", "\\hline a & b \\\\ \\hline c & \\\\ \\hline"),
+        "$#ruled(table(\n  columns: 2, align: center,\n  [$a$], [$b$],\n  [$c$], [],\n))$"
+    );
+    assert_eq!(
+        array("|l", "a \\\\ \\hline \\hline b"),
+        "$#ruled(table(\n  columns: 1, align: left, stroke: none,\n  table.vline(x: 0, stroke: 0.5pt),\n  [$a$],\n  table.hline(stroke: 0.5pt),\n  [$b$],\n))$"
+    );
+    assert_eq!(
+        array("c", "a \\\\ \\hline"),
+        "$#ruled(table(\n  columns: 1, align: center, stroke: none,\n  [$a$],\n  table.hline(stroke: 0.5pt),\n))$"
+    );
+    assert_eq!(array("c|c", "a & b \\\\ \\hline c & d"), "$mat(delim: #none, augment: #(hline: 1, vline: 1), a, b; c, d)$");
+}
+
+/// A title page without `\title` stays in its order, with its sizes, and notes stand at their marks.
+#[test]
+fn title_made_by_hand() {
+    let names = "{\\large A\\footnotemark[1]\\quad B\\footnotemark[2] C\\footnotemark[1]\\par}";
+    let page = format!(
+        "\\begin{{center}}{{\\LARGE One\\\\ two\\par}}{names}\\end{{center}}\\footnotetext[1]{{X}}\\footnotetext[2]{{Y}}
+        \\begin{{abstract}}Sum.\\end{{abstract}}"
+    );
+    check(&[
+        (
+            &page,
+            "#align(center)[\n  #text(size: 1.7em)[One \\\n  two]\n\n  #text(size: 1.2em)[A#footnote[X] <note-0>#h(1em)B#footnote[Y] C#footnote(<note-0>)]\n]\n\n#align(center)[*Abstract*]\n\n#quote(block: true)[Sum.]",
+        ),
+        // Only for lines that stand alone.
+        ("a {\\Large b} c", "a b c"),
+        ("{\\Large a}\\\\ b", "#text(size: 1.4em)[a] \\\nb"),
+        ("{\\bfseries\\small a}\n\nb", "#text(size: 0.9em)[*a*]\n\nb"),
+        ("\\section{\\large a}", "= a"),
+        ("{a\\par}b", "a\n\nb"),
+        // Two marks that wait: neither is sure to be the one.
+        ("a\\footnotemark b\\footnotemark\n\n\\footnotetext{c}", "ab\n\n#place(hide[#footnote[c]])"),
+    ]);
+    let c = run("\\begin{abstract}Sum.\\end{abstract}a", &[]);
+    assert!(file(&c, "main.typ").contains("abstract: [\n    Sum.\n  ]"));
 }
 
 /// `figure*` is as wide as the page, with a caption or without, and wherever it stands.

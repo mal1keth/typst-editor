@@ -14,6 +14,7 @@
     In files.
   ],
   keywords: [files, pieces],
+  margin: (left: 1.85in, right: 1.85in, top: 1.7in, bottom: 1.7in),
 )
 
 #include "sections/intro.typ"

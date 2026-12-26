@@ -51,7 +51,7 @@ allowdisplaybreaks
 : skip om
 pagestyle thispagestyle pagenumbering hyphenation enlargethispage nocopyright pagecolor usetikzlibrary
 stepcounter newlength newsavebox allsectionsfont sectionfont subsectionfont sisetup pgfplotsset tikzset hypersetup
-geometry definecolors tcbset tcbuselibrary setstretch linespread usefonttheme usecolortheme usetheme makesavenoteenv
+geometry newgeometry savegeometry loadgeometry definecolors tcbset tcbuselibrary setstretch linespread usefonttheme usecolortheme usetheme makesavenoteenv
 numberofauthors CopyrightYear crdata acmYear acmDOI acmISBN acmPrice acmJournal acmVolume acmNumber acmArticle
 acmMonth acmSubmissionID acmBadgeR setcopyright copyrightyear citestyle setcitestyle authorrunning titlerunning
 IEEEcompsocitemizethanks IEEEcompsocthanksitem orcid orcidID ORCID printAffiliationsAndNotice terms

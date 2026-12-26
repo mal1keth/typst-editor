@@ -10,15 +10,17 @@
   abstract: none,
   keywords: none,
   paper: "us-letter",
+  margin: (left: 1.1in, right: 1.1in, top: 1in, bottom: 1in),
   columns: 1,
+  column-gap: 0.28in,
   title-page: false,
   size: 10pt,
   section-numbering: "1.1",
   body,
 ) = {
-  let margin = if columns == 1 { (x: 1.1in, y: 1in) } else { (x: 0.75in, y: 1in) }
   set document(title: title)
   set page(paper: paper, columns: columns, numbering: "1", margin: margin)
+  set std.columns(gutter: column-gap)
   set text(font: "New Computer Modern", size: size)
   set par(justify: true, first-line-indent: 1.2em, spacing: 0.65em)
   set enum(full: true, numbering: (..n) => {

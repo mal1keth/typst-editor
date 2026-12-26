@@ -15,7 +15,7 @@ pub struct Columns {
     /// The column boundaries that have a rule.
     pub lines: Vec<usize>,
     /// What `>{..}`, `<{..}` and `@{..}` put before and after each cell.
-    around: Vec<(Vec<Token>, Vec<Token>)>,
+    pub around: Vec<(Vec<Token>, Vec<Token>)>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -188,7 +188,7 @@ impl Parser<'_> {
         }
         self.x.opt();
         if matches!(base, "tabu" | "longtabu") && self.x.keyword(&["to", "spread"]).is_some() {
-            self.skip_length();
+            self.x.length();
         }
         let spec = if base == "tblr" { Vec::new() } else { self.x.arg() };
         let mut t = Table { cols: self.columns(&spec), size: self.size, ..Table::default() };

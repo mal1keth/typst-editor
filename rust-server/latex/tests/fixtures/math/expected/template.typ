@@ -17,7 +17,9 @@
   abstract: none,
   keywords: none,
   paper: "us-letter",
+  margin: (left: 1.1in, right: 1.1in, top: 1in, bottom: 1in),
   columns: 1,
+  column-gap: 0.28in,
   title-page: false,
   size: 10pt,
   section-numbering: "1.1",
@@ -25,9 +27,9 @@
   restart: (math.equation,),
   body,
 ) = {
-  let margin = if columns == 1 { (x: 1.1in, y: 1in) } else { (x: 0.75in, y: 1in) }
   set document(title: title)
   set page(paper: paper, columns: columns, numbering: "1", margin: margin)
+  set std.columns(gutter: column-gap)
   set text(font: "New Computer Modern", size: size)
   set par(justify: true, first-line-indent: 1.2em, spacing: 0.65em)
   set enum(full: true, numbering: (..n) => {
@@ -53,6 +55,12 @@
     let width = measure(it).width
     if width <= space.width { it } else { text(size: 1em * (space.width / width), it) }
   })
+  // A line whose formula has high or stacked indices gets the space that keeps them off its neighbours,
+  // from an empty box after the formula.
+  show math.equation.where(block: false): it => it + context {
+    let height = measure({ set par(leading: 0pt); it }).height
+    if height > 1.3em.to-absolute() { sym.wj + box(height: height - 0.35em, baseline: 0.15em) }
+  }
   set heading(numbering: section-numbering)
   // An equation is numbered when it has a label.
   set math.equation(numbering: if math.equation in restart { equation-number } else { "(1)" })

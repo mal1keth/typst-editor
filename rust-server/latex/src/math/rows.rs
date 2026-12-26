@@ -1,6 +1,8 @@
 //! Formulas of several rows: `align` and its relatives, matrices, `cases`.
 
 use super::*;
+use crate::table::{Cell, Columns, Rule, Table};
+use crate::text::Blk;
 
 impl Parser<'_> {
     /// A display formula up to `end`: `$$`, `\]`, or the end of the environment `env`.
@@ -143,6 +145,10 @@ impl Parser<'_> {
                 let inner = self.math_list(End::Env);
                 let g = grid(inner.clone());
                 let wide = g.iter().map(Vec::len).max().unwrap_or(0);
+                if let Some(t) = ruled(&g, &spec, wide) {
+                    out.push(self.hold(Inl::Blocks(vec![Blk::Table(t)])));
+                    return;
+                }
                 let mut o = String::from("delim: #none, ");
                 let h: Vec<String> = g
                     .iter()
@@ -221,4 +227,31 @@ impl Parser<'_> {
         };
         out.push(p);
     }
+}
+
+/// An array with lines around it or several across, which `mat` can't draw.
+fn ruled(rows: &[Vec<Vec<Piece>>], spec: &Columns, wide: usize) -> Option<Table> {
+    let line = |y| Rule { y, from: 0, to: wide, heavy: false };
+    let mut rules = Vec::new();
+    for (y, row) in rows.iter().enumerate() {
+        for (x, cell) in row.iter().enumerate() {
+            // One after the last row stands behind what is in it.
+            let first = cell.iter().take_while(|p| p.mark()).count();
+            let lines = cell.iter().enumerate().filter(|(_, p)| p.k == K::HLine);
+            rules.extend(lines.map(|(i, _)| line(if x == 0 && i < first { y } else { y + 1 })));
+        }
+    }
+    rules.dedup();
+    let outer = spec.lines.iter().any(|&x| x == 0 || x >= wide) || rules.iter().any(|r| r.y == 0 || r.y == rows.len());
+    if wide == 0 || !outer && rules.len() < 2 {
+        return None;
+    }
+    let cell = |c: &Vec<Piece>| {
+        let s = join(c, false);
+        let body = if s.is_empty() { Vec::new() } else { vec![Blk::Par(vec![Inl::Math(s)])] };
+        Cell { body, cols: 1, rows: 1, ..Cell::default() }
+    };
+    let align = (0..wide).map(|x| spec.align.get(x).copied().unwrap_or('c')).collect();
+    let cols = Columns { align, lines: spec.lines.iter().map(|&x| x.min(wide)).collect(), ..Columns::default() };
+    Some(Table { cols, rows: rows.iter().map(|r| r.iter().map(cell).collect()).collect(), rules, size: None })
 }

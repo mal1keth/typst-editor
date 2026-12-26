@@ -8,6 +8,7 @@ mod expand;
 mod front;
 mod math;
 mod names;
+mod page;
 mod project;
 mod symbols;
 mod table;

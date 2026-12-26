@@ -16,7 +16,7 @@ impl Parser<'_> {
                 'm' => drop(self.x.arg()),
                 'A' | 'M' => kept = self.x.arg(),
                 'p' => drop(self.x.between('(', ')')),
-                'l' => self.skip_length(),
+                'l' => drop(self.x.length()),
                 'n' => {
                     self.x.eat_ch('=');
                     self.x.number();
@@ -24,7 +24,7 @@ impl Parser<'_> {
                 'b' => {
                     // `\hbox to 3cm{...}`
                     if self.x.keyword(&["to", "spread"]).is_some() {
-                        self.skip_length();
+                        self.x.length();
                     }
                 }
                 'g' => drop(self.x.group()),
@@ -233,7 +233,7 @@ impl Parser<'_> {
             f.change(|v| match style(s) {
                 Some(s) if v.contains(&s) => {}
                 Some(s) => v.push(s),
-                None => v.retain(|s| matches!(s, Style::Color(_))),
+                None => v.retain(|s| matches!(s, Style::Color(_) | Style::Size(_))),
             });
             return;
         }
@@ -287,7 +287,7 @@ impl Parser<'_> {
                 let mut dash = false;
                 while let Some(w) = self.x.keyword(&["width", "height", "depth"]) {
                     dash |= w == "width" && n == "vrule";
-                    self.skip_length();
+                    self.x.length();
                 }
                 if dash {
                     f.word("———");
@@ -330,10 +330,27 @@ impl Parser<'_> {
                     self.read("oo");
                 }
             }
-            "tiny" | "scriptsize" => self.size = Some("0.7em"),
-            "footnotesize" => self.size = Some("0.8em"),
-            "small" => self.size = Some("0.9em"),
-            "normalsize" | "large" | "Large" | "LARGE" | "huge" | "Huge" => self.size = None,
+            "tiny" | "scriptsize" | "footnotesize" | "small" | "normalsize" | "large" | "Large" | "LARGE" | "huge" | "Huge" => {
+                let size = match n {
+                    "tiny" | "scriptsize" => Some("0.7em"),
+                    "footnotesize" => Some("0.8em"),
+                    "small" => Some("0.9em"),
+                    "large" => Some("1.2em"),
+                    "Large" => Some("1.4em"),
+                    "LARGE" => Some("1.7em"),
+                    "huge" => Some("2em"),
+                    "Huge" => Some("2.5em"),
+                    _ => None,
+                };
+                // Tables only get smaller.
+                self.size = size.filter(|s| s.starts_with('0'));
+                if matches!(end, End::Brace | End::Env | End::Stop) && !self.in_float {
+                    f.change(|s| {
+                        s.retain(|s| !matches!(s, Style::Size(_)));
+                        s.splice(0..0, size.map(Style::Size));
+                    });
+                }
+            }
             "centering" | "Centering" | "center" => {
                 f.centered |= end != End::File && !self.in_float && end != End::Cell;
             }
@@ -434,16 +451,33 @@ impl Parser<'_> {
                     f.line.extend(body);
                 }
             }
-            "footnotemark" => drop(self.x.opt()),
+            "footnotemark" => {
+                let mark = self.x.opt().map(|o| plain(&o)).unwrap_or_default();
+                let open = |(name, text, _): &(String, Vec<Blk>, usize)| *name == mark && !mark.is_empty() && text.is_empty();
+                let i = self.marks.iter().rposition(open).unwrap_or_else(|| {
+                    self.marks.push((mark, Vec::new(), 0));
+                    self.marks.len() - 1
+                });
+                self.marks[i].2 += 1;
+                f.line.push(Inl::Mark(i));
+            }
             "footnote" | "footnotetext" | "thanks" | "endnote" | "tablefootnote" | "blfootnote" | "marginpar" | "marginnote"
             | "sidenote" => {
-                self.x.opt();
+                let mark = self.x.opt().map(|o| plain(&o)).unwrap_or_default();
                 let a = self.x.arg();
                 let cur = self.cur;
                 let b = self.blocks_from(&a);
                 self.cur = cur;
                 if b.is_empty() {
                     return;
+                }
+                // The note of a mark set before, unless several without a number wait for one.
+                if n == "footnotetext" {
+                    let mut open = self.marks.iter_mut().filter(|m| m.0 == mark && m.1.is_empty());
+                    if let (Some(m), None) = (open.next(), open.next()) {
+                        m.1 = b;
+                        return;
+                    }
                 }
                 // A `\thanks` between the front matter, as amsart has it, belongs to the title.
                 let title = n == "thanks" && f.line.is_empty() && !self.front.title.is_empty();
@@ -602,14 +636,16 @@ impl Parser<'_> {
                 let o = self.x.opt().map(|o| plain(&o)).unwrap_or_default();
                 let c = self.x.name_arg();
                 self.x.opt();
+                self.set_class(&c, &o);
                 if n == "documentstyle" {
                     for p in o.split(',') {
                         self.x.packages.insert(p.trim().to_owned());
+                        self.x.page_package(p.trim(), &[]);
                         self.x.load(p.trim(), "sty");
                     }
                 }
-                self.set_class(&c, &o);
             }
+            _ if !self.begun && self.x.set_page(n) => {}
             "twocolumn" => {
                 self.class.two_columns = true;
                 let o = self.x.opt().unwrap_or_default();

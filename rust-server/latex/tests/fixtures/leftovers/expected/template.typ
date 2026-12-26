@@ -10,14 +10,16 @@
   abstract: none,
   keywords: none,
   paper: "us-letter",
+  margin: (left: 1.1in, right: 1.1in, top: 1in, bottom: 1in),
   columns: 1,
+  column-gap: 0.28in,
   title-page: false,
   size: 10pt,
   body,
 ) = {
-  let margin = if columns == 1 { (x: 1.1in, y: 1in) } else { (x: 0.75in, y: 1in) }
   set document(title: title)
   set page(paper: paper, columns: columns, numbering: "1", margin: margin)
+  set std.columns(gutter: column-gap)
   set text(font: "New Computer Modern", size: size)
   set par(justify: true, first-line-indent: 1.2em, spacing: 0.65em)
   set enum(full: true, numbering: (..n) => {
@@ -49,9 +51,10 @@
     let smaller = (0.95em, 0.9em, 0.85em, 0.8em, 0.75em).map(size => (size, 100%))
     let narrower = if it.kind == table { () } else { (90%, 80%, 70%, 60%, 50%, 40%, 30%, 20%).map(share => (1em, share)) }
     context {
-      let height = page.height - 2 * margin.y - 2em.to-absolute()
+      let height = page.height - margin.top - margin.bottom - 2em.to-absolute()
       let in-column = columns == 2 and it.scope == "column"
-      let width = (page.width - 2 * margin.x) * if in-column { 0.48 } else { 1 }
+      let width = page.width - margin.left - margin.right
+      if in-column { width = (width - column-gap) / 2 }
       let need(look) = measure(width: width, shown(look)).height
       let full = need((1em, 100%))
       let looks = if full <= height { ((1em, 100%),) } else if full < 2 * height { smaller + narrower } else { narrower }
