@@ -520,8 +520,10 @@ impl<'a> Writer<'a> {
             Blk::List { kind, items } => self.list(kind, items, at),
             Blk::Float { kind, body, caption, target, wide, here } => {
                 let wide = *wide && doc.class.two_columns;
-                let s = self.float(*kind, body, caption.as_deref(), *target, wide, at.top && !here);
-                if wide && !at.top {
+                // One with a number stays behind those that wait already.
+                let waits = !at.top && (wide || caption.is_some() && !self.now.wide.is_empty());
+                let s = self.float(*kind, body, caption.as_deref(), *target, wide, (at.top || waits) && !here);
+                if waits {
                     self.now.wide.push(s);
                     return String::new();
                 }

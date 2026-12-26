@@ -426,6 +426,11 @@ fn figures_over_both_columns() {
     // Out of the list, which is as wide as its column.
     let list = format!("\\begin{{itemize}}\\item x {a}\\item y {b}\\end{{itemize}}");
     assert_eq!(run(&format!("{list} z")), format!("- x\n- y\n\n{wide_a}\n\n{wide_b}\n\nz"));
+    // A figure after it follows it out, or their numbers would change places.
+    let column = figure("c\\caption{C}").replace('*', "");
+    let list = format!("\\begin{{itemize}}\\item x {b}\\item y {column}\\end{{itemize}}");
+    let column = "#figure(\n  kind: image,\n  placement: auto,\n  [c],\n  caption: [C],\n)";
+    assert_eq!(run(&list), format!("- x\n- y\n\n{wide_b}\n\n{column}"));
     let indented = wide_a.replace('\n', "\n  ");
     assert_eq!(run(&format!("\\begin{{proof}}x {a} y\\end{{proof}}")), format!("#proof[\n  x\n\n  {indented}\n\n  y\n]"));
     // One column: where it stands.
