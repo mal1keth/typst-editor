@@ -1207,7 +1207,7 @@ export function EditorLayout({
                         },
                         onDuplicateFile: handleDuplicateFile,
                         onUploadFiles: handleUploadFiles,
-                        onSetMainFile: updateMainFile,
+                        onSetMainFile: (path: string) => alertOnError(() => updateMainFile(path)),
                       })}
                     />
                   )}

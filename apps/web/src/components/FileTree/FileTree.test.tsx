@@ -24,6 +24,7 @@ const button = (name: string) => [...host.querySelectorAll("button")].find((b) =
 const row = (name: string) => button(name).closest<HTMLElement>("[draggable]")!;
 const rows = () => [...host.querySelectorAll(".truncate")].map((n) => n.textContent);
 const labelled = (label: string) => host.querySelector<HTMLInputElement>(`[aria-label="${label}"]`)!;
+const eye = (name: string) => host.querySelector(`[aria-label="Set ${name} as main file"]`);
 const click = (el: Element) => act(async () => (el as HTMLElement).click());
 /** Sends a mouse or drag event; true if the tree took it over from the browser. */
 const fire = async (el: Element, type: string, init: object = {}) => {
@@ -83,14 +84,16 @@ describe("FileTree", () => {
     expect(button("b.typ").getAttribute("aria-current")).toBe("true");
     expect(button("main.typ").textContent).toBe("main.typ(main file)");
     expect(row("b.typ").textContent).toBe("b.typMModified");
-    expect(["main.typ", "b.typ", "a.png"].map((n) => button(n).querySelector("span")!.title)).toEqual(["Main file", "Click to set as main file", ""]);
+    expect(["main.typ", "b.typ", "a.png"].map((n) => eye(n)?.getAttribute("aria-pressed"))).toEqual(["true", "false", undefined]);
   });
 
-  it("opens a file, sets the main file from its icon and shows a file's history on a double click", async () => {
+  it("opens a file, sets the main file with the eye and shows a file's history on a double click", async () => {
     await render();
     await click(button("one.typ"));
     expect(on.onSelectFile.mock.calls).toEqual([["chapters/one.typ"]]);
-    await fire(button("one.typ").querySelector("svg")!, "click");
+    await click(eye("one.typ")!);
+    await click(eye("main.typ")!);
+    await fire(eye("one.typ")!, "dblclick");
     expect(on.onSetMainFile.mock.calls).toEqual([["chapters/one.typ"]]);
     expect(on.onSelectFile).toHaveBeenCalledTimes(1);
     await fire(row("one.typ"), "dblclick");
@@ -150,6 +153,7 @@ describe("FileTree", () => {
     };
     await pick("one.typ", "Rename");
     const input = labelled("Rename one.typ");
+    expect(eye("one.typ")).toBeNull();
     expect(document.activeElement).toBe(input);
     expect([input.selectionStart, input.selectionEnd]).toEqual([0, 3]);
     expect(input.closest("[draggable]")!.getAttribute("draggable")).toBe("false");
