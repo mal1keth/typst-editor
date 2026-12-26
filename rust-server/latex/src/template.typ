@@ -1,6 +1,6 @@
 //? always
 // Page set-up and helpers for the document. Change the look of the paper here.
-//? within-numbers
+//? within
 
 // The number `n` of the section at `at`: 2.1, or A.1 in an appendix.
 #let section-number(at, n) = {
@@ -10,10 +10,10 @@
 }
 #let in-section(n) = section-number(here(), n)
 #let equation-number(n) = [(#section-number(here(), n))]
-//? no-within-numbers
+//? no-within
 #let equation-number = "(1)"
 #let section-number(at, n) = [#n]
-//? if #reference
+//? references
 
 // An entry of the reference list. Its label, after it, is what `@key` cites.
 #let reference(author: none, year: none, body) = figure(kind: "reference", supplement: [#metadata((author: author, year: year))], numbering: "1", outlined: false, {
@@ -50,6 +50,12 @@
   columns: 1,
   title-page: false,
   size: 10pt,
+//? headings
+  section-numbering: "{HEADINGS}",
+//? within
+  // What starts again with each section.
+  restart: {RESTART},
+//? always
   body,
 ) = {
   set document(title: title)
@@ -75,7 +81,7 @@
   show figure.where(kind: table): set figure.caption(position: top)
   show figure.caption: set text(size: 0.9em)
 //? headings
-  set heading(numbering: "{HEADINGS}")
+  set heading(numbering: section-numbering)
 //? equations
   // An equation is numbered when it has a label.
   set math.equation(numbering: {EQUATION})
@@ -85,21 +91,21 @@
     math.equation(block: true, numbering: none, it.body)
   }
 //? within
-  // These counters restart with each section.
   show heading.where(level: 1): it => {
-{RESETS}
+    for what in restart { counter(what).update(0) }
     it
   }
 //? within-figures
-  show figure.where(kind: image): set figure(numbering: in-section)
-  show figure.where(kind: table): set figure(numbering: in-section)
-//? if theorem-like(
+  let in-sections = figure.where(kind: image) in restart
+  show figure.where(kind: image): set figure(numbering: in-section) if in-sections
+  show figure.where(kind: table): set figure(numbering: in-section) if in-sections
+//? theorems
   show {THEOREMS}: it => block(width: 100%, above: 1em, below: 1em, align(start, it.body))
-//? if part(
+//? parts
   show figure.where(kind: image): it => counter(figure.where(kind: "part")).update(0) + it
   show figure.where(kind: table): it => counter(figure.where(kind: "part")).update(0) + it
   show figure.where(kind: "part"): set block(above: 0.5em, below: 0.5em)
-//? if #reference
+//? references
   show figure.where(kind: "reference"): it => block(width: 100%, above: 0.65em, below: 0.65em, align(start, it.body))
 //? refs
   show ref: it => {
@@ -131,7 +137,7 @@
       let n = if whole.numbering == "1" { [#n] } else { section-number(at, n) }
       return link(at, word(whole.supplement) + n + letter)
     }
-//? if #reference
+//? references
     if el.func() == figure and el.kind == "reference" {
       let extra = if it.supplement not in (auto, none, []) [, #it.supplement]
       return link(at, cite-text(el, extra))
@@ -177,7 +183,7 @@
 //? always
   body
 }
-//? if #show: appendix
+//? appendix
 
 // Everything after `#show: appendix` is lettered.
 #let appendix(body) = {
@@ -185,7 +191,7 @@
   set heading(numbering: "A.1", supplement: [Appendix])
   body
 }
-//? if theorem-like(
+//? theorems
 
 // A theorem-like block. Those of the same `kind` share one counter.
 #let theorem-like(name, kind: "theorem", numbering: "1", upright: false) = (title: none, body) => figure(
@@ -199,10 +205,10 @@
     if upright { body } else { emph(body) }
   },
 )
-//? if #proof
+//? proof
 
 #let proof(title: [Proof], body) = block(width: 100%, [_#title._#h(0.5em)#body#h(1fr)$square.stroked$])
-//? if part(
+//? parts
 
 // One part of a figure, lettered (a), (b), ...
 #let part(body, caption: none) = figure(kind: "part", supplement: none, numbering: "(a)", outlined: false, {
@@ -210,7 +216,7 @@
   let number = context counter(figure.where(kind: "part")).display("(a)")
   block(above: 0.6em, text(size: 0.9em, if caption == none { number } else [#number #caption]))
 })
-//? if steps[
+//? steps
 
 // An algorithm written as a nested list; its lines are numbered through.
 #let steps(body) = {
@@ -221,7 +227,7 @@
   set enum(full: true, numbering: (..n) => line.step() + context line.display(), spacing: 0.6em)
   block(width: 100%, stroke: (y: 0.5pt), inset: (y: 0.6em), body)
 }
-//? if #tagged
+//? tagged
 
 // An equation with a name of its own instead of a number.
 #let tagged(tag, body) = {
@@ -229,7 +235,7 @@
   body
   counter(math.equation).update(n => n - 1)
 }
-//? if unconverted(
+//? unconverted
 
 // Marks what the import could not convert; the LaTeX source is kept in it.
 #let unconverted(source) = {

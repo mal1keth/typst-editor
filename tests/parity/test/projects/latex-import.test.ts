@@ -44,7 +44,6 @@ interface Imported {
   name: string;
   mainFile: string;
   report: string[];
-  documents: string[];
 }
 
 const doc = (body: string) => `\\documentclass{article}\n\\title{On $x$ and y}\n\\begin{document}\n\\maketitle\n${body}\n\\end{document}\n`;
@@ -142,37 +141,35 @@ describe("LaTeX import", () => {
     expect([over.status, over.json()]).toEqual([413, { error: "r.bib is 65 MB; files can be up to 64 MB." }]);
   });
 
-  it("names the other documents of a zip and imports the one that is asked for", async () => {
-    const zip = makeZip([
-      { name: "paper/main.tex", data: doc("\\input{intro}") },
-      { name: "paper/intro.tex", data: "Long version." },
-      { name: "paper/jcs/main.tex", data: doc("\\input{intro}\n\n\\includegraphics{dot.png}") },
-      { name: "paper/jcs/intro.tex", data: "Short version." },
-      { name: "paper/dot.png", data: PNG },
-      { name: "paper/old/endless.tex", data: doc("\\def\\a{x\\a\\a}\\a") },
-    ]);
-    const first = (await importLatex(zip)).json<Imported>();
-    expect([first.name, first.report, first.documents]).toEqual(["On x and y", [], ["jcs/main.tex", "old/endless.tex"]]);
-
-    const res = await importLatex(zip, "?document=jcs%2Fmain.tex");
-    const second = res.json<Imported>();
-    expect([res.status, second.name, second.report]).toEqual([201, "On x and y (jcs/main)", []]);
-    expect(second.id).not.toBe(first.id);
-    expect(second.mainFile).toBe("jcs/main.typ");
-    const text = readFileSync(join(projectDir(server, second.id), "jcs/intro.typ"), "utf8");
-    expect(text).toContain("Short version.");
-    expect(existsSync(join(projectDir(server, second.id), "dot.png"))).toBe(true);
-
-    const before = projectCount();
-    for (const [path, error] of [
-      ["intro.tex", "That document is not in the upload"],
-      ["../main.tex", "That document is not in the upload"],
-      ["old/endless.tex", "The document's macros expand without end"],
-    ] as const) {
-      const refused = await importLatex(zip, `?document=${encodeURIComponent(path)}`);
-      expect([refused.status, refused.json()]).toEqual([400, { error }]);
+  it("puts all documents of a zip in one project, and each compiles as its main file", async () => {
+    const section = "\\section{Shared}\\label{s}\nIn both, \\ref{s}, \\cite{a}.";
+    const refs = "\n\n\\bibliography{refs}";
+    const res = await importLatex(
+      makeZip([
+        { name: "paper/main.tex", data: doc(`\\newcommand{\\who}{long}\\input{shared}\n\n\\input{version}${refs}`) },
+        { name: "paper/shared.tex", data: section },
+        { name: "paper/version.tex", data: "\\section{The \\who{} version}" },
+        { name: "paper/old intro.tex", data: "\\section{Old}\\unknown{x} \\ref{nowhere}" },
+        { name: "paper/refs.bib", data: "@book{a, title={A}, author={B C}, year=2000}" },
+        { name: "paper/S&P Copy/S&P_Main.tex", data: doc(`\\newcommand{\\who}{short}\\input{shared}\n\n\\input{version}\n\n\\input{own part}\\includegraphics{dot.png}${refs}`) },
+        { name: "paper/S&P Copy/own part.tex", data: "\\section{Own}" },
+        { name: "paper/dot.png", data: PNG },
+        { name: "paper/old/endless.tex", data: doc("\\def\\a{x\\a\\a}\\a") },
+      ]),
+    );
+    const p = res.json<Imported>();
+    expect([res.status, p.name, p.mainFile]).toEqual([201, "On x and y", "main.typ"]);
+    expect(p.report[0]).toMatch(/Set as main file.*: `S&P Copy\/S&P_Main\.typ`$/);
+    const text = (path: string) => readFileSync(join(projectDir(server, p.id), path), "utf8");
+    const other = text("S&P Copy/S&P_Main.typ");
+    for (const part of ["../shared.typ", "../version-S&P_Main.typ", "own part.typ", "../dot.png", "../references.bib"]) {
+      expect(other).toContain(`"${part}"`);
     }
-    expect(projectCount()).toBe(before);
+    expect(text("old/endless.tex")).toContain("\\def");
+    expect(text("old intro.typ")).toContain("unconverted");
+    for (const main of ["main.typ", "S&P Copy/S&P_Main.typ"]) {
+      expect(await browserErrors(server, p.id, cookie, main), main).toEqual([]);
+    }
   });
 
   it("refuses what it can't convert and leaves no project", async () => {

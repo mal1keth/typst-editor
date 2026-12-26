@@ -389,13 +389,13 @@ impl Writer<'_> {
     fn target(&mut self, label: &str) -> Option<usize> {
         let t = self.doc.label_of.get(label.trim()).copied()?;
         self.now.referenced.insert(t);
-        self.first.written.contains(&t).then_some(t)
+        (self.first.written.contains(&t) && self.names.contains_key(&t)).then_some(t)
     }
 
     /// What stands for a reference or citation that has no target.
     fn missing(&mut self, kind: &'static str, why: String, shown: &str, pos: Pos) -> String {
         self.now.notes.push((kind, why, pos));
-        format!("#unconverted({})", string(shown))
+        self.unconverted(shown)
     }
 
     fn cite(&mut self, keys: &[String], form: &str, notes: &[Vec<Inl>; 2], pos: Pos, next: Option<char>) -> String {
@@ -505,6 +505,7 @@ impl Writer<'_> {
 
     pub(super) fn image(&mut self, im: &Image, width: Option<&str>) -> String {
         if im.problem.is_some() {
+            self.now.uses.insert("unconverted");
             return format!("unconverted({})", string(&format!("Image: {}", im.path)));
         }
         let mut s = format!("image({}", path(&im.path));
@@ -528,6 +529,8 @@ impl Writer<'_> {
 
     /// Fills in the held content of a formula.
     pub(super) fn fill(&mut self, s: &str) -> String {
+        let operators = super::words(s).filter(|w| self.now.function_names.contains_key(*w));
+        self.now.names.extend(operators.map(str::to_owned));
         let mut parts = s.split('\u{e000}');
         let mut out = parts.next().unwrap_or_default().to_owned();
         for p in parts {
@@ -583,8 +586,9 @@ impl Writer<'_> {
                     s.push_str(&if l.is_empty() {
                         // The author's label may have become this very name.
                         loop {
-                            self.now.unnamed += 1;
-                            let name = format!("eq-{}", self.now.unnamed);
+                            let (file, n) = &mut self.now.unnamed;
+                            *n += 1;
+                            let name = format!("eq-{file}{n}");
                             if !self.taken.contains_key(&name) {
                                 break format!(" <{name}>");
                             }
@@ -601,6 +605,7 @@ impl Writer<'_> {
                     // The brackets come with the number.
                     let inner = tag.trim().strip_prefix('(').and_then(|t| t.strip_suffix(')'));
                     let tag = inner.filter(|t| !t.contains(['(', ')'])).unwrap_or(tag.trim());
+                    self.now.uses.insert("tagged");
                     s = format!("#tagged[{tag}][{s}]");
                 }
             }
@@ -610,6 +615,7 @@ impl Writer<'_> {
     }
 
     fn unconverted(&mut self, src: &str) -> String {
+        self.now.uses.insert("unconverted");
         let src = src.trim();
         if !src.contains('\n') && src.len() < 200 {
             return format!("#unconverted({})", string(src));

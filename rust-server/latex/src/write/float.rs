@@ -179,6 +179,7 @@ impl Writer<'_> {
                 let inner = self.arrange(body);
                 let c = caption.as_ref().map(|c| self.inlines(c, At::default()).trim().to_owned());
                 let c = c.filter(|c| !c.is_empty()).map(|c| format!(", caption: [{c}]")).unwrap_or_default();
+                self.now.uses.insert("parts");
                 let s = format!("part({inner}{c})");
                 match self.label(*target) {
                     l if l.is_empty() => s,

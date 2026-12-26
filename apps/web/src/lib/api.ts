@@ -57,13 +57,7 @@ const filePath = (projectId: string, path: string) =>
   `/projects/${projectId}/files/${encodeFilePath(path)}`;
 const githubPath = (projectId: string, action: string) =>
   `/github/projects/${projectId}/github/${action}`;
-export type LatexImport = Project & { report: string[]; documents: string[] };
-
-const importQuery = (values: Record<string, string | undefined>) => {
-  const parts = Object.entries(values).map(([key, value]) => value && `${key}=${encodeURIComponent(value)}`);
-  const query = parts.filter(Boolean).join("&");
-  return query && `?${query}`;
-};
+export type LatexImport = Project & { report: string[] };
 
 const templatePath = (slug: string, rest: string) => `/templates/${encodeURIComponent(slug)}/${rest}`;
 
@@ -89,17 +83,14 @@ export const api = {
     delete: (id: string) => send<Ok>("DELETE", `/projects/${id}`),
     /** Create a project from a .zip archive (the raw bytes are the request body). */
     importZip: (file: Blob, name?: string) =>
-      request<Project>(`/projects/import-zip${importQuery({ name })}`, {
+      request<Project>(`/projects/import-zip${name ? `?name=${encodeURIComponent(name)}` : ""}`, {
         method: "POST",
         headers: { "Content-Type": "application/zip" },
         body: file,
       }),
-    /**
-     * Create a project from a .tex file or a .zip of a LaTeX project. `report` lists what wasn't converted, or was
-     * changed; `documents` the paths of the other documents in the zip, one of which `document` asks for.
-     */
-    importLatex: (file: Blob, name?: string, document?: string) =>
-      request<LatexImport>(`/projects/import-latex${importQuery({ name, document })}`, {
+    /** Create a project from a .tex file or a .zip of a LaTeX project. `report` lists what wasn't converted, or was changed. */
+    importLatex: (file: Blob, name?: string) =>
+      request<LatexImport>(`/projects/import-latex${name ? `?name=${encodeURIComponent(name)}` : ""}`, {
         method: "POST",
         headers: { "Content-Type": "application/octet-stream" },
         body: file,

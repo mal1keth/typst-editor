@@ -36,6 +36,7 @@
   columns: 1,
   title-page: false,
   size: 10pt,
+  section-numbering: "1.1",
   body,
 ) = {
   set document(title: title)
@@ -60,7 +61,7 @@
   show figure: set block(breakable: true, above: 1.5em, below: 1.5em)
   show figure.where(kind: table): set figure.caption(position: top)
   show figure.caption: set text(size: 0.9em)
-  set heading(numbering: "1.1")
+  set heading(numbering: section-numbering)
   show figure.where(kind: "reference"): it => block(width: 100%, above: 0.65em, below: 0.65em, align(start, it.body))
   show ref: it => {
     let el = it.element

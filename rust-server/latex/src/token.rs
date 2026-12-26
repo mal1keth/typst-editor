@@ -38,7 +38,7 @@ pub enum Tok {
 }
 
 /// Where a token was read: a file number and a byte offset.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Pos {
     pub file: u16,
     pub at: u32,
@@ -161,6 +161,7 @@ pub fn plain(tokens: &[Token]) -> String {
     s.trim().to_owned()
 }
 
+#[derive(Clone)]
 enum Src {
     File {
         id: u16,
@@ -173,7 +174,7 @@ enum Src {
 }
 
 /// A stack of files and token lists.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Reader {
     stack: Vec<Src>,
     names: HashMap<String, Rc<str>>,
@@ -207,6 +208,12 @@ impl Reader {
             self.opened.insert(id);
         }
         self.stack.push(Src::File { id, text, at: 0, line_start: true });
+    }
+
+    /// The file being read.
+    pub fn here(&self) -> Option<u16> {
+        let file = |s: &Src| if let Src::File { id, .. } = s { Some(*id) } else { None };
+        self.stack.iter().rev().find_map(file).filter(|id| *id != Pos::NONE.file)
     }
 
     /// Drops every file and token still waiting.

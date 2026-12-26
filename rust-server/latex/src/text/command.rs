@@ -154,7 +154,7 @@ impl Parser<'_> {
         let dirs = || std::iter::once("").chain(self.front.image_dirs.iter().map(String::as_str));
         let names = [(name, &good[..]), (stem, &good[..]), (name, &bad[..])];
         let find = |at| names.iter().find_map(|(n, exts)| dirs().find_map(|d| p.find_in(at, &format!("{d}{n}"), exts)));
-        let found = (p.dirs().into_iter().find_map(find))
+        let found = (p.dirs().into_iter().chain([self.x.folder()]).find_map(find))
             .filter(|id| good.iter().chain(&bad).any(|e| ext(p.path(*id)).eq_ignore_ascii_case(e)));
         match found {
             Some(id) => {
@@ -521,7 +521,10 @@ impl Parser<'_> {
                 self.x.opt();
                 if n != "printbibliography" {
                     let b = self.x.name_arg();
-                    self.bib_files.extend(b.split(',').map(|s| s.trim().to_owned()));
+                    // The path of one that is next to the file being read: it is looked for at the end.
+                    let path = |s: &str| self.x.find(s, &["bib"]).map_or(s, |id| self.x.project.path(id)).to_owned();
+                    let files: Vec<String> = b.split(',').map(|s| path(s.trim())).collect();
+                    self.bib_files.extend(files);
                 }
                 if n.ends_with("bibliography") && !std::mem::replace(&mut self.saw_bibliography, true) {
                     f.block(Blk::Bibliography);
@@ -548,7 +551,7 @@ impl Parser<'_> {
                 let lang = if n == "inputminted" { self.x.name_arg() } else { String::new() };
                 let file = self.x.name_arg();
                 let p = self.x.project;
-                match p.find(&file, &["tex", "txt"]).and_then(|id| std::str::from_utf8(p.bytes(id)).ok()) {
+                match self.x.find(&file, &["tex", "txt"]).and_then(|id| std::str::from_utf8(p.bytes(id)).ok()) {
                     Some(text) => {
                         self.x.count(text.len() as u64);
                         f.block(Blk::Verbatim { lang, text: crate::project::clean(text.to_owned()) });

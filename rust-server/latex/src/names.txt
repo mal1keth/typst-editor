@@ -195,8 +195,8 @@ futurelet everypar write expandafter catcode special pdfliteral rule settowidth 
 frac binom vec mat cases sqrt root abs norm floor ceil round lr mid attach scripts limits stretch underline overline
 cancel op upright italic bold sans mono serif cal scr frak bb display inline script sscript class hat tilde macron dot
 breve caron acute grave circle arrow thin med thick quad wide space dif Dif text image table figure link ref cite list
-enum box block grid align place pad hide h v none auto true false let set show type sub super paper proof theorem
-unconverted algorithm subfigure appendix bar diaer planck star square triangle loop
+enum box block grid align place pad hide h v none auto true false let set show type sub super bar diaer planck star
+square triangle loop
 
 # Words that already name what a reference points at.
 : naming
@@ -217,7 +217,9 @@ cite-author cite-year cite-parts cite-text calc sys bibliography columns scale r
 colbreak pagebreak linebreak parbreak smallcaps sub super underline overline strike upper lower lorem numbering here
 target html pdf symbol array dictionary function bytes arguments module content datetime duration decimal float bool
 length ratio angle fraction selector tiling gradient alignment direction relative csv json read xml yaml toml cbor
-ellipse divider title luma rgb cmyk oklab oklch
+ellipse divider title luma rgb cmyk oklab oklch smartquote pattern location emoji range black gray silver white navy blue
+aqua teal eastern purple fuchsia maroon red orange yellow olive green lime ltr rtl ttb btt start left center right end top
+horizon bottom
 
 # Alphabets, and the names `Parser::font` has for them.
 : font

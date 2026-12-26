@@ -1,6 +1,7 @@
 //! The document outside formulas: LaTeX commands and environments to a small document tree.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::rc::Rc;
 use std::time::Instant;
 
 use crate::expand::{key_values, Expander};
@@ -49,6 +50,7 @@ struct Algo {
     e2: bool,
 }
 
+#[derive(Clone)]
 pub struct Parser<'a> {
     pub x: Expander<'a>,
     pub limits: Limits,
@@ -58,6 +60,8 @@ pub struct Parser<'a> {
     pub operators: BTreeMap<String, String>,
     pub targets: Vec<Target>,
     pub label_of: HashMap<String, usize>,
+    /// The first target of the text being read; a label of an earlier one can be used again.
+    first_target: usize,
     /// What `\label` names now.
     pub cur: Option<usize>,
     pub front: Front,
@@ -105,6 +109,8 @@ pub struct Parser<'a> {
     pub bib_own: Vec<crate::bib::Entry>,
     /// The entries of lists of references: key, and whether the author is known.
     listed: Vec<(String, bool)>,
+    /// The document's bibliography, once it is read.
+    bib: Option<Rc<[crate::bib::Entry]>>,
     bib_style: String,
     cite_all: bool,
     class: Class,
@@ -367,7 +373,11 @@ fn put_references(blocks: &mut Vec<Blk>, list: &mut Option<Vec<Blk>>) {
     }
 }
 
-pub fn parse(project: &Project, main: u16, limits: Limits, start: Instant) -> Result<Document, Error> {
+/// What has been read, and the parser as that ends.
+pub type Parsed<'a> = (Parser<'a>, Result<Document, Error>);
+
+/// Reads the document `main`.
+pub fn parse(project: &Project, main: u16, limits: Limits, start: Instant) -> Parsed<'_> {
     let mut p = Parser {
         x: Expander::new(project, limits, start),
         limits,
@@ -377,6 +387,7 @@ pub fn parse(project: &Project, main: u16, limits: Limits, start: Instant) -> Re
         operators: BTreeMap::new(),
         targets: Vec::new(),
         label_of: HashMap::new(),
+        first_target: 0,
         cur: None,
         front: Front::default(),
         qed_here: false,
@@ -406,40 +417,57 @@ pub fn parse(project: &Project, main: u16, limits: Limits, start: Instant) -> Re
         bib_files: Vec::new(),
         bib_own: Vec::new(),
         listed: Vec::new(),
+        bib: None,
         bib_style: String::new(),
         cite_all: false,
         class: Class::default(),
         saw_bibliography: false,
     };
-    p.x.r.push_file(main, project.text(main));
-    let blocks = p.flow(End::File);
-    if let Some(why) = p.x.over {
-        return Err(Error::Limit(why));
-    }
-    let others = project.documents().filter(|id| !p.x.r.opened.contains(id));
-    let others: Vec<String> = others.map(|id| project.path(id).to_owned()).collect();
-    for path in &others {
-        p.x.report.add("document", format!("`{path}` is a document of its own and was not imported"), Pos::NONE);
-    }
-    let doc = Document { others, ..p.finish(blocks, main) };
-    match doc.over {
-        Some(why) => Err(Error::Limit(why)),
-        None => Ok(doc),
-    }
+    let doc = p.whole(main);
+    (p, doc)
 }
 
-impl Parser<'_> {
-    fn finish(mut self, blocks: Vec<Blk>, main: u16) -> Document {
+impl<'a> Parser<'a> {
+    /// The file `id` that no document reads, as if it stood at the end of this one.
+    pub fn unread(&self, id: u16, limits: Limits) -> Parsed<'a> {
+        let mut p = self.clone();
+        (p.limits, p.x.limits, p.x.r.read, p.x.expansions) = (limits, limits, 0, 0);
+        p.first_target = p.targets.len();
+        p.cur = None;
+        p.x.r.opened.clear();
+        p.silent = HashSet::from([id]);
+        let mut doc = match p.whole(id) {
+            Ok(doc) => doc,
+            e => return (p, e),
+        };
+        // There is no front for these here.
+        let front = std::mem::take(&mut doc.front);
+        let mut top = vec![vec![Inl::Styled(Style::Strong, front.title)]];
+        top.extend(front.authors.into_iter().map(|a| [a.name, vec![Inl::Space(false), Inl::Text(a.email)]].concat()));
+        top.extend(front.places.into_iter().map(|p| p.1).chain([front.date]));
+        let top = top.into_iter().map(Blk::Par).chain(front.summary).chain([Blk::Par(front.keywords)]);
+        doc.blocks.splice(0..0, top.filter(|b| !matches!(b, Blk::Par(v) if plain_text(v).trim().is_empty())));
+        (p, Ok(doc))
+    }
+
+    fn whole(&mut self, main: u16) -> Result<Document, Error> {
+        self.x.r.push_file(main, self.x.project.text(main));
+        let blocks = self.flow(End::File);
+        let doc = self.finish(blocks, main);
+        self.x.over.map_or(Ok(doc), |why| Err(Error::Limit(why)))
+    }
+
+    fn finish(&mut self, blocks: Vec<Blk>, main: u16) -> Document {
         let blocks = environment::loose_captions(blocks, &self.targets);
         let mut blocks = appendix_first(blocks, true);
         // The references of a paper that came with only its .bbl.
         let has_bib = !self.bib_files.is_empty() && self.bib_files.iter().all(|f| self.x.project.find(f, &["bib"]).is_some());
-        if !has_bib && self.listed.is_empty() && self.bib_own.is_empty() {
+        if self.bib.is_none() && !has_bib && self.listed.is_empty() && self.bib_own.is_empty() {
             let stem = self.x.project.path(main).rsplit_once('.').map(|(s, _)| s.to_owned()).unwrap_or_default();
             let bbl = self.x.project.find(&stem, &["bbl"]).or_else(|| {
                 // The only one. With several documents it may be another's, but versions of a paper share it.
                 let p = self.x.project;
-                let ours = self.saw_bibliography || !self.bib_files.is_empty() || p.documents().nth(1).is_none();
+                let ours = self.saw_bibliography || !self.bib_files.is_empty() || p.documents.len() == 1;
                 let mut all = p.all_with_ext("bbl").filter(|_| ours);
                 let first = all.next();
                 first.filter(|_| all.next().is_none())
@@ -521,10 +549,27 @@ impl Parser<'_> {
                 });
             }
         }
-        let files = std::mem::take(&mut self.bib_files);
-        let cited = std::mem::take(&mut self.cited);
-        let bib = if !self.listed.is_empty() { Vec::new() } else { self.bibliography(&files, &cited, self.cite_all) };
-        let mut pictures: Vec<u16> = self.images.into_keys().collect();
+        let mut files = self.bib_files.clone();
+        let mut cited = std::mem::take(&mut self.cited);
+        let mut more_bib = Vec::new();
+        let bib = match self.bib.take() {
+            Some(bib) => {
+                if !bib.is_empty() {
+                    bib.iter().for_each(|e| _ = cited.remove(&e.key));
+                    files.retain(|f| self.x.project.find(f, &["bib", "bbl"]).is_some());
+                    if !cited.is_empty() {
+                        more_bib = self.bibliography(&files, &cited, false);
+                    }
+                }
+                bib
+            }
+            None if !self.listed.is_empty() => Rc::default(),
+            None => self.bibliography(&files, &cited, self.cite_all).into(),
+        };
+        self.bib = Some(bib.clone());
+        let front = std::mem::take(&mut self.front);
+        self.front.image_dirs = front.image_dirs.clone();
+        let mut pictures: Vec<u16> = std::mem::take(&mut self.images).into_keys().collect();
         pictures.sort_unstable();
         let opened = self.x.r.opened.iter().copied();
         let mut inside: Vec<u16> = opened.filter(|id| !self.silent.contains(id) && self.x.project.typ(*id).is_some()).collect();
@@ -532,21 +577,20 @@ impl Parser<'_> {
         Document {
             pictures,
             blocks,
-            front: self.front,
-            targets: self.targets,
-            label_of: self.label_of,
-            held: self.held,
-            operators: self.operators,
+            front,
+            targets: self.targets.clone(),
+            label_of: self.label_of.clone(),
+            held: self.held.clone(),
+            operators: self.operators.clone(),
             theorems,
-            over: self.x.over,
-            report: self.x.report,
+            report: std::mem::take(&mut self.x.report),
             bib,
-            listed: self.listed,
+            more_bib,
+            listed: self.listed.clone(),
             main,
             inside,
             cite_all: self.cite_all,
-            others: Vec::new(),
-            class: self.class,
+            class: self.class.clone(),
             within,
         }
     }
@@ -574,7 +618,7 @@ impl Parser<'_> {
     }
 
     fn label_for(&mut self, name: &str, t: usize, pos: Pos) {
-        if self.label_of.contains_key(name) {
+        if self.label_of.get(name).is_some_and(|t| *t >= self.first_target) {
             self.x.report.add("label", format!("The label `{name}` is used twice; references go to the first"), pos);
             return;
         }

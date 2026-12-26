@@ -216,16 +216,14 @@ pub struct Document {
     pub report: crate::Report,
     /// The files of the pictures in the document.
     pub pictures: Vec<u16>,
-    pub bib: Vec<crate::bib::Entry>,
+    pub bib: Rc<[crate::bib::Entry]>,
+    /// The entries that only this file cites, when no document reads it.
+    pub more_bib: Vec<crate::bib::Entry>,
     pub listed: Vec<(String, bool)>,
     pub main: u16,
     /// Files with text that are read where they can't be files of their own.
     pub inside: Vec<u16>,
     pub cite_all: bool,
-    /// The paths of the documents that this one doesn't read.
-    pub others: Vec<String>,
-    /// Set when a limit was hit.
-    pub over: Option<&'static str>,
     pub class: Class,
     /// Counters that restart with each section.
     pub within: HashSet<&'static str>,

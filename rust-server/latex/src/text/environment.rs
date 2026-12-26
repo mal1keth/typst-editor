@@ -326,7 +326,7 @@ impl Parser<'_> {
                 f.in_line.clear();
                 f.files.clear();
                 self.silent = self.x.r.opened.clone();
-                self.x.report.found.iter_mut().filter(|n| n.0 == "unconverted").for_each(|n| n.0 = "preamble");
+                self.x.report.found.iter_mut().filter(|n| n.kind == "unconverted").for_each(|n| n.kind = "preamble");
                 let v = self.flow(End::File);
                 f.add(v);
             }

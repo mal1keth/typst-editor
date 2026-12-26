@@ -3,17 +3,18 @@
 
 mod float;
 mod inline;
+mod output;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 use std::time::Instant;
 
-use crate::names;
-use crate::project::Project;
-use crate::template::{build, Fill};
+use crate::math::reserved;
 use crate::text::{plain_text, Blk, Document, Inl, Item, ListKind, Reference, Style, TargetKind};
 use crate::token::Pos;
-use crate::{Converted, Error, Limits, Note};
+use crate::Limits;
+
+pub use output::Output;
 
 /// Where text is being written.
 #[derive(Clone, Copy, Default)]
@@ -50,10 +51,18 @@ struct Pass {
     /// Sections after `\\appendix`.
     in_appendix: HashSet<usize>,
     appendix: bool,
-    /// Parts of the template that the text itself doesn't show a need for.
+    /// Parts of the template that the text needs.
     uses: HashSet<&'static str>,
+    /// The operators and theorem functions in the file being written, and in the whole document.
+    names: HashSet<String>,
+    all_names: HashSet<String>,
     notes: Vec<(&'static str, String, Pos)>,
-    unnamed: usize,
+    /// Equations that got a label here, by the file they are in.
+    unnamed: (String, usize),
+    /// The files that another document has with another text.
+    copies: Vec<String>,
+    /// The LaTeX files that have a file here.
+    apart: HashSet<u16>,
     /// Figure kinds of the theorems, and whether they restart with each section.
     kinds: BTreeMap<String, bool>,
     /// How often each theorem counter is used.
@@ -67,12 +76,20 @@ struct Pass {
     files: BTreeMap<String, String>,
 }
 
+struct Operator {
+    name: String,
+    def: String,
+    /// The template has another by this name, or by the name of one that it uses.
+    local: bool,
+}
+
 struct Writer<'a> {
-    project: &'a Project,
+    /// What is there already.
+    out: &'a Output<'a>,
     doc: &'a Document,
-    /// The paths of the main file and of the template.
+    /// The paths of the document's own file and of its bibliography.
     main: String,
-    template: String,
+    bib: String,
     /// Typst names for the labels of each target, and for the citation keys that have an entry.
     names: HashMap<usize, String>,
     keys: HashMap<String, String>,
@@ -84,6 +101,8 @@ struct Writer<'a> {
     /// The whole document is written twice: which labels are there and which are used is known only then.
     first: Rc<Pass>,
     now: Pass,
+    /// The document's operators, each after those that it uses.
+    operators: Vec<Operator>,
     /// The theorem counter used most.
     main_counter: Option<String>,
     /// How many columns share the line where the writer is.
@@ -201,149 +220,39 @@ fn prose(b: &Blk) -> bool {
         || matches!(b, Blk::List { .. })
 }
 
+/// The theorem-like blocks of a kind.
+fn kind_selector(kind: &str) -> String {
+    format!("figure.where(kind: {})", string(kind))
+}
+
 fn theorem_function(env: &str) -> String {
     let s: String =
         env.trim_end_matches('*').chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' }).collect();
     let s = s.trim_matches('-').to_owned();
     let s = if env.ends_with('*') { format!("{s}-unnumbered") } else { s };
     let first = s.chars().next().is_some_and(|c| c.is_ascii_alphabetic());
-    let clash = names::is("typst", &s);
-    if !first || clash || s.is_empty() {
+    if !first || reserved(&s) || s.is_empty() {
         format!("{}-block", if first { s } else { format!("theorem-{s}").trim_end_matches('-').to_owned() })
     } else {
         s
     }
 }
 
-/// The whole project: the document's files, `template.typ`, the bibliography, the images and the report.
-pub fn project(project: &Project, doc: Document, limits: Limits, start: Instant) -> Result<Converted, Error> {
-    // Citation keys and labels as Typst labels.
-    let mut taken = HashMap::new();
-    let mut keys: HashMap<String, String> = HashMap::new();
-    for k in doc.bib.iter().map(|e| &e.key).chain(doc.listed.iter().map(|(key, _)| key)) {
-        if !keys.contains_key(k) {
-            keys.insert(k.clone(), unique(label_name(k), &mut taken));
-        }
-    }
-    let labels = doc.targets.iter().enumerate().filter_map(|(i, t)| Some((i, t.labels.first()?)));
-    let names = labels.map(|(i, l)| (i, unique(label_name(l), &mut taken))).collect();
-    let has_bib = !doc.bib.is_empty();
-    let with_author = doc.listed.iter().filter(|(_, author)| *author).count();
-    let main = project.typ(doc.main).unwrap_or_else(|| "main.typ".into());
-    let mut w = Writer {
-        project,
-        doc: &doc,
-        template: project.free("template"),
-        main,
-        names,
-        keys,
-        taken,
-        own_list: !doc.listed.is_empty(),
-        author_year: doc.class.author_year && (doc.listed.is_empty() || with_author * 2 > doc.listed.len()),
-        first: Rc::default(),
-        now: Pass::default(),
-        main_counter: None,
-        share: 1,
-        start,
-        limits,
-        size: 0,
-        over: None,
-    };
-    let at = At { top: true, ..At::default() };
-    w.write_front();
-    w.blocks(&doc.blocks, at);
-    let counted = w.now.counters.iter();
-    w.main_counter = counted.max_by_key(|(c, n)| (matches!(c.as_str(), "theorem" | "thm"), **n)).map(|(c, _)| c.clone());
-    if w.own_list {
-        // A list can be in a part that isn't written.
-        w.keys.retain(|k, _| w.now.entries.contains(k));
-    }
-    w.first = Rc::new(std::mem::take(&mut w.now));
-    w.size = 0;
-    let front = w.write_front();
-    let mut body = w.blocks(&doc.blocks, at);
-    if has_bib && !w.now.bibliography {
-        body.push_str("\n\n");
-        body.push_str(&w.block(&Blk::Bibliography, at));
-    }
-    if body.len() + w.now.files.values().map(String::len).sum::<usize>() > limits.output_bytes {
-        w.over = Some(TOO_LARGE);
-    }
-    let main = w.file(&w.main, &format!("{front}\n\n{body}"));
-    let mut done = std::mem::take(&mut w.now);
-    done.files.insert(w.main.clone(), main);
-    // Every file of the document uses these, so they are where the helpers are.
-    let used: HashSet<&str> = done.files.values().flat_map(|s| words(s)).collect();
-    let operators = doc.operators.iter().filter(|(n, _)| used.contains(&n[..]));
-    let mut own: String = operators.map(|(name, def)| format!("#let {name} = {}\n", w.fill(def))).collect();
-    own.extend(done.theorems.iter().map(|(name, def)| format!("#let {name} = {def}\n")));
-    if let Some(why) = w.over {
-        return Err(Error::Limit(why));
-    }
-    let template = placed(&template(&doc, &done, &own), &w.template);
-    let main = done.files.remove(&w.main).unwrap_or_default();
-    let mut files = vec![(w.main.clone(), main.into_bytes()), (w.template.clone(), template.into_bytes())];
-    if has_bib {
-        let s = crate::bib::write(&doc.bib, |k| w.keys.get(k).cloned().unwrap_or_else(|| label_name(k)));
-        files.push(("references.bib".into(), s.into_bytes()));
-    }
-    files.extend(doc.pictures.iter().map(|id| (project.path(*id).to_owned(), project.bytes(*id).to_vec())));
-    let mut report = crate::Report { found: doc.report.found.clone() };
-    for (kind, text, pos) in done.notes {
-        report.add(kind, text, pos);
-    }
-    for id in doc.inside.iter().filter(|id| project.bytes(**id).len() > LONG) {
-        if !project.typ(*id).is_some_and(|path| done.files.contains_key(&path)) {
-            let what = "is read where it can't be a file of its own, such as in a paragraph, a table or a figure, so its text stays there";
-            report.add("inside", format!("`{}` {what}", project.path(*id)), Pos::NONE);
-        }
-    }
-    files.extend(done.files.into_iter().map(|(path, text)| (path, text.into_bytes())));
-    let note = |(kind, text, pos, count)| {
-        let (file, line) = project.place(pos).unzip();
-        Note { kind, text, file, line, count }
-    };
-    let notes: Vec<Note> = report.found.into_iter().map(note).collect();
-    files.push(("import-report.md".into(), report_text(&notes).into_bytes()));
-    let title = plain_text(&doc.front.title).trim().to_owned();
-    Ok(Converted { files, title: (!title.is_empty()).then_some(title), notes, documents: doc.others.clone() })
+/// What a file that no document reads takes over from the document it is converted with.
+pub struct Scope {
+    /// Where the document is.
+    pub path: String,
+    first: Rc<Pass>,
+    main_counter: Option<String>,
+    bib: String,
 }
 
-/// The template with the parts that the files need, and the document's `own` definitions.
-fn template(doc: &Document, done: &Pass, own: &str) -> String {
-    let mut uses = done.uses.clone();
-    let theorem = |k: &String| format!("figure.where(kind: {})", string(k));
-    let theorems: Vec<String> = done.kinds.keys().map(theorem).collect();
-    let mut resets: Vec<String> = Vec::new();
-    let equations = doc.within.contains("equation") && uses.contains("equations");
-    if equations {
-        resets.push("math.equation".into());
-    }
-    if doc.within.contains("figure") || doc.within.contains("table") {
-        resets.extend(["figure.where(kind: image)".into(), "figure.where(kind: table)".into()]);
-        uses.insert("within-figures");
-    }
-    resets.extend(done.kinds.iter().filter(|k| *k.1).map(|k| theorem(k.0)));
-    if resets.is_empty() {
-        uses.insert("no-within-numbers");
-    } else {
-        uses.extend(["within", "within-numbers", "headings"]);
-        if uses.contains("refs") && resets.len() > usize::from(equations) {
-            uses.insert("refs-within");
-        }
-    }
-    let fill = Fill {
-        headings: doc.class.section_numbering.unwrap_or("1.1"),
-        equation: if equations || resets.is_empty() { "equation-number" } else { "\"(1)\"" },
-        theorems: match &theorems[..] {
-            [_, _, ..] => format!("selector.or({})", theorems.join(", ")),
-            _ => theorems.concat(),
-        },
-        resets,
-    };
-    let has = |text: &str| own.contains(text) || done.files.values().any(|s| s.contains(text));
-    let own = if own.is_empty() { String::new() } else { format!("\n// The document's operators and statements.\n{own}") };
-    build(&uses, has, &fill) + &own
+/// What `paper` is told of a document's numbers.
+#[derive(Clone, PartialEq)]
+struct Settings {
+    headings: &'static str,
+    /// The counters that restart with each section, as a Typst array.
+    restart: String,
 }
 
 /// The words in Typst source that can be names; `rank-1` is itself and also `rank` less one.
@@ -351,27 +260,173 @@ pub(crate) fn words(s: &str) -> impl Iterator<Item = &str> {
     s.split(|c: char| !(c.is_alphanumeric() || c == '-')).flat_map(|w| [w, w.split('-').next().unwrap_or(w)])
 }
 
-fn report_text(notes: &[Note]) -> String {
-    let mut s = String::from("# Import report\n\n");
-    if notes.is_empty() {
-        s.push_str("Everything in the LaTeX source was converted.\n");
-        return s;
+/// The names of `all`, each after those that its definition uses.
+fn in_order(all: &BTreeMap<String, String>) -> Vec<&String> {
+    fn add<'d>(name: &str, all: &'d BTreeMap<String, String>, seen: &mut HashSet<&'d str>, out: &mut Vec<&'d String>) {
+        let Some((name, def)) = all.get_key_value(name).filter(|d| seen.insert(d.0)) else { return };
+        names_in(def).for_each(|n| add(n, all, seen, out));
+        out.push(name);
     }
-    s.push_str("What the import from LaTeX could not convert, or changed. Things marked \"unconverted\" are still in the document, in `#unconverted(...)` with their LaTeX source.\n\n");
-    for n in notes {
-        s.push_str(&format!("- {n}"));
-        s.push('\n');
-    }
-    s
+    let (mut seen, mut out) = (HashSet::new(), Vec::new());
+    all.keys().for_each(|name| add(name, all, &mut seen, &mut out));
+    out
 }
 
-impl Writer<'_> {
+/// The names that a definition uses.
+fn names_in(def: &str) -> impl Iterator<Item = &str> {
+    def.split('"').step_by(2).flat_map(words)
+}
+
+impl<'a> Writer<'a> {
+    fn new(out: &'a Output<'a>, doc: &'a Document, limits: Limits, start: Instant) -> Writer<'a> {
+        // Citation keys and labels as Typst labels.
+        let mut taken = HashMap::new();
+        let mut keys: HashMap<String, String> = HashMap::new();
+        for k in doc.bib.iter().map(|e| &e.key).chain(doc.listed.iter().map(|(key, _)| key)) {
+            if !keys.contains_key(k) {
+                keys.insert(k.clone(), unique(label_name(k), &mut taken));
+            }
+        }
+        // A label that a file has of its own isn't the one of the document around it.
+        let labels = doc.targets.iter().enumerate().filter_map(|(i, t)| Some((i, t.labels.first()?)));
+        let labels = labels.filter(|(i, l)| doc.label_of.get(*l).is_none_or(|t| t == i));
+        let names = labels.map(|(i, l)| (i, unique(label_name(l), &mut taken))).collect();
+        let with_author = doc.listed.iter().filter(|(_, author)| *author).count();
+        Writer {
+            out,
+            doc,
+            main: out.path_of(doc.main),
+            bib: String::new(),
+            names,
+            keys,
+            taken,
+            own_list: !doc.listed.is_empty(),
+            author_year: doc.class.author_year && (doc.listed.is_empty() || with_author * 2 > doc.listed.len()),
+            first: Rc::default(),
+            now: Pass::default(),
+            operators: Vec::new(),
+            main_counter: None,
+            share: 1,
+            start,
+            limits,
+            size: 0,
+            over: None,
+        }
+    }
+
+    /// Writes the document, or with a `scope` the file that no document reads. The others are in
+    /// `now.files`.
+    fn run(&mut self, scope: Option<&Scope>) -> (String, Settings) {
+        let doc = self.doc;
+        let at = At { top: true, ..At::default() };
+        self.write_front();
+        self.blocks(&doc.blocks, at);
+        let counted = self.now.counters.iter();
+        self.main_counter = counted.max_by_key(|(c, n)| (matches!(c.as_str(), "theorem" | "thm"), **n)).map(|(c, _)| c.clone());
+        let mut first = std::mem::take(&mut self.now);
+        if let Some(scope) = scope {
+            first.written.extend(&scope.first.written);
+            first.in_appendix.extend(&scope.first.in_appendix);
+            first.entries.extend(scope.first.entries.iter().cloned());
+            self.main_counter = scope.main_counter.clone().or(self.main_counter.take());
+        }
+        if self.own_list {
+            // A list can be in a part that isn't written.
+            self.keys.retain(|k, _| first.entries.contains(k));
+        }
+        self.first = Rc::new(first);
+        self.now = Pass::default();
+        self.size = 0;
+        self.write_operators();
+        let mut front = self.write_front();
+        let mut body = self.blocks(&doc.blocks, at);
+        let settings = self.settings();
+        if body.len() + self.now.files.values().map(String::len).sum::<usize>() > self.limits.output_bytes {
+            self.over = Some(TOO_LARGE);
+        }
+        if scope.is_none() {
+            if !doc.bib.is_empty() && !self.now.bibliography {
+                body.push_str("\n\n");
+                body.push_str(&self.block(&Blk::Bibliography, at));
+            }
+            // The first document's are the defaults.
+            let main = self.out.settings.as_ref().unwrap_or(&settings);
+            if main.headings != settings.headings && self.now.uses.contains("headings") {
+                front.push(format!("section-numbering: \"{}\"", settings.headings));
+            }
+            if main.restart != settings.restart {
+                front.push(format!("restart: {}", settings.restart));
+            }
+            let front = if front.is_empty() { String::new() } else { format!(".with(\n{},\n)", indent(&front.join(",\n"), 2)) };
+            body = format!("#show: paper{front}\n\n{body}");
+        }
+        if scope.is_some() && body.trim().is_empty() {
+            self.over = Some("Nothing in them is text");
+        }
+        let names = std::mem::take(&mut self.now.names);
+        let text = self.file(&self.main, &body, &names);
+        self.now.all_names.extend(names);
+        (text, settings)
+    }
+
+    fn write_operators(&mut self) {
+        let (doc, there) = (self.doc, &self.out.definitions);
+        let all: BTreeMap<String, String> = doc.operators.iter().map(|(name, def)| (name.clone(), self.fill(def))).collect();
+        let mut local: HashSet<&str> = HashSet::new();
+        for name in in_order(&all) {
+            let def = &all[name];
+            let differs = there.get(name).is_some_and(|d| d != def);
+            if differs || names_in(def).any(|n| n != name && local.contains(n)) {
+                local.insert(name);
+            }
+            self.operators.push(Operator { name: name.clone(), def: def.clone(), local: local.contains(&name[..]) });
+        }
+        self.now.function_names = all.into_keys().map(|name| (name, 1)).collect();
+    }
+
+    /// The operators among `names`, and those that these use.
+    fn needed<'s>(&'s self, names: &'s HashSet<String>) -> Vec<&'s Operator> {
+        let mut used: HashSet<&str> = names.iter().map(|n| &n[..]).collect();
+        let mut out: Vec<&Operator> = Vec::new();
+        for o in self.operators.iter().rev() {
+            if used.contains(&o.name[..]) {
+                used.extend(names_in(&o.def));
+                out.push(o);
+            }
+        }
+        out.reverse();
+        out
+    }
+
+    /// Asks the template for the parts that the document's numbers need.
+    fn settings(&mut self) -> Settings {
+        let (doc, uses) = (self.doc, &mut self.now.uses);
+        let mut restart: Vec<String> = Vec::new();
+        let equations = doc.within.contains("equation") && uses.contains("equations");
+        if equations {
+            restart.push("math.equation".into());
+        }
+        if doc.within.contains("figure") || doc.within.contains("table") {
+            restart.extend(["figure.where(kind: image)".into(), "figure.where(kind: table)".into()]);
+            uses.insert("within-figures");
+        }
+        restart.extend(self.now.kinds.iter().filter(|k| *k.1).map(|k| kind_selector(k.0)));
+        if !restart.is_empty() {
+            uses.extend(["within", "headings"]);
+            if uses.contains("refs") && restart.len() > usize::from(equations) {
+                uses.insert("refs-within");
+            }
+        }
+        let comma = if restart.len() == 1 { "," } else { "" };
+        Settings { headings: doc.class.section_numbering.unwrap_or("1.1"), restart: format!("({}{comma})", restart.join(", ")) }
+    }
+
     fn check(&mut self, n: usize) -> bool {
         self.size += n;
         if self.size > self.limits.output_bytes * 4 {
             self.over = Some(TOO_LARGE);
         } else if self.start.elapsed() > self.limits.time {
-            self.over = Some("The conversion took too long");
+            self.over = Some(crate::TOO_LONG);
         }
         self.over.is_none()
     }
@@ -508,10 +563,15 @@ impl Writer<'_> {
                     name
                 };
                 self.now.theorems.insert(name.clone(), def);
+                self.now.names.insert(name.clone());
+                self.now.uses.insert("theorems");
                 let title = self.title(title.as_ref());
                 format!("#{name}{title}{}{}", self.content(body, at), self.label(*target))
             }
-            Blk::Proof { title, body } => format!("#proof{}{}", self.title(title.as_ref()), self.content(body, at)),
+            Blk::Proof { title, body } => {
+                self.now.uses.insert("proof");
+                format!("#proof{}{}", self.title(title.as_ref()), self.content(body, at))
+            }
             Blk::Aligned(how, v) => {
                 // A formula or a figure is centered already.
                 let own = v.iter().all(|b| matches!(b, Blk::Table(_) | Blk::Float { .. }))
@@ -533,14 +593,14 @@ impl Writer<'_> {
             Blk::Bibliography if !doc.bib.is_empty() && !std::mem::replace(&mut self.now.bibliography, true) => {
                 let style = if self.author_year { "apa" } else { "ieee" };
                 let full = if doc.cite_all { ", full: true" } else { "" };
-                let file = path("references.bib");
+                let file = path(&self.bib);
                 format!("#bibliography({file}, title: [References], style: \"{style}\"{full})")
             }
             Blk::Bibliography | Blk::Line(_) => String::new(),
             Blk::References(v) => self.references(v),
             Blk::Appendix => {
                 self.now.appendix = true;
-                self.now.uses.insert("headings");
+                self.now.uses.extend(["headings", "appendix"]);
                 "#show: appendix".into()
             }
             Blk::Outline => "#outline()".into(),
@@ -548,30 +608,57 @@ impl Writer<'_> {
         }
     }
 
-    /// The text of the file at `path`.
-    fn file(&self, path: &str, body: &str) -> String {
-        placed(&format!("#import {}: *\n\n{body}\n", self::path(&self.template)), path)
+    /// The text of the file at `path`, which uses `names`.
+    fn file(&self, path: &str, body: &str, names: &HashSet<String>) -> String {
+        // What the template has for another document by the same name.
+        let differs = |t: &(&String, &String)| self.out.definitions.get(t.0).is_some_and(|d| d != t.1);
+        let theorems = self.now.theorems.iter().filter(|t| names.contains(t.0)).filter(differs);
+        let operators = self.needed(names).into_iter().filter(|o| o.local).map(|o| (&o.name, &o.def));
+        let own: String = operators.chain(theorems).map(|(name, def)| format!("#let {name} = {def}\n")).collect();
+        placed(&format!("#import {}: *\n{own}\n{body}\n", self::path(&self.out.template)), path)
     }
 
     /// A file of the document. Where it doesn't read as it did the first time, its text stays in place.
     fn include(&mut self, id: u16, body: &[Blk], at: At) -> String {
+        let project = self.out.project;
+        let stem = |path: &str| {
+            let name = path.rsplit('/').next().unwrap_or(path);
+            name.trim_end_matches(".typ").to_owned()
+        };
+        let path = project.typ(id);
+        // Numbered for each file, so that a file reads the same wherever it is used.
+        let labels = format!("{}-", label_name(&stem(path.as_deref().unwrap_or_default())));
+        let around = std::mem::replace(&mut self.now.unnamed, (labels, 0));
+        let names = std::mem::take(&mut self.now.names);
         let body = self.blocks(body, at);
-        let Some(path) = self.project.typ(id).filter(|_| !body.trim().is_empty()) else { return body };
-        let text = self.file(&path, &body);
+        self.now.unnamed = around;
+        let names = std::mem::replace(&mut self.now.names, names);
+        self.now.all_names.extend(names.iter().cloned());
+        let Some(mut path) = path.filter(|_| !body.trim().is_empty()) else { return body };
+        let text = self.file(&path, &body, &names);
+        if self.out.files.get(&path).is_some_and(|t| *t != text.as_bytes()) {
+            // Another document reads it with another result.
+            path = self.out.free(&format!("{}-{}", path.trim_end_matches(".typ"), stem(&self.main)), &text);
+            if !self.now.copies.contains(&path) {
+                self.now.copies.push(path.clone());
+            }
+        }
         if path == self.main || self.now.files.get(&path).is_some_and(|t| *t != text) {
             if text.len() > LONG {
                 let what =
                     "is read more than once and differs each time; one text is in its file, the others where they are read";
-                self.now.notes.push(("inside", format!("`{}` {what}", self.project.path(id)), Pos::NONE));
+                self.now.notes.push(("inside", format!("`{}` {what}", project.path(id)), Pos::NONE));
             }
+            self.now.names.extend(names);
             return body;
         }
+        self.now.apart.insert(id);
         self.now.files.insert(path.clone(), text);
         format!("#include {}", self::path(&path))
     }
 
     fn references(&mut self, v: &[Reference]) -> String {
-        self.now.uses.insert("refs");
+        self.now.uses.extend(["refs", "references"]);
         let mut out = vec!["#heading(numbering: none)[References]".to_owned()];
         for r in v {
             let mut s = "#reference".to_owned();
@@ -635,6 +722,7 @@ impl Writer<'_> {
     }
 
     fn steps(&mut self, v: &[Blk]) -> String {
+        self.now.uses.insert("steps");
         // What stands before the first line, then the lines with their depths.
         let mut parts: Vec<(usize, Vec<String>)> = vec![(0, Vec::new())];
         for b in v {
@@ -660,7 +748,8 @@ impl Writer<'_> {
         format!("steps[\n{}\n]", indent(&all.join("\n\n"), 2))
     }
 
-    fn write_front(&mut self) -> String {
+    /// The arguments of `paper`.
+    fn write_front(&mut self) -> Vec<String> {
         let doc = self.doc;
         let f = &doc.front;
         let mut a: Vec<String> = Vec::new();
@@ -728,9 +817,6 @@ impl Writer<'_> {
         if let Some(s) = doc.class.size {
             a.push(format!("size: {s}"));
         }
-        if a.is_empty() {
-            return "#show: paper".into();
-        }
-        format!("#show: paper.with(\n{},\n)", indent(&a.join(",\n"), 2))
+        a
     }
 }
