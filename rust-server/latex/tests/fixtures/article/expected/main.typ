@@ -11,6 +11,7 @@
     We watch the water rise and fall for 30~days. It does so twice a day.
   ],
   paper: "a4",
+  margin: (left: 1.64in, right: 1.64in, top: 1.73in, bottom: 1.73in),
   size: 11pt,
 )
 
@@ -58,7 +59,7 @@ Item~#link(<it:ink>)[1] matters.
 / High water: The top.
 / Low water: The bottom.
 
-#quote(block: true)[The sea is patient.]
+#quote(block: true)[#text(size: 0.9em)[The sea is patient.]]
 
 #align(center)[Centred words.]
 

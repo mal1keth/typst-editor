@@ -6,6 +6,7 @@ use std::rc::Rc;
 use std::time::Instant;
 
 use crate::names;
+use crate::page::Page;
 use crate::project::Project;
 use crate::text::number_text;
 use crate::token::{plain, source, split, unbraced, Cat, Pos, Reader, Tok, Token, MAX_NAME};
@@ -95,9 +96,10 @@ pub struct Expander<'a> {
     theorem_style: String,
     pub counters_within: HashMap<String, String>,
     pub packages: HashSet<String>,
+    pub page: Page,
     loaded: HashSet<String>,
     /// Reading a package's file: only plain definitions count.
-    in_package: bool,
+    pub in_package: bool,
     /// Reading the name in `\csname...\endcsname`.
     in_csname: bool,
     /// Reading what `\if` compares, where `\relax` counts.
@@ -137,6 +139,7 @@ impl<'a> Expander<'a> {
             theorem_style: "plain".into(),
             counters_within: HashMap::new(),
             packages: HashSet::new(),
+            page: Page::default(),
             loaded: HashSet::new(),
             in_package: false,
             in_csname: false,
@@ -1217,7 +1220,8 @@ impl<'a> Expander<'a> {
             }
             "endinput" => self.r.end_file(),
             "usepackage" | "RequirePackage" => {
-                let opts = self.opt().map(|t| plain(&t)).unwrap_or_default();
+                let given = self.opt().unwrap_or_default();
+                let opts = plain(&given);
                 let names = self.name_arg();
                 self.opt();
                 for n in names.split(',').map(str::trim).filter(|n| !n.is_empty()) {
@@ -1229,7 +1233,9 @@ impl<'a> Expander<'a> {
                     if n == "glossaries" && opts.split(',').any(|o| matches!(o.trim(), "smallcaps" | "smallcaps=true")) {
                         self.packages.insert("smallcaps".into());
                     }
+                    let page = self.page.clone();
                     self.load(n, "sty");
+                    self.page_package(n, &given, page);
                 }
             }
             "else" | "or" => drop(self.skip_branch(false)),
@@ -1323,7 +1329,7 @@ impl<'a> Expander<'a> {
         }
     }
 
-    /// Reads the plain definitions of a package or class that came with the project.
+    /// Reads the plain definitions and the page's sizes of a package or class that came with the project.
     pub fn load(&mut self, n: &str, ext: &str) {
         let Some(id) = self.project.find(n, &[ext]) else { return };
         if !self.project.is_text(id) || !self.loaded.insert(format!("{n}.{ext}")) || self.loaded.len() > 50 {
@@ -1334,18 +1340,34 @@ impl<'a> Expander<'a> {
         self.in_package = true;
         self.r.push(Token::new(Tok::Stop, Pos::NONE));
         self.r.push_file(id, self.project.text(id));
+        let (mut ifs, unsure) = (0_u32, self.page.unsure);
         while let Some(t) = self.raw() {
             match &t.tok {
                 Tok::Stop => break,
                 Tok::Cs(n) => {
                     let n = n.clone();
-                    if names::is("definition", &n) {
-                        self.primitive(&n, &t);
+                    self.page.unsure = unsure || ifs > 0;
+                    match &*n {
+                        "fi" => ifs = ifs.saturating_sub(1),
+                        "DeclareOption" => {
+                            if !self.star() {
+                                self.arg();
+                            }
+                            self.arg();
+                        }
+                        // `\ifthenelse{` and the like have no `\fi`.
+                        _ if n.starts_with("if") => match self.next_if(|t| t.nest() > 0) {
+                            Some(t) => self.r.push(t),
+                            None => ifs += 1,
+                        },
+                        _ if names::is("definition", &n) => drop(self.primitive(&n, &t)),
+                        _ => drop(self.set_page(&n)),
                     }
                 }
                 _ => {}
             }
         }
+        self.page.unsure = unsure;
         self.r.at_letter = at;
         self.in_package = was;
     }

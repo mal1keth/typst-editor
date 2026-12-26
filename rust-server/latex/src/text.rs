@@ -56,6 +56,8 @@ pub struct Parser<'a> {
     pub limits: Limits,
     pub depth: u32,
     pub display: bool,
+    /// How many `array`s the formula is in here.
+    pub arrays: u32,
     pub held: Vec<Vec<Inl>>,
     pub operators: BTreeMap<String, String>,
     pub targets: Vec<Target>,
@@ -67,6 +69,13 @@ pub struct Parser<'a> {
     pub front: Front,
     pub qed_here: bool,
     pub size: Option<&'static str>,
+    /// What `\footnotetext` says for each `\footnotemark` read, and how many marks it has.
+    marks: Vec<(Vec<Blk>, usize)>,
+    /// Those that have no text yet, by their number as written.
+    open_marks: HashMap<String, Vec<usize>>,
+    /// The group just read ended with a paragraph's end, or with a line break.
+    par_ended: bool,
+    line_ended: bool,
     pub cell_end: Option<String>,
     pub multicolumn: Option<Cell>,
     /// How many rows, and whether they go up from here.
@@ -133,6 +142,9 @@ pub struct Flow {
     /// Set by `\centering`, for the rest of the group.
     centered: bool,
     stepped: bool,
+    /// `\newpage` and the like, if the paragraph ends here: how much of `line` comes before, and whether
+    /// it ends the page or only the column.
+    page_end: Option<(usize, bool)>,
     /// Where files start (true) and end: how much of `line` comes before, then how many of `blocks`.
     in_line: Vec<(usize, u16, bool)>,
     files: Vec<(usize, u16, bool)>,
@@ -165,9 +177,15 @@ impl Flow {
         let (before, after): (Vec<_>, Vec<_>) =
             self.in_line.drain(..).filter(|m| m.0 <= first || m.0 >= last).partition(|m| m.0 <= first);
         self.files.extend(before.into_iter().map(|m| (self.blocks.len(), m.1, m.2)));
-        let v = tidy(line);
+        let page_end = self.page_end.take().filter(|(from, _)| line.iter().skip(*from).all(blank));
+        let v = sized(tidy(line));
         if !v.is_empty() {
             self.blocks.push(Blk::Par(v));
+        }
+        match (page_end, self.blocks.last_mut()) {
+            (Some((_, page)), Some(Blk::PageEnd(p))) => *p |= page,
+            (Some((_, page)), _) => self.blocks.push(Blk::PageEnd(page)),
+            _ => {}
         }
         self.files.extend(after.into_iter().map(|m| (self.blocks.len(), m.1, m.2)));
     }
@@ -312,11 +330,24 @@ fn ligature(s: &mut String, c: char) {
 }
 
 fn styled(set: &[Style], mut v: Vec<Inl>) -> Vec<Inl> {
-    if v.iter().all(|i| matches!(i, Inl::Space(_) | Inl::Break | Inl::Nbsp)) {
+    if v.iter().all(|i| matches!(i, Inl::Space(_) | Inl::Break | Inl::Nbsp | Inl::Fill | Inl::Gap(_))) {
         return v;
     }
     for s in set.iter().rev() {
-        v = vec![Inl::Styled(s.clone(), v)];
+        let Style::Size(_) = s else {
+            v = vec![Inl::Styled(s.clone(), v)];
+            continue;
+        };
+        // What has a size of its own keeps it.
+        let has = |i: &Inl| matches!(i, Inl::Styled(Style::Size(_), _));
+        let parts = v.chunk_by(|a, b| has(a) == has(b));
+        let wrapped = parts.flat_map(|p| {
+            let blank = |i: &Inl| matches!(i, Inl::Space(_) | Inl::Break);
+            let Some(from) = p.iter().position(|i| !blank(i)).filter(|_| !has(&p[0])) else { return p.to_vec() };
+            let to = p.iter().rposition(|i| !blank(i)).map_or(from, |i| i + 1);
+            [&p[..from], &[Inl::Styled(s.clone(), p[from..to].to_vec())], &p[to..]].concat()
+        });
+        v = wrapped.collect();
     }
     v
 }
@@ -328,7 +359,10 @@ fn restyle(set: &[Style], blocks: &mut [Blk]) {
                 let old = std::mem::take(v);
                 *v = styled(set, old);
             }
-            Blk::List { items, .. } => items.iter_mut().for_each(|i| restyle(set, &mut i.body)),
+            Blk::List { items, .. } => {
+                let set: Vec<Style> = set.iter().filter(|s| !matches!(s, Style::Size(_))).cloned().collect();
+                items.iter_mut().for_each(|i| restyle(&set, &mut i.body));
+            }
             Blk::Quote(v) | Blk::Aligned(_, v) | Blk::File(_, v) => restyle(set, v),
             _ => {}
         }
@@ -383,6 +417,7 @@ pub fn parse(project: &Project, main: u16, limits: Limits, start: Instant) -> Pa
         limits,
         depth: 0,
         display: false,
+        arrays: 0,
         held: Vec::new(),
         operators: BTreeMap::new(),
         targets: Vec::new(),
@@ -392,6 +427,10 @@ pub fn parse(project: &Project, main: u16, limits: Limits, start: Instant) -> Pa
         front: Front::default(),
         qed_here: false,
         size: None,
+        marks: Vec::new(),
+        open_marks: HashMap::new(),
+        par_ended: false,
+        line_ended: false,
         cell_end: None,
         multicolumn: None,
         multirow: None,
@@ -586,11 +625,12 @@ impl<'a> Parser<'a> {
             report: std::mem::take(&mut self.x.report),
             bib,
             more_bib,
+            marks: self.marks.clone(),
             listed: self.listed.clone(),
             main,
             inside,
             cite_all: self.cite_all,
-            class: self.class.clone(),
+            class: Class { page: self.x.page.clone(), ..self.class.clone() },
             within,
         }
     }
@@ -634,7 +674,7 @@ impl<'a> Parser<'a> {
 
     /// Tokens as running text.
     pub fn inlines_from(&mut self, tokens: &[Token]) -> Vec<Inl> {
-        flatten(self.blocks_from(tokens))
+        no_size(flatten(self.blocks_from(tokens)))
     }
 
     pub fn blocks_from(&mut self, tokens: &[Token]) -> Vec<Blk> {
@@ -744,6 +784,8 @@ impl<'a> Parser<'a> {
             self.step(&t, &mut f, end);
         }
         self.depth -= 1;
+        self.line_ended = matches!(f.line.iter().rfind(|i| !matches!(i, Inl::Space(_))), Some(Inl::Break));
+        self.par_ended = f.line.is_empty() && matches!(f.blocks.last(), Some(Blk::Par(_)));
         f.with_files(|id, body| {
             if !body.is_empty() {
                 return vec![Blk::File(id, body)];
@@ -828,6 +870,11 @@ impl<'a> Parser<'a> {
                         f.settle();
                     }
                     f.add(v);
+                    if self.par_ended {
+                        f.par();
+                    } else if self.line_ended {
+                        f.line.push(Inl::Break);
+                    }
                 }
                 Cat::Math => {
                     let second = self.x.r.raw();
@@ -853,32 +900,6 @@ impl<'a> Parser<'a> {
                 self.environment(&n, t.pos, f);
             }
             Tok::End(_) | Tok::Stop | Tok::File(_) => {}
-        }
-    }
-
-    /// What follows a TeX length or number: `=1em plus 2pt minus 1fill`, `=0pt`, `.5\textwidth`.
-    pub fn skip_length(&mut self) {
-        self.x.eat_ch('=');
-        loop {
-            self.x.skip_spaces();
-            while let Some(t) = self.x.raw() {
-                if !matches!(t.tok, Tok::Ch('0'..='9' | '.' | ',' | '+' | '-', _)) {
-                    self.x.r.push(t);
-                    break;
-                }
-            }
-            self.x.keyword(&["true"]);
-            let units = ["filll", "fill", "fil", "pt", "cm", "mm", "in", "em", "ex", "pc", "bp", "sp", "dd", "cc", "mu"];
-            if self.x.keyword(&units).is_none() {
-                match self.x.raw() {
-                    Some(t) if matches!(&t.tok, Tok::Cs(n) if names::is("length", n)) => {}
-                    Some(t) => self.x.r.push(t),
-                    None => return,
-                }
-            }
-            if self.x.keyword(&["plus", "minus"]).is_none() {
-                return;
-            }
         }
     }
 }

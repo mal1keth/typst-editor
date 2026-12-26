@@ -5,6 +5,7 @@
   authors: (
     (name: [I. Example]),
   ),
+  margin: (left: 1.86in, right: 1.86in, top: 1.69in, bottom: 1.69in),
 )
 
 = Claims

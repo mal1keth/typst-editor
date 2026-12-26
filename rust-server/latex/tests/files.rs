@@ -2,7 +2,8 @@
 
 use latex_import::{convert, Converted, Limits};
 
-const HEAD: &str = "\\documentclass{article}\n\\newtheorem{lemma}{Lemma}\\DeclareMathOperator{\\rank}{rk}\n\\begin{document}\n";
+/// A class whose page is not known, so that no document says how large it is.
+const HEAD: &str = "\\documentclass{own}\n\\newtheorem{lemma}{Lemma}\\DeclareMathOperator{\\rank}{rk}\n\\begin{document}\n";
 
 /// Converts `main.tex`, whose text is `body`, with the other files.
 fn run(body: &str, more: &[(&str, &str)]) -> Converted {
@@ -144,7 +145,7 @@ fn a_file_called_template() {
 }
 
 fn doc(body: &str) -> String {
-    format!("\\documentclass{{article}}\\begin{{document}}{body}\\end{{document}}")
+    format!("\\documentclass{{own}}\\begin{{document}}{body}\\end{{document}}")
 }
 
 /// The report's lines about whole files.
@@ -289,8 +290,8 @@ fn operators_in_operators() {
         format!("\\DeclareMathOperator{{\\zin}}{{{inner}}}\\DeclareMathOperator{{\\aout}}{{\\zin^2}}\\DeclareMathOperator{{\\id}}{{id}}")
     };
     let document =
-        |inner: &str| format!("\\documentclass{{article}}{}\\begin{{document}}$\\aout$ $\\id$\\end{{document}}", ops(inner));
-    let id = "\\documentclass{article}\\DeclareMathOperator{\\id}{Id}\\begin{document}$\\id$\\end{document}";
+        |inner: &str| format!("\\documentclass{{own}}{}\\begin{{document}}$\\aout$ $\\id$\\end{{document}}", ops(inner));
+    let id = "\\documentclass{own}\\DeclareMathOperator{\\id}{Id}\\begin{document}$\\id$\\end{document}";
     let more =
         [("main.tex", &document("in")[..]), ("v/same.tex", &document("in")), ("w/other.tex", &document("on")), ("x/id.tex", id)];
     let c = convert(more.map(|(p, s)| (p.to_owned(), s.as_bytes().to_vec())).into(), Limits::default()).unwrap();
@@ -334,7 +335,7 @@ fn files_kept_for_what_they_are() {
 /// The main document has names of its own for what the others define.
 #[test]
 fn other_documents_leave_the_main_one_alone() {
-    let ops = |def: &str, body: &str| format!("\\documentclass{{article}}{def}\\begin{{document}}{body}\\end{{document}}");
+    let ops = |def: &str, body: &str| format!("\\documentclass{{own}}{def}\\begin{{document}}{body}\\end{{document}}");
     let red = ops("\\DeclareMathOperator{\\red}{red}", "$\\red(X)$");
     let itself = ops("\\DeclareMathOperator{\\Cov}{\\Cov}", "$\\Cov(X)$");
     let ring = ops("\\DeclareMathOperator{\\opb}{x\\opc}\\DeclareMathOperator{\\opc}{\\opb}", "$\\opb$ $\\opc$");

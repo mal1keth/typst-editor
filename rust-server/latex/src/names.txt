@@ -51,7 +51,7 @@ allowdisplaybreaks
 : skip om
 pagestyle thispagestyle pagenumbering hyphenation enlargethispage nocopyright pagecolor usetikzlibrary
 stepcounter newlength newsavebox allsectionsfont sectionfont subsectionfont sisetup pgfplotsset tikzset hypersetup
-geometry definecolors tcbset tcbuselibrary setstretch linespread usefonttheme usecolortheme usetheme makesavenoteenv
+geometry newgeometry savegeometry loadgeometry definecolors tcbset tcbuselibrary setstretch linespread usefonttheme usecolortheme usetheme makesavenoteenv
 numberofauthors CopyrightYear crdata acmYear acmDOI acmISBN acmPrice acmJournal acmVolume acmNumber acmArticle
 acmMonth acmSubmissionID acmBadgeR setcopyright copyrightyear citestyle setcitestyle authorrunning titlerunning
 IEEEcompsocitemizethanks IEEEcompsocthanksitem orcid orcidID ORCID printAffiliationsAndNotice terms
@@ -362,7 +362,16 @@ Acrlong=long acf=full acrfull=full Acrfull=full glsreset=reset acreset=reset gls
 
 # Skipped commands that end a paragraph.
 : paragraph-end
-vspace vskip bigskip medskip smallskip clearpage newpage vfill maketitle pagebreak
+vskip vfill vfil vfilneg vss clearpage cleardoublepage newpage eject supereject goodbreak filbreak smallbreak
+medbreak bigbreak maketitle
+
+# These don't, but the words on both sides aren't one word.
+: apart
+vspace addvspace bigskip medskip smallskip pagebreak nopagebreak
+
+# The rest of the page stays empty after these, or the rest of the column.
+: page-end
+clearpage=page cleardoublepage=page supereject=page pagebreak=page newpage=column eject=column
 
 # Lengths that another length may be set to.
 : length

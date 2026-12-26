@@ -41,6 +41,8 @@ no TeX.
 - **marked**: pieces left in the output as `#unconverted(...)`.
 - **over**, **off**: words of three letters or more that stand on another word, and that are off the
   page. Pictures aren't looked at.
+- **out**: lines that go past the sides of their column by more than 10pt, tables among them. What
+  is as wide as two columns isn't counted.
 - **ms**: time for the conversion alone.
 
 CI doesn't use any of this. It runs the fixtures in `tests/fixtures`, which were written for it.

@@ -28,6 +28,8 @@ struct At {
     top: bool,
     /// Lists around this text.
     lists: usize,
+    /// In a cell of a table.
+    cell: bool,
     /// One of them set its own numbering, which goes for the lists in it too.
     set: bool,
     /// The mark that closes the text around this one.
@@ -57,6 +59,10 @@ struct Pass {
     names: HashSet<String>,
     all_names: HashSet<String>,
     notes: Vec<(&'static str, String, Pos)>,
+    /// The `\footnotemark`s whose note is written.
+    noted: HashSet<usize>,
+    /// The text being written is a heading or a caption, which an outline repeats: no label in it.
+    repeated: bool,
     /// Figures over both columns that wait for the end of the list or box they are in.
     wide: Vec<String>,
     /// Equations that got a label here, by the file they are in.
@@ -504,7 +510,9 @@ impl<'a> Writer<'a> {
                     [Inl::Styled(Style::Strong, v)] => v,
                     _ => title,
                 };
+                self.now.repeated = true;
                 let t = self.line(title);
+                self.now.repeated = false;
                 let l = self.label(*target);
                 if self.now.appendix {
                     self.now.in_appendix.insert(*target);
@@ -586,7 +594,7 @@ impl<'a> Writer<'a> {
             }
             Blk::Aligned(how, v) => {
                 // A formula or a figure is centered already.
-                let own = v.iter().all(|b| matches!(b, Blk::Table(_) | Blk::Float { .. }))
+                let own = v.iter().all(|b| matches!(b, Blk::Table(_) | Blk::Float { .. } | Blk::PageEnd(_)))
                     || v.iter()
                         .all(|b| matches!(b, Blk::Par(v) if v.iter().all(|i| matches!(i, Inl::Display(_) | Inl::Space(_)))));
                 if own && *how == "center" {
@@ -599,7 +607,10 @@ impl<'a> Writer<'a> {
                 let t = t.map(|t| format!("*{t}*\n\n")).unwrap_or_default();
                 let b = self.blocks(body, At { top: false, ..at });
                 let b = indent(&format!("{t}{b}"), 2);
-                format!("#block(width: 100%, stroke: 0.5pt, inset: 8pt)[\n  #set align(start)\n{b}\n]")
+                // Boxes hold protocols, whose long formulas would leave wide gaps between the words.
+                format!(
+                    "#block(width: 100%, stroke: 0.5pt, inset: 8pt)[\n  #set align(start)\n  #set par(justify: false)\n{b}\n]"
+                )
             }
             Blk::Steps(v) => format!("#{}", self.steps(v)),
             Blk::Bibliography if !doc.bib.is_empty() && !std::mem::replace(&mut self.now.bibliography, true) => {
@@ -616,6 +627,11 @@ impl<'a> Writer<'a> {
                 "#show: appendix".into()
             }
             Blk::Outline => "#outline()".into(),
+            // Typst has none in boxes and floats.
+            Blk::PageEnd(_) if !at.top => String::new(),
+            Blk::PageEnd(page) => {
+                format!("#{}(weak: true)", if *page || !doc.class.two_columns { "pagebreak" } else { "colbreak" })
+            }
             Blk::File(id, body) => self.include(*id, body, at),
         }
     }
@@ -816,18 +832,29 @@ impl<'a> Writer<'a> {
         if !f.keywords.is_empty() {
             a.push(format!("keywords: [{}]", self.inlines(&f.keywords, At::default()).trim()));
         }
-        if let Some(p) = doc.class.paper.filter(|p| *p != "us-letter") {
-            a.push(format!("paper: {}", string(p)));
+        let page = &doc.class.page;
+        if page.paper() != "us-letter" {
+            a.push(format!("paper: {}", string(page.paper())));
+        }
+        let margins = page.margins();
+        // The template has the same for one column.
+        if doc.class.two_columns || margins != [None, None] {
+            let (left, right) = margins[0].unwrap_or(if doc.class.two_columns { (0.75, 0.75) } else { (1.1, 1.1) });
+            let (top, bottom) = margins[1].unwrap_or((1.0, 1.0));
+            a.push(format!("margin: (left: {left}in, right: {right}in, top: {top}in, bottom: {bottom}in)"));
         }
         if doc.class.two_columns {
             a.push("columns: 2".into());
+            if let Some(gap) = page.gap() {
+                a.push(format!("column-gap: {gap}in"));
+            }
             // More names than one page has room for can't stand above the columns.
             if a.iter().map(String::len).sum::<usize>() > 6000 {
                 a.push("title-page: true".into());
             }
         }
-        if let Some(s) = doc.class.size {
-            a.push(format!("size: {s}"));
+        if let Some(s) = doc.class.size.filter(|s| *s != 10.0) {
+            a.push(format!("size: {s}pt"));
         }
         a
     }

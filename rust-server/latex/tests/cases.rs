@@ -15,7 +15,7 @@ fn file<'a>(c: &'a Converted, name: &str) -> &'a str {
 
 /// The document's text, without the lines every document starts with.
 fn text(c: &Converted) -> String {
-    std::str::from_utf8(&c.files[0].1).unwrap().split_once("#show: paper\n\n").unwrap().1.trim().to_owned()
+    std::str::from_utf8(&c.files[0].1).unwrap().split_once("\n)\n\n").unwrap().1.trim().to_owned()
 }
 
 fn check(cases: &[(&str, &str)]) {
@@ -97,7 +97,7 @@ fn text_and_escapes() {
         ("a% comment\nb\n\n= c", "ab\n\n\\= c"),
         ("\\url{http://a.b/c_d} \\href{https://a.b}{x}", "#link(\"http://a.b/c_d\") #link(\"https://a.b\")[x]"),
         ("a\\footnote{b} c", "a#footnote[b] c"),
-        ("a\\footnotemark\n\n\\footnotetext{b}\n\nc", "a\n\n#place(hide[#footnote[b]])\n\nc"),
+        ("a\\footnotemark\n\n\\footnotetext{b}\n\nc", "a#footnote[b]\n\nc"),
         ("\\begin{itemize}\\item a\\item b\\end{itemize}", "- a\n- b"),
         ("\\begin{enumerate}\\item a\\begin{enumerate}\\item b\\end{enumerate}\\end{enumerate}", "+ a\n\n  + b"),
         ("\\section{A} x \\subsection*{B}", "= A\n\nx\n\n#heading(level: 2, numbering: none)[B]"),
@@ -405,6 +405,252 @@ x
 )"#,
         ),
     ]);
+}
+
+/// The page is as large as the class, `geometry` or the lengths make it; what can't be read changes nothing.
+#[test]
+fn pages() {
+    let page = |start: &str, more: &[(&str, &str)]| {
+        let mut files = vec![("main.tex".to_owned(), format!("{start}\\begin{{document}}a\\end{{document}}").into_bytes())];
+        files.extend(more.iter().map(|(p, s)| ((*p).to_owned(), s.as_bytes().to_vec())));
+        let c = convert(files, Limits::default()).unwrap();
+        let Some((_, args)) = file(&c, "main.typ").split_once("paper.with(\n") else { return String::new() };
+        let args = args.split_once("\n)\n").unwrap().0;
+        args.replace("  ", "")
+            .replace("margin: (left: ", "")
+            .replace(['\n', ')'], " ")
+            .replace("in", "")
+            .trim_end_matches([',', ' '])
+            .to_owned()
+    };
+    let unknown = "";
+    for (start, want) in [
+        // The classes' own sizes.
+        ("\\documentclass{article}", "1.86, right: 1.86, top: 1.69, bottom: 1.69"),
+        ("\\documentclass[12pt,a4paper]{article}", "paper: \"a4\", 1.44, right: 1.44, top: 1.76, bottom: 1.76 , size: 12pt"),
+        ("\\documentclass{llncs}", "1.85, right: 1.85, top: 1.7, bottom: 1.7"),
+        ("\\documentclass[conference]{IEEEtran}", "0.68, right: 0.68, top: 0.75, bottom: 1 , columns: 2, column-gap: 0.17"),
+        (
+            "\\documentclass[format=sigconf]{acmart}",
+            "0.75, right: 0.75, top: 1.16, bottom: 1.18 , columns: 2, column-gap: 0.33, size: 9pt",
+        ),
+        (
+            "\\documentclass[twocolumn]{article}\\usepackage{usenix-2020-09}",
+            "0.75, right: 0.75, top: 1, bottom: 1 , columns: 2, column-gap: 0.33",
+        ),
+        (
+            "\\documentclass[5p,twocolumn]{elsarticle}",
+            "paper: \"a4\", 0.52, right: 0.52, top: 1.13, bottom: 1.13 , columns: 2, column-gap: 0.25",
+        ),
+        ("\\documentclass{own}", unknown),
+        // `geometry`.
+        ("\\documentclass{own}\\usepackage[margin=1in]{geometry}", "1, right: 1, top: 1, bottom: 1"),
+        (
+            "\\documentclass{own}\\usepackage[a4paper]{geometry}\\geometry{hmargin={2cm,3cm},top=1in}",
+            "paper: \"a4\", 0.79, right: 1.18, top: 1, bottom: 1.4",
+        ),
+        ("\\documentclass{own}\\usepackage[total={6in,8in}]{geometry}", "1.25, right: 1.25, top: 1.2, bottom: 1.8"),
+        (
+            "\\documentclass{own}\\newcommand\\m{2in}\\usepackage[inner=\\m,textwidth=.5\\paperwidth,vmargin=1in]{geometry}",
+            "2, right: 2.25, top: 1, bottom: 1",
+        ),
+        ("\\documentclass{own}\\usepackage[margin=\\wide]{geometry}", unknown),
+        ("\\documentclass{own}\\usepackage[margin=9in]{geometry}", unknown),
+        ("\\documentclass{own}\\usepackage[paperwidth=5in,margin=1in]{geometry}", unknown),
+        // LaTeX's lengths.
+        (
+            "\\documentclass[11pt]{article}\\setlength{\\textwidth}{6.5in}\\oddsidemargin=0pt",
+            "1, right: 1, top: 1.76, bottom: 1.76 , size: 11pt",
+        ),
+        (
+            "\\documentclass{article}\\addtolength\\textwidth{1in}\\addtolength\\oddsidemargin{-.5in}",
+            "1.36, right: 1.36, top: 1.69, bottom: 1.69",
+        ),
+        (
+            "\\documentclass{own}\\setlength{\\textwidth}{\\paperwidth}\\addtolength{\\textwidth}{-2in}",
+            "1, right: 1, top: 1, bottom: 1",
+        ),
+        ("\\documentclass{own}\\setlength{\\textwidth}{\\wide}", unknown),
+        ("\\documentclass{article}\\usepackage{fullpage}", "1, right: 1, top: 1, bottom: 1.42"),
+    ] {
+        assert_eq!(page(start, &[]), want, "{start}");
+    }
+    let own = "\\documentclass{own}\\usepackage{own}";
+    let style = "\\newif\\ifwide\\DeclareOption{x}{\\textwidth 1in}\\textwidth 6 true in\\def\\x#1{\\textwidth=#1}\\setlength\\topmargin{0pt}";
+    assert_eq!(page(own, &[("own.sty", style)]), "1.25, right: 1.25, top: 1, bottom: 1");
+    // Under a condition it may not hold.
+    assert_eq!(page(own, &[("own.sty", "\\textwidth 6in\\ifwide\\textwidth 7in\\fi")]), unknown);
+    let load = "\\ifwide\\input{size}\\fi";
+    assert_eq!(page(own, &[("own.sty", load), ("size.tex", "\\textwidth 6in")]), unknown);
+    assert_eq!(
+        page(own, &[("own.sty", "\\DeclareOption*{\\textwidth 1in}\\newlength\\w\\setlength\\w{6in}\\textwidth=\\w")]),
+        page(own, &[("own.sty", "\\textwidth 6in")])
+    );
+    // The sizes of a package known here hold, whatever its file does.
+    let known = "\\documentclass{own}\\usepackage{fullpage}";
+    assert_eq!(page(known, &[("fullpage.sty", "\\textwidth 2in")]), page(known, &[]));
+    // The text's own changes are not the page's.
+    assert_eq!(page("\\documentclass{own}\\begin{document}\\setlength{\\textwidth}{6in}", &[]), unknown);
+}
+
+/// Typst doesn't break a formula in brackets, so a wide list in the text is cut after its commas.
+#[test]
+fn wide_lists_in_the_text() {
+    let start = "\\documentclass[twocolumn]{article}\\newcommand\\s[1]{\\mathsf{#1}}\\DeclareMathOperator\\Rec{Reconstruct}\\DeclareMathOperator\\Lim{\\underset{\\to}{L}}\\begin{document}";
+    let written = |tex: &str| {
+        let c = convert(vec![("main.tex".into(), format!("{start}{tex}\\end{{document}}").into())], Limits::default()).unwrap();
+        file(&c, "main.typ").split_once(")\n\n").unwrap().1.trim().to_owned()
+    };
+    let list = "\\s{Prepare}, \\s{Collect}, f(x, y), \\s{PreCompute}, \\s{Reconstruct}";
+    let cut = "sans(\"Prepare\"),$ $sans(\"Collect\"),$ $f(x, y),$ $sans(\"PreCompute\"),$ $sans(\"Reconstruct\")";
+    for (tex, want) in [
+        (format!("$T = ({list})$."), format!("$T = \\({cut}\\)$.")),
+        (format!("$({list})_i^2$"), format!("$\\({cut}\\)_i^2$")),
+        (format!("$({list}, x_{{j_k}})$"), format!("$\\({cut},$ $x_(j_k)\\)$")),
+        (format!("$\\{{{list}\\}}$"), format!("$\\{{{cut}\\}}$")),
+        (format!("$\\langle {list} \\rangle$"), format!("$\\⟨{cut}\\⟩$")),
+        (format!("$\\left[{list}\\right]$"), format!("$\\[{cut}\\]$")),
+        (format!("$(a, b, c, ({list}))$"), format!("$\\(a,$ $b,$ $c,$ $\\({cut}\\)\\)$")),
+        (format!("$(f(x^2), {list})$"), format!("$\\(f(x^2),$ ${cut}\\)$")),
+        (format!("$\\llbracket {list} \\rrbracket$"), format!("$\\⟦{cut}\\⟧$")),
+        (format!("${list}$"), format!("${cut}$")),
+        // An operator is as wide as what it shows.
+        ("$(\\Rec, \\Rec, \\Rec, x)$".into(), "$\\(Rec,$ $Rec,$ $Rec,$ $x\\)$".into()),
+    ] {
+        assert_eq!(written(&tex), want, "{tex}");
+    }
+    // What fits stays, and so does all that is more than a plain list.
+    let same = cut.replace("$ $", " ");
+    let mat = "mat(delim: #none, 1, 2, 3; 4, 5, 6; 7, 8, 9)";
+    let matrix = "\\begin{matrix}1&2&3\\\\4&5&6\\\\7&8&9\\end{matrix}";
+    for (tex, want) in [
+        ("$(x_1, x_2, \\dots, x_n) \\in \\{0, 1\\}$".into(), "$(x_1, x_2, dots.h, x_n) in {0, 1}$".into()),
+        ("$(\\Rec, \\Rec, \\Rec \\Rec)$".into(), "$(Rec, Rec, Rec Rec)$".into()),
+        (format!("$(a, ({list}))$"), format!("$(a, ({same}))$")),
+        (format!("$[{list})$"), format!("$[{same})$")),
+        (format!("$x \\in [0, n), ({list})$"), format!("$x in [0, n), ({same})$")),
+        (format!("$({list}$"), format!("$\\({same}$")),
+        (format!("$({list}, \\frac12)$"), format!("$({same}, 1/2)$")),
+        (format!("$({list}, \\sum_i x_i)$"), format!("$({same}, sum_i x_i)$")),
+        (format!("$({list}, \\ref{{a}})$"), format!("$({same}, #unconverted(\"a?\"))$")),
+        ("$(\\Rec, \\Rec, \\Rec, \\Lim)$".into(), "$(Rec, Rec, Rec, Lim)$".into()),
+        // Brackets that Typst makes higher would stand in lower ones.
+        (
+            "$\\{(x_i^2, \\Rec), (x_j^2, \\Rec), (x_k^2, \\Rec), (x_l^2, \\Rec)\\}$".into(),
+            "${(x_i^2, Rec), (x_j^2, Rec), (x_k^2, Rec), (x_l^2, Rec)}$".into(),
+        ),
+        (
+            "$\\alpha_1 = 0.1, \\quad \\beta_1 = 0.25, \\quad \\gamma_1 = 3.5, \\quad \\delta_1 = 5$".into(),
+            "$alpha_1 = 0.1, quad beta_1 = 0.25, quad gamma_1 = 3.5, quad delta_1 = 5$".into(),
+        ),
+        (
+            format!("\\begin{{tabular}}{{l}}$({list})$\\end{{tabular}}"),
+            format!("#align(center, table(\n  columns: 1, align: left, stroke: none,\n  [$({same})$],\n))"),
+        ),
+        (format!("$\\overline{{{list}}}$"), format!("$overline({})$", same.replace("),", ")\\,"))),
+        (format!("\\[({list})\\]"), format!("$ ({same}) $")),
+        (format!("$x_1, x_2, \\\\ {list}$"), format!("$x_1, x_2, \\ {same}$")),
+        (format!("$\\left[{matrix}, a, b, {matrix}, {matrix}\\right]$"), format!("$[{mat}, a, b, {mat}, {mat}]$")),
+        (
+            "$\\left(\\sum_{i=1}^{n} x_{i,j}^2 + \\sum_{i=1}^{n} y_{i,j}^2 + \\lambda\\right)^{1/2}$".into(),
+            "$(sum_(i = 1)^n x_(i, j)^2 + sum_(i = 1)^n y_(i, j)^2 + lambda)^(1\\/2)$".into(),
+        ),
+        (
+            format!("$\\textcolor{{red}}{{i \\in \\llbracket 0, n), T = ({list})}}$"),
+            format!("$text(fill: #red, i in ⟦0, n)\\, T = ({same}))$"),
+        ),
+    ] {
+        assert_eq!(written(&tex), want, "{tex}");
+    }
+}
+
+/// `\newpage` and the like end the paragraph, and the page where Typst allows it. What only makes space
+/// keeps the words around it apart.
+#[test]
+fn ends_of_pages() {
+    let end = "#pagebreak(weak: true)";
+    check(&[
+        ("a.\\newpage b", &format!("a.\n\n{end}\n\nb")),
+        ("a\\clearpage\n\n\\newpage\\section{b}", &format!("a\n\n{end}\n\n= b")),
+        ("{\\bf a\\eject}b", &format!("*a*\n\n{end}\n\nb")),
+        ("\\begin{proof}a\\newpage b\\end{proof}", &format!("#proof[\n  a\n\n  {end}\n\n  b\n]")),
+        // Not in a list, a box or a float.
+        ("\\begin{itemize}\\item a\\newpage b\\end{itemize}", "- a\n\n  b"),
+        ("\\begin{quote}a\\clearpage b\\end{quote}", "#quote(block: true)[\n  a\n\n  b\n]"),
+        // After the line it stands in.
+        ("a\\pagebreak b", "a b"),
+        ("a\\pagebreak\n\nb", &format!("a\n\n{end}\n\nb")),
+        ("\\pagebreak a\\pagebreak[2]\n\nb", &format!("{end}\n\na\n\nb")),
+        ("a\\vfill b\\vskip 2mm c\\hrule d", "a\n\nb\n\nc\n\nd"),
+        ("a\\bigskip b \\smallskip c\\vspace{2mm}d", "a b c d"),
+        ("a\\vspace{2mm}, b\\bigskip\\footnote{c}", "a, b#footnote[c]"),
+        ("a\n\n\\pagebreak[4] b", &format!("a\n\n{end}\n\nb")),
+        // Not between the title and the text, or the text and its end mark.
+        ("\\clearpage\\maketitle a", "a"),
+        ("\\begin{proof}a \\qed\\clearpage\\end{proof}", &format!("#proof[a]\n\n{end}")),
+    ]);
+    let early = "\\documentclass{own}Printed $x$ \\textbf{b} \\pagebreak\\begin{document}a\\end{document}";
+    let c = convert(vec![("main.tex".into(), early.into())], Limits::default()).unwrap();
+    assert!(!file(&c, "main.typ").contains("break"));
+    let two = "\\documentclass[twocolumn]{article}\\begin{document}a\\newpage b\\clearpage c\\end{document}";
+    let c = convert(vec![("main.tex".into(), two.into())], Limits::default()).unwrap();
+    assert!(file(&c, "main.typ").ends_with(&format!("a\n\n#colbreak(weak: true)\n\nb\n\n{end}\n\nc\n")));
+}
+
+/// `mat` draws no lines around an array, so one that has them is a table.
+#[test]
+fn ruled_arrays() {
+    let array = |spec: &str, rows: &str| text(&run(&format!("$\\begin{{array}}{{{spec}}}{rows}\\end{{array}}$"), &[]));
+    assert_eq!(
+        array("|c|c|", "\\hline a & b \\\\ \\hline c & \\\\ \\hline"),
+        "$#ruled(table(\n  columns: 2, align: center,\n  [$a$], [$b$],\n  [$c$], [],\n))$"
+    );
+    assert_eq!(
+        array("|l", "a \\\\ \\hline \\hline b"),
+        "$#ruled(table(\n  columns: 1, align: left, stroke: none,\n  table.vline(x: 0, stroke: 0.5pt),\n  [$a$],\n  table.hline(stroke: 0.5pt),\n  [$b$],\n))$"
+    );
+    assert_eq!(
+        array("c", "a \\\\ \\hline"),
+        "$#ruled(table(\n  columns: 1, align: center, stroke: none,\n  [$a$],\n  table.hline(stroke: 0.5pt),\n))$"
+    );
+    // Tables in tables have an end in Typst.
+    let nested = |n: usize| format!("{}a{}", "\\begin{array}{|c|}\\hline ".repeat(n), "\\end{array}".repeat(n));
+    let deep = text(&run(&format!("${}$", nested(9)), &[]));
+    assert_eq!(deep.matches("#ruled(").count(), 3);
+    assert_eq!(array("c|c", "a & b \\\\ \\hline c & d"), "$mat(delim: #none, augment: #(hline: 1, vline: 1), a, b; c, d)$");
+}
+
+/// A title page without `\title` stays in its order, with its sizes, and notes stand at their marks.
+#[test]
+fn title_made_by_hand() {
+    let names = "{\\large A\\footnotemark[1]\\quad B\\footnotemark[2] C\\footnotemark[1]\\par}";
+    let page = format!(
+        "\\begin{{center}}{{\\LARGE One\\\\ two\\par}}{names}\\end{{center}}\\footnotetext[1]{{X}}\\footnotetext[2]{{Y}}
+        \\begin{{abstract}}Sum.\\end{{abstract}}"
+    );
+    check(&[
+        (
+            &page,
+            "#align(center)[\n  #text(size: 1.7em)[One \\\n  two]\n\n  #text(size: 1.2em)[A#footnote[X] <note-0>#h(1em)B#footnote[Y] C#footnote(<note-0>)]\n]\n\n#align(center)[*Abstract*]\n\n#quote(block: true)[Sum.]",
+        ),
+        // Only for lines that stand alone.
+        ("a {\\Large b} c", "a b c"),
+        ("{\\Large a}\\\\ b", "#text(size: 1.4em)[a] \\\nb"),
+        ("{\\bfseries\\small a}\n\nb", "#text(size: 0.9em)[*a*]\n\nb"),
+        ("\\section{\\large a}", "= a"),
+        ("{a\\par}b", "a\n\nb"),
+        // The blanks at the ends of a size are not the line's.
+        ("{\\Large a\\\\} b", "#text(size: 1.4em)[a] \\\nb"),
+        // An outline repeats a heading, so a label can't be in it.
+        (
+            "\\section{A\\footnotemark[1]} b\\footnotemark[1] c\\footnotemark[1]\\footnotetext[1]{X}",
+            "= A#footnote[X]\n\nb#footnote[X] <note-0> c#footnote(<note-0>)",
+        ),
+        // Two marks that wait: neither is sure to be the one.
+        ("a\\footnotemark b\\footnotemark\n\n\\footnotetext{c}", "ab\n\n#place(hide[#footnote[c]])"),
+    ]);
+    let c = run("\\begin{abstract}Sum.\\end{abstract}a", &[]);
+    assert!(file(&c, "main.typ").contains("abstract: [\n    Sum.\n  ]"));
 }
 
 /// `figure*` is as wide as the page, with a caption or without, and wherever it stands.

@@ -1,6 +1,7 @@
 //! The document tree the parser builds and the writer reads.
 
 use super::*;
+use crate::page::Page;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Style {
@@ -15,6 +16,8 @@ pub enum Style {
     Sub,
     Highlight,
     Color(String),
+    /// The size of text that stands alone.
+    Size(&'static str),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,6 +63,8 @@ pub enum Inl {
         body: Vec<Inl>,
     },
     Note(Vec<Blk>),
+    /// A `\footnotemark`: the number of its note in `Document::marks`.
+    Mark(usize),
     Code(String),
     Image(Box<Image>),
     Break,
@@ -172,6 +177,8 @@ pub enum Blk {
     References(Vec<Reference>),
     Appendix,
     Outline,
+    /// The end of the page (true) or of the column.
+    PageEnd(bool),
     /// What a file holds that the document reads.
     File(u16, Vec<Blk>),
 }
@@ -219,6 +226,8 @@ pub struct Document {
     pub bib: Rc<[crate::bib::Entry]>,
     /// The entries that only this file cites, when no document reads it.
     pub more_bib: Vec<crate::bib::Entry>,
+    /// What `\footnotetext` says for each `\footnotemark`, and how many marks it has.
+    pub marks: Vec<(Vec<Blk>, usize)>,
     pub listed: Vec<(String, bool)>,
     pub main: u16,
     /// Files with text that are read where they can't be files of their own.
@@ -242,11 +251,40 @@ pub struct TheoremName {
 #[derive(Debug, Clone, Default)]
 pub struct Class {
     pub two_columns: bool,
-    pub size: Option<&'static str>,
-    pub paper: Option<&'static str>,
+    pub size: Option<f64>,
+    pub page: Page,
     pub chapters: bool,
     pub author_year: bool,
     pub section_numbering: Option<&'static str>,
+}
+
+/// Leaves a size only to lines that have one from end to end.
+pub fn sized(v: Vec<Inl>) -> Vec<Inl> {
+    fn has(i: &Inl) -> bool {
+        match i {
+            Inl::Space(_) | Inl::Note(_) | Inl::Mark(_) | Inl::Styled(Style::Size(_), _) => true,
+            Inl::Styled(_, v) => v.iter().all(has),
+            _ => false,
+        }
+    }
+    if v.iter().all(has) {
+        return v;
+    }
+    let mut out = Vec::new();
+    for (n, line) in v.split(|i| matches!(i, Inl::Break)).enumerate() {
+        out.extend((n > 0).then_some(Inl::Break));
+        out.extend(if line.iter().all(has) { line.to_vec() } else { no_size(line.to_vec()) });
+    }
+    out
+}
+
+pub fn no_size(v: Vec<Inl>) -> Vec<Inl> {
+    let plain = |i| match i {
+        Inl::Styled(Style::Size(_), v) => no_size(v),
+        Inl::Styled(s, v) => vec![Inl::Styled(s, no_size(v))],
+        i => vec![i],
+    };
+    v.into_iter().flat_map(plain).collect()
 }
 
 /// Takes spaces and line breaks off both ends.
@@ -281,6 +319,7 @@ pub fn flatten(blocks: Vec<Blk>) -> Vec<Inl> {
                 out.extend(v);
             }
             Blk::Caption { text, .. } => out.extend(text),
+            Blk::PageEnd(_) => {}
             b => rest.push(b),
         }
     }

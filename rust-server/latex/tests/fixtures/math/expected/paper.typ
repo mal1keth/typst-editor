@@ -8,6 +8,7 @@
   affiliations: (
     (text: [Department of Tests, Nowhere]),
   ),
+  margin: (left: 1.76in, right: 1.76in, top: 1.46in, bottom: 1.46in),
 )
 
 = Inline

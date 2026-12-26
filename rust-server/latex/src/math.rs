@@ -10,9 +10,11 @@ use crate::token::{plain, source, Cat, Pos, Tok, Token};
 mod command;
 mod piece;
 mod rows;
+mod wide;
 
 pub use command::reserved;
 use piece::*;
+pub use wide::breakable;
 
 /// One numbered or unnumbered display formula.
 #[derive(Debug, Clone)]
