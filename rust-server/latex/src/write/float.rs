@@ -247,7 +247,7 @@ impl Writer<'_> {
                     o.push(format!("align: {}", side(a)));
                 }
                 o.extend(c.fill.as_ref().map(|f| format!("fill: {f}")));
-                let body = brackets(&self.blocks(&c.body, At::default()));
+                let body = brackets(&self.blocks(&c.body, At { cell: true, ..At::default() }));
                 cells.push(if o.is_empty() { body } else { format!("table.cell({}){body}", o.join(", ")) });
                 busy[x..x + cols].fill(rows);
                 x += cols;

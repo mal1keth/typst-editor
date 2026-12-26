@@ -496,7 +496,7 @@ fn pages() {
 /// Typst doesn't break a formula in brackets, so a wide list in the text is cut after its commas.
 #[test]
 fn wide_lists_in_the_text() {
-    let start = "\\documentclass[twocolumn]{article}\\newcommand\\s[1]{\\mathsf{#1}}\\DeclareMathOperator\\Rec{Reconstruct}\\begin{document}";
+    let start = "\\documentclass[twocolumn]{article}\\newcommand\\s[1]{\\mathsf{#1}}\\DeclareMathOperator\\Rec{Reconstruct}\\DeclareMathOperator\\Lim{\\underset{\\to}{L}}\\begin{document}";
     let written = |tex: &str| {
         let c = convert(vec![("main.tex".into(), format!("{start}{tex}\\end{{document}}").into())], Limits::default()).unwrap();
         file(&c, "main.typ").split_once(")\n\n").unwrap().1.trim().to_owned()
@@ -511,6 +511,7 @@ fn wide_lists_in_the_text() {
         (format!("$\\langle {list} \\rangle$"), format!("$\\⟨{cut}\\⟩$")),
         (format!("$\\left[{list}\\right]$"), format!("$\\[{cut}\\]$")),
         (format!("$(a, b, c, ({list}))$"), format!("$\\(a,$ $b,$ $c,$ $\\({cut}\\)\\)$")),
+        (format!("$(f(x^2), {list})$"), format!("$\\(f(x^2),$ ${cut}\\)$")),
         (format!("$\\llbracket {list} \\rrbracket$"), format!("$\\⟦{cut}\\⟧$")),
         (format!("${list}$"), format!("${cut}$")),
         // An operator is as wide as what it shows.
@@ -532,6 +533,20 @@ fn wide_lists_in_the_text() {
         (format!("$({list}, \\frac12)$"), format!("$({same}, 1/2)$")),
         (format!("$({list}, \\sum_i x_i)$"), format!("$({same}, sum_i x_i)$")),
         (format!("$({list}, \\ref{{a}})$"), format!("$({same}, #unconverted(\"a?\"))$")),
+        ("$(\\Rec, \\Rec, \\Rec, \\Lim)$".into(), "$(Rec, Rec, Rec, Lim)$".into()),
+        // Brackets that Typst makes higher would stand in lower ones.
+        (
+            "$\\{(x_i^2, \\Rec), (x_j^2, \\Rec), (x_k^2, \\Rec), (x_l^2, \\Rec)\\}$".into(),
+            "${(x_i^2, Rec), (x_j^2, Rec), (x_k^2, Rec), (x_l^2, Rec)}$".into(),
+        ),
+        (
+            "$\\alpha_1 = 0.1, \\quad \\beta_1 = 0.25, \\quad \\gamma_1 = 3.5, \\quad \\delta_1 = 5$".into(),
+            "$alpha_1 = 0.1, quad beta_1 = 0.25, quad gamma_1 = 3.5, quad delta_1 = 5$".into(),
+        ),
+        (
+            format!("\\begin{{tabular}}{{l}}$({list})$\\end{{tabular}}"),
+            format!("#align(center, table(\n  columns: 1, align: left, stroke: none,\n  [$({same})$],\n))"),
+        ),
         (format!("$\\overline{{{list}}}$"), format!("$overline({})$", same.replace("),", ")\\,"))),
         (format!("\\[({list})\\]"), format!("$ ({same}) $")),
         (format!("$x_1, x_2, \\\\ {list}$"), format!("$x_1, x_2, \\ {same}$")),

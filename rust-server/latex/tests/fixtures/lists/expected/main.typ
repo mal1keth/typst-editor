@@ -50,7 +50,7 @@ A list $\(⌊x⌋,$ $⌈y⌉,$ $sans("Prepare"),$ $sans("Collect"),$ $sans("Insp
 
 13\. $y_1, dots.h, x_(j_k), dots.h$ in the text.
 
-14\. $T = \⟨sans("st"),$ $dots.h,$ $x_(j_k),$ $z_(i, j),$ $alpha,$ $alpha,$ $sans("Enc") \[cal(A),$ $x^2,$ $alpha,$ $sans("Reconstruct"),$ $bold(upright(q))_i,$ $x_1 \(dots.h,$ $x_(j_k),$ $sans("Reconstruct"),$ $x,$ $y_1,$ $x_(j_k),$ $z_(i, j),$ $Rec,$ $Rec\),$ $z_(i, j),$ $dots.h\] <- y_1,$ $dots.h\⟩_i$ in the text.
+14\. $T = ⟨sans("st"), dots.h, x_(j_k), z_(i, j), alpha, alpha, sans("Enc") [cal(A), x^2, alpha, sans("Reconstruct"), bold(upright(q))_i, x_1 (dots.h, x_(j_k), sans("Reconstruct"), x, y_1, x_(j_k), z_(i, j), Rec, Rec), z_(i, j), dots.h] <- y_1, dots.h⟩_i$ in the text.
 
 15\. $T = \(x,$ $z_(i, j),$ $sans("Collect"),$ $sans("Enc")\⟨z_(i, j),$ $cal(A),$ $"some, words",$ $sans("Prepare")\⟩_i\)$ in the text.
 
@@ -78,9 +78,9 @@ A list $\(⌊x⌋,$ $⌈y⌉,$ $sans("Prepare"),$ $sans("Collect"),$ $sans("Insp
 
 27\. $hat(X), hat(X), x_(\() x\)_(a, b)^((t)), x$ in the text.
 
-28\. $x in \{[alpha, "Setup" dot.op 1],$ $x,$ $hat(X),$ $x,$ $x^2,$ $- 1,$ $cal(A)(cal(A)[x, bold(upright(q))_i, y_1, x_(j_k), "Setup"] = hat(X), dots.h)_(a, b)^((t))\}^(- 1)$ in the text.
+28\. $x in {[alpha, "Setup" dot.op 1], x, hat(X), x, x^2, - 1, cal(A)(cal(A)[x, bold(upright(q))_i, y_1, x_(j_k), "Setup"] = hat(X), dots.h)_(a, b)^((t))}^(- 1)$ in the text.
 
-29\. $x in \[\",$ $bold(upright(q))_i,$ $sans("Enc")[1 = x_1 ⟨1, sans("st"), x_(j_k), a\/b, bold(upright(q))_i, sans("Prepare"), cal(A)⟩],$ $x^2\]$ in the text.
+29\. $x in [\", bold(upright(q))_i, sans("Enc")[1 = x_1 ⟨1, sans("st"), x_(j_k), a\/b, bold(upright(q))_i, sans("Prepare"), cal(A)⟩], x^2]$ in the text.
 
 30\. $x_(j_k), x_(z_(i, j)), x, "Setup"$ in the text.
 
@@ -108,7 +108,7 @@ A list $\(⌊x⌋,$ $⌈y⌉,$ $sans("Prepare"),$ $sans("Collect"),$ $sans("Insp
 
 42\. $a', dots.h, sans("st"), z_(i, j)$ in the text.
 
-43\. $x_1 \(f [a'\/sans("Collect"), overline(cal(A)), z_(i, j), x_(j_k)]^2,$ $z_(i, j),$ $sans("Prepare"),$ $sans("Collect"),$ $hat(X)\)$ in the text.
+43\. $x_1 (f [a'\/sans("Collect"), overline(cal(A)), z_(i, j), x_(j_k)]^2, z_(i, j), sans("Prepare"), sans("Collect"), hat(X))$ in the text.
 
 44\. $x in (hat(X), alpha] #[@q[]], sans(#h(1em) z)[, text(fill: #red, bold(upright(q))_i): x_(\[) Rec (thin x, cal(A), - 1)_(a, b)^((t)), x, x, alpha, ⟦alpha, "for "x\, y" in", x^2), "Setup" dot.op dots.h]\)_i$ in the text.
 

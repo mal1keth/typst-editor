@@ -204,12 +204,9 @@ impl Writer<'_> {
                     if m.contains('^') && m.contains('_') {
                         self.now.uses.insert("stacked");
                     }
-                    // In em. A list or a box has less room than its column.
-                    let room = 0.7 * 72.0 * doc.class.page.column(doc.class.two_columns) / doc.class.size.unwrap_or(10.0);
-                    let m = breakable(m.trim(), room, |name| {
-                        // `math.op("Tr")`
-                        Some(doc.operators.get(name)?.split('"').nth(1)?.chars().count())
-                    });
+                    // In em.
+                    let column = 72.0 * doc.class.page.column(doc.class.two_columns) / doc.class.size.unwrap_or(10.0);
+                    let m = if at.cell { m.clone() } else { breakable(m.trim(), column, &doc.operators) };
                     let m = self.fill(&m);
                     let m = m.trim();
                     if only_space(m) {

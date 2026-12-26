@@ -28,6 +28,8 @@ struct At {
     top: bool,
     /// Lists around this text.
     lists: usize,
+    /// In a cell of a table.
+    cell: bool,
     /// One of them set its own numbering, which goes for the lists in it too.
     set: bool,
     /// The mark that closes the text around this one.
