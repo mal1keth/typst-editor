@@ -605,9 +605,10 @@ impl<'a> Writer<'a> {
                 let t = t.map(|t| format!("*{t}*\n\n")).unwrap_or_default();
                 let b = self.blocks(body, At { top: false, ..at });
                 let b = indent(&format!("{t}{b}"), 2);
-                // Long formulas in lines this short would leave wide gaps between the words.
-                let ragged = if doc.class.two_columns { "\n  #set par(justify: false)" } else { "" };
-                format!("#block(width: 100%, stroke: 0.5pt, inset: 8pt)[\n  #set align(start){ragged}\n{b}\n]")
+                // Boxes hold protocols, whose long formulas would leave wide gaps between the words.
+                format!(
+                    "#block(width: 100%, stroke: 0.5pt, inset: 8pt)[\n  #set align(start)\n  #set par(justify: false)\n{b}\n]"
+                )
             }
             Blk::Steps(v) => format!("#{}", self.steps(v)),
             Blk::Bibliography if !doc.bib.is_empty() && !std::mem::replace(&mut self.now.bibliography, true) => {
@@ -624,6 +625,11 @@ impl<'a> Writer<'a> {
                 "#show: appendix".into()
             }
             Blk::Outline => "#outline()".into(),
+            // Typst has none in boxes and floats.
+            Blk::PageEnd(_) if !at.top => String::new(),
+            Blk::PageEnd(page) => {
+                format!("#{}(weak: true)", if *page || !doc.class.two_columns { "pagebreak" } else { "colbreak" })
+            }
             Blk::File(id, body) => self.include(*id, body, at),
         }
     }

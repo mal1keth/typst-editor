@@ -493,6 +493,31 @@ fn pages() {
     assert_eq!(page("\\documentclass{own}\\begin{document}\\setlength{\\textwidth}{6in}", &[]), unknown);
 }
 
+/// `\newpage` and the like end the paragraph, and the page where Typst allows it. What only makes space
+/// keeps the words around it apart.
+#[test]
+fn ends_of_pages() {
+    let end = "#pagebreak(weak: true)";
+    check(&[
+        ("a.\\newpage b", &format!("a.\n\n{end}\n\nb")),
+        ("a\\clearpage\n\n\\newpage\\section{b}", &format!("a\n\n{end}\n\n= b")),
+        ("{\\bf a\\eject}b", &format!("*a*\n\n{end}\n\nb")),
+        ("\\begin{proof}a\\newpage b\\end{proof}", &format!("#proof[\n  a\n\n  {end}\n\n  b\n]")),
+        // Not in a list, a box or a float.
+        ("\\begin{itemize}\\item a\\newpage b\\end{itemize}", "- a\n\n  b"),
+        ("\\begin{quote}a\\clearpage b\\end{quote}", "#quote(block: true)[\n  a\n\n  b\n]"),
+        // After the line it stands in.
+        ("a\\pagebreak b", "a b"),
+        ("a\\pagebreak\n\nb", &format!("a\n\n{end}\n\nb")),
+        ("\\pagebreak a\\pagebreak[2]\n\nb", &format!("{end}\n\na\n\nb")),
+        ("a\\vfill b\\vskip 2mm c\\hrule d", "a\n\nb\n\nc\n\nd"),
+        ("a\\bigskip b \\smallskip c\\vspace{2mm}d", "a b c d"),
+    ]);
+    let two = "\\documentclass[twocolumn]{article}\\begin{document}a\\newpage b\\clearpage c\\end{document}";
+    let c = convert(vec![("main.tex".into(), two.into())], Limits::default()).unwrap();
+    assert!(file(&c, "main.typ").ends_with(&format!("a\n\n#colbreak(weak: true)\n\nb\n\n{end}\n\nc\n")));
+}
+
 /// `mat` draws no lines around an array, so one that has them is a table.
 #[test]
 fn ruled_arrays() {

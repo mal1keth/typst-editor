@@ -89,9 +89,9 @@
   body
 }
 
-// Everything after `#show: appendix` is lettered.
+// Everything after `#show: appendix` is lettered: from its subsections when it has no sections.
 #let appendix(body) = {
   counter(heading).update(0)
-  set heading(numbering: "A.1", supplement: [Appendix])
+  set heading(numbering: (..n) => numbering("A.1", ..n.pos().filter(n => n > 0)), supplement: [Appendix])
   body
 }

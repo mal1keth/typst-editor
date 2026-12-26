@@ -5,8 +5,10 @@
 // The number `n` of the section at `at`: 2.1, or A.1 in an appendix.
 #let section-number(at, n) = {
   let above = query(selector(heading).before(at)).filter(h => h.numbering != none)
-  let style = if above.len() > 0 and above.last().numbering == "A.1" { "A.1" } else { "1.1" }
-  numbering(style, counter(heading).at(at).first(), n)
+  let section = counter(heading).at(at)
+  if above.len() > 0 and type(above.last().numbering) == function {
+    numbering("A.1", section.find(n => n > 0), n)
+  } else { numbering("1.1", section.first(), n) }
 }
 #let in-section(n) = section-number(here(), n)
 #let equation-number(n) = [(#section-number(here(), n))]
@@ -106,6 +108,10 @@
       if look == none { return if columns == 2 and not in-column { page(columns: 1, whole) } else { block(width: 100%, align(center, whole)) } }
       // Typst checks whether a float fits below a title or a wide figure only in the first column.
       // So a high one is a block, which moves on to the next column when it has a height.
+      // One that leaves only a few lines below it has the page for itself.
+      if not in-column and need(look) > 0.85 * height {
+        return place(it.placement, scope: it.scope, float: true, block(height: height + 2em.to-absolute(), align(horizon, shown(look))))
+      }
       if in-column and need(look) > 0.4 * height { return block(height: need(look), breakable: false, shown(look)) }
       if look == (1em, 100%) { it } else { place(it.placement, scope: it.scope, float: true, shown(look)) }
     }
@@ -118,10 +124,15 @@
     if width <= space.width { it } else { text(size: 1em * (space.width / width), it) }
   })
 //? stacked
-  // A line whose formula has high or stacked indices gets the space that keeps them off its neighbours,
-  // from an empty box after the formula.
+  // A line whose formula has high or deep indices gets the space that keeps them off its neighbours,
+  // from an empty box after the formula. 0.3em of it is there already.
   show math.equation.where(block: false): it => it + context {
-    if measure({ set par(leading: 0pt); it }).height > 1.3em.to-absolute() { sym.wj + box(height: 1em, baseline: 0.15em) }
+    let beyond(baseline) = {
+      let line = measure({ set par(leading: 0pt); it + box(height: 20em, baseline: baseline) })
+      calc.max(0pt, line.height - 20.3em.to-absolute())
+    }
+    let (above, below) = (beyond(20em), beyond(0em))
+    if above > 0.7em.to-absolute() or below > 0pt { sym.wj + box(height: above + below, baseline: below) }
   }
 //? headings
   set heading(numbering: section-numbering)
@@ -228,10 +239,10 @@
 }
 //? appendix
 
-// Everything after `#show: appendix` is lettered.
+// Everything after `#show: appendix` is lettered: from its subsections when it has no sections.
 #let appendix(body) = {
   counter(heading).update(0)
-  set heading(numbering: "A.1", supplement: [Appendix])
+  set heading(numbering: (..n) => numbering("A.1", ..n.pos().filter(n => n > 0)), supplement: [Appendix])
   body
 }
 //? theorems

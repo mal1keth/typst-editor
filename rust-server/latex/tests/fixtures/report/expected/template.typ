@@ -3,8 +3,10 @@
 // The number `n` of the section at `at`: 2.1, or A.1 in an appendix.
 #let section-number(at, n) = {
   let above = query(selector(heading).before(at)).filter(h => h.numbering != none)
-  let style = if above.len() > 0 and above.last().numbering == "A.1" { "A.1" } else { "1.1" }
-  numbering(style, counter(heading).at(at).first(), n)
+  let section = counter(heading).at(at)
+  if above.len() > 0 and type(above.last().numbering) == function {
+    numbering("A.1", section.find(n => n > 0), n)
+  } else { numbering("1.1", section.first(), n) }
 }
 #let in-section(n) = section-number(here(), n)
 #let equation-number(n) = [(#section-number(here(), n))]

@@ -1,0 +1,26 @@
+\documentclass[conference]{IEEEtran}
+\usepackage{amsmath,mdframed}
+\numberwithin{equation}{section}
+\title{Pages}\author{A. Author}
+\begin{document}
+\maketitle
+\section{Protocol}
+The end of a column.\newpage The next one, with $\mathcal{F}^{\mathcal{R}_Q}_{\mathtt{Z}}$ below $\mathsf{ct}_{b_{i_0}}$.
+\begin{figure*}
+\begin{mdframed}
+\textbf{Setup.} One.\vfill Two.
+\begin{enumerate}
+\item Generates $(\mathsf{q}, \mathsf{st}) := \mathsf{Query}(i)$.\newpage
+\item Sends $\mathsf{q}$.
+\end{enumerate}
+\end{mdframed}
+\caption{A protocol.}
+\end{figure*}
+The end of the page.\clearpage
+See Appendix~\ref{one}, Appendix~\ref{deep} and \eqref{eq}.
+\appendix
+\subsection{First proof}\label{one}
+\begin{equation}\label{eq} a = b \end{equation}
+\subsubsection{A detail}\label{deep} Text.
+\subsection{Second proof} Text.
+\end{document}

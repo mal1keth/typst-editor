@@ -177,6 +177,8 @@ pub enum Blk {
     References(Vec<Reference>),
     Appendix,
     Outline,
+    /// The end of the page (true) or of the column.
+    PageEnd(bool),
     /// What a file holds that the document reads.
     File(u16, Vec<Blk>),
 }
@@ -317,6 +319,7 @@ pub fn flatten(blocks: Vec<Blk>) -> Vec<Inl> {
                 out.extend(v);
             }
             Blk::Caption { text, .. } => out.extend(text),
+            Blk::PageEnd(_) => {}
             b => rest.push(b),
         }
     }

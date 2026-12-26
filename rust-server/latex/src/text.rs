@@ -142,6 +142,9 @@ pub struct Flow {
     /// Set by `\centering`, for the rest of the group.
     centered: bool,
     stepped: bool,
+    /// `\newpage` and the like, if the paragraph ends here: how much of `line` comes before, and whether
+    /// it ends the page or only the column.
+    page_end: Option<(usize, bool)>,
     /// Where files start (true) and end: how much of `line` comes before, then how many of `blocks`.
     in_line: Vec<(usize, u16, bool)>,
     files: Vec<(usize, u16, bool)>,
@@ -174,9 +177,15 @@ impl Flow {
         let (before, after): (Vec<_>, Vec<_>) =
             self.in_line.drain(..).filter(|m| m.0 <= first || m.0 >= last).partition(|m| m.0 <= first);
         self.files.extend(before.into_iter().map(|m| (self.blocks.len(), m.1, m.2)));
+        let page_end = self.page_end.take().filter(|(from, _)| line[*from..].iter().all(blank));
         let v = sized(tidy(line));
         if !v.is_empty() {
             self.blocks.push(Blk::Par(v));
+        }
+        match (page_end, self.blocks.last_mut()) {
+            (Some((_, page)), Some(Blk::PageEnd(p))) => *p |= page,
+            (Some((_, page)), _) => self.blocks.push(Blk::PageEnd(page)),
+            _ => {}
         }
         self.files.extend(after.into_iter().map(|m| (self.blocks.len(), m.1, m.2)));
     }

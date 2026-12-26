@@ -45,6 +45,7 @@ fn rows(body: &[Blk]) -> Vec<Vec<Unit<'_>>> {
     for b in body {
         match b {
             Blk::Par(v) if v.iter().all(blank) => {}
+            Blk::PageEnd(_) => {}
             Blk::Par(v) if v.iter().any(|i| matches!(i, Inl::Image(_))) => {
                 for i in v {
                     match (i, row.last_mut()) {

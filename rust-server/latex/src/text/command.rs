@@ -283,6 +283,9 @@ impl Parser<'_> {
             }
             "hfill" | "hfil" | "hrulefill" => f.line.push(Inl::Fill),
             "vrule" | "hrule" => {
+                if n == "hrule" {
+                    f.par();
+                }
                 // `\vrule height 2pt depth -1.6pt width 23pt`: a dash if it has a width.
                 let mut dash = false;
                 while let Some(w) = self.x.keyword(&["width", "height", "depth"]) {
@@ -803,9 +806,19 @@ impl Parser<'_> {
             return;
         }
         if let Some(spec) = names::skipped(n) {
+            // `\pagebreak[2]` is only a hint.
+            let hint = n == "pagebreak" && self.x.opt().is_some();
+            if let Some(end) = names::get("page-end", n).filter(|_| !hint && !self.in_float) {
+                f.settle();
+                f.page_end = Some((f.line.len(), end == "page"));
+            }
             // What ends a paragraph in LaTeX ends it here.
-            if names::is("paragraph-end", n) && f.line.iter().all(|i| matches!(i, Inl::Space(_))) {
+            let apart = names::is("apart", n);
+            if names::is("paragraph-end", n) || apart && f.line.iter().all(|i| matches!(i, Inl::Space(_))) {
+                self.x.count(20);
                 f.par();
+            } else if apart {
+                f.space(false);
             }
             self.read(spec);
             self.nothing_left(f);
