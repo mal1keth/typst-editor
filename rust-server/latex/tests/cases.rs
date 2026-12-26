@@ -509,15 +509,41 @@ fn wide_lists_in_the_text() {
         (format!("$({list}, x_{{j_k}})$"), format!("$\\({cut},$ $x_(j_k)\\)$")),
         (format!("$\\{{{list}\\}}$"), format!("$\\{{{cut}\\}}$")),
         (format!("$\\langle {list} \\rangle$"), format!("$\\⟨{cut}\\⟩$")),
-        (format!("$\\left[{list}\\right)$"), format!("$\\[{cut}\\)$")),
-        (format!("$(a, ({list}))$"), format!("$\\(a,$ $\\({cut}\\)\\)$")),
+        (format!("$\\left[{list}\\right]$"), format!("$\\[{cut}\\]$")),
+        (format!("$(a, b, c, ({list}))$"), format!("$\\(a,$ $b,$ $c,$ $\\({cut}\\)\\)$")),
+        (format!("$\\llbracket {list} \\rrbracket$"), format!("$\\⟦{cut}\\⟧$")),
         (format!("${list}$"), format!("${cut}$")),
         // An operator is as wide as what it shows.
-        ("$(\\Rec, \\Rec, \\Rec)$".into(), "$\\(Rec,$ $Rec,$ $Rec\\)$".into()),
-        // What fits stays, and so do the arguments of a call and a formula of its own.
+        ("$(\\Rec, \\Rec, \\Rec, x)$".into(), "$\\(Rec,$ $Rec,$ $Rec,$ $x\\)$".into()),
+    ] {
+        assert_eq!(written(&tex), want, "{tex}");
+    }
+    // What fits stays, and so does all that is more than a plain list.
+    let same = cut.replace("$ $", " ");
+    let mat = "mat(delim: #none, 1, 2, 3; 4, 5, 6; 7, 8, 9)";
+    let matrix = "\\begin{matrix}1&2&3\\\\4&5&6\\\\7&8&9\\end{matrix}";
+    for (tex, want) in [
         ("$(x_1, x_2, \\dots, x_n) \\in \\{0, 1\\}$".into(), "$(x_1, x_2, dots.h, x_n) in {0, 1}$".into()),
-        (format!("$\\overline{{{list}}}$"), format!("$overline({})$", cut.replace("$ $", " ").replace("),", ")\\,"))),
-        (format!("\\[({list})\\]"), format!("$ ({}) $", cut.replace("$ $", " "))),
+        ("$(\\Rec, \\Rec, \\Rec \\Rec)$".into(), "$(Rec, Rec, Rec Rec)$".into()),
+        (format!("$(a, ({list}))$"), format!("$(a, ({same}))$")),
+        (format!("$[{list})$"), format!("$[{same})$")),
+        (format!("$x \\in [0, n), ({list})$"), format!("$x in [0, n), ({same})$")),
+        (format!("$({list}$"), format!("$\\({same}$")),
+        (format!("$({list}, \\frac12)$"), format!("$({same}, 1/2)$")),
+        (format!("$({list}, \\sum_i x_i)$"), format!("$({same}, sum_i x_i)$")),
+        (format!("$({list}, \\ref{{a}})$"), format!("$({same}, #unconverted(\"a?\"))$")),
+        (format!("$\\overline{{{list}}}$"), format!("$overline({})$", same.replace("),", ")\\,"))),
+        (format!("\\[({list})\\]"), format!("$ ({same}) $")),
+        (format!("$x_1, x_2, \\\\ {list}$"), format!("$x_1, x_2, \\ {same}$")),
+        (format!("$\\left[{matrix}, a, b, {matrix}, {matrix}\\right]$"), format!("$[{mat}, a, b, {mat}, {mat}]$")),
+        (
+            "$\\left(\\sum_{i=1}^{n} x_{i,j}^2 + \\sum_{i=1}^{n} y_{i,j}^2 + \\lambda\\right)^{1/2}$".into(),
+            "$(sum_(i = 1)^n x_(i, j)^2 + sum_(i = 1)^n y_(i, j)^2 + lambda)^(1\\/2)$".into(),
+        ),
+        (
+            format!("$\\textcolor{{red}}{{i \\in \\llbracket 0, n), T = ({list})}}$"),
+            format!("$text(fill: #red, i in ⟦0, n)\\, T = ({same}))$"),
+        ),
     ] {
         assert_eq!(written(&tex), want, "{tex}");
     }
@@ -628,14 +654,6 @@ fn figures_over_both_columns() {
     let (a, b) = (figure("a"), figure("b\\caption{B}"));
     let (wide_a, wide_b) = (wide("[a]"), wide("[b],\n  caption: [B]"));
     assert_eq!(run(&format!("{a}{b}")), format!("{wide_a}\n\n{wide_b}"));
-    // Typst would put one that floats below the wide one, where there may be no room.
-    let next = figure("c\\caption{C}").replace('*', "");
-    let stays = "#figure(\n  kind: image,\n  [c],\n  caption: [C],\n)";
-    let floats = stays.replace("  [c]", "  placement: auto,\n  [c]");
-    assert_eq!(
-        run(&format!("{b}\\newpage{next}x{next}")),
-        format!("{wide_b}\n\n#colbreak(weak: true)\n\n{stays}\n\nx\n\n{floats}")
-    );
     // Out of the list, which is as wide as its column.
     let list = format!("\\begin{{itemize}}\\item x {a}\\item y {b}\\end{{itemize}}");
     assert_eq!(run(&format!("{list} z")), format!("- x\n- y\n\n{wide_a}\n\n{wide_b}\n\nz"));

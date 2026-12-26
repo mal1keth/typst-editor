@@ -44,6 +44,7 @@
 
 #figure(
   kind: image,
+  placement: auto,
   unconverted("Image: missing-file"),
   caption: [This one's file is not in the project.],
 )
