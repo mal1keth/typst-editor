@@ -44,7 +44,7 @@ fn main() {
                 *kinds.entry(n.kind).or_insert(0) += n.count;
             }
             let kinds: Vec<String> = kinds.iter().map(|(k, n)| format!("\"{k}\":{n}")).collect();
-            println!("{{\"ok\":true,\"ms\":{ms},\"notes\":{{{}}}}}", kinds.join(","));
+            println!("{{\"ok\":true,\"main\":{:?},\"ms\":{ms},\"notes\":{{{}}}}}", c.files[0].0, kinds.join(","));
         }
         Err(e) => {
             println!("{{\"ok\":false,\"ms\":{},\"error\":{:?}}}", t.elapsed().as_millis(), e.to_string());

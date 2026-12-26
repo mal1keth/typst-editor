@@ -53,7 +53,7 @@ describe("LaTeX import", () => {
   it("makes a Typst project from a zip and reports what it could not convert", async () => {
     const res = await importLatex(
       makeZip([
-        { name: "paper/main.tex", data: doc("\\input{sec/one}\n\\includegraphics{img/dot.png}\n\\strange") },
+        { name: "paper/main.tex", data: doc("\\input{sec/one}\n\n\\includegraphics{img/dot.png}\\strange") },
         { name: "paper/sec/one.tex", data: "\\section{One}\nText with \\emph{stress}." },
         { name: "paper/img/dot.png", data: PNG },
         { name: "paper/unused.log", data: "x" },
@@ -64,7 +64,8 @@ describe("LaTeX import", () => {
     expect([p.name, p.mainFile]).toEqual(["On x and y", "main.typ"]);
     expect(p.report).toEqual(["The command `\\strange` (main.tex, line 7)"]);
     const file = (path: string) => readFileSync(join(projectDir(server, p.id), path));
-    expect(file("main.typ").toString()).toContain("= One\n\nText with _stress_.");
+    expect(file("main.typ").toString()).toContain('#include "sec/one.typ"');
+    expect(file("sec/one.typ").toString()).toBe('#import "../template.typ": *\n\n= One\n\nText with _stress_.\n');
     expect(file("img/dot.png").equals(PNG)).toBe(true);
     expect(file("import-report.md").toString()).toContain("strange");
     expect(existsSync(join(projectDir(server, p.id), "unused.log"))).toBe(false);
@@ -74,13 +75,17 @@ describe("LaTeX import", () => {
     const paper = [
       "\\begin{abstract}Short.\\end{abstract}",
       "\\section{Data}\\label{s} See Figure~\\ref{f}, Section~\\ref{s} and \\cite{a}.",
-      "\\begin{figure}\\includegraphics[width=\\linewidth]{fig/plot}\\caption{A plot of $x^2$.}\\label{f}\\end{figure}",
+      "\\input{sec/a plot}",
       "\\begin{equation} \\sum_{i=1}^n i = \\frac{n(n+1)}{2} \\end{equation}",
       "\\includegraphics{dot.png}\\bibliography{refs}",
     ];
     const res = await importLatex(
       makeZip([
         { name: "main.tex", data: doc(paper.join("\n")) },
+        {
+          name: "sec/a plot.tex",
+          data: "\\begin{figure}\\includegraphics[width=\\linewidth]{fig/plot}\\caption{A plot of $x^2$.}\\label{f}\\end{figure}",
+        },
         { name: "refs.bib", data: "@article{a, title={T}, author={A. Bee}, journal={J}, year=2001}" },
         { name: "fig/plot.pdf", data: squarePdf() },
         { name: "dot.png", data: PNG },
@@ -141,7 +146,7 @@ describe("LaTeX import", () => {
     const zip = makeZip([
       { name: "paper/main.tex", data: doc("\\input{intro}") },
       { name: "paper/intro.tex", data: "Long version." },
-      { name: "paper/jcs/main.tex", data: doc("\\input{intro}\\includegraphics{dot.png}") },
+      { name: "paper/jcs/main.tex", data: doc("\\input{intro}\n\n\\includegraphics{dot.png}") },
       { name: "paper/jcs/intro.tex", data: "Short version." },
       { name: "paper/dot.png", data: PNG },
       { name: "paper/old/endless.tex", data: doc("\\def\\a{x\\a\\a}\\a") },
@@ -153,7 +158,8 @@ describe("LaTeX import", () => {
     const second = res.json<Imported>();
     expect([res.status, second.name, second.report]).toEqual([201, "On x and y (jcs/main)", []]);
     expect(second.id).not.toBe(first.id);
-    const text = readFileSync(join(projectDir(server, second.id), "main.typ"), "utf8");
+    expect(second.mainFile).toBe("jcs/main.typ");
+    const text = readFileSync(join(projectDir(server, second.id), "jcs/intro.typ"), "utf8");
     expect(text).toContain("Short version.");
     expect(existsSync(join(projectDir(server, second.id), "dot.png"))).toBe(true);
 

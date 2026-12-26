@@ -80,7 +80,8 @@ fn read_latex(
         None => title.or(folder),
     };
     let more = json!({ "report": report, "documents": documents });
-    Ok(Archive { files, stripped: name, main_file: "main.typ".into(), more })
+    let main_file = files.first().map(|f| f.0.clone()).unwrap_or_default();
+    Ok(Archive { files, stripped: name, main_file, more })
 }
 
 /// What the process answers before the files: the title, the report and the other documents, or why

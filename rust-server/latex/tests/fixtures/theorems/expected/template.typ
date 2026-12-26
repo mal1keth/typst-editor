@@ -1,4 +1,4 @@
-// Page set-up and helpers for the document in main.typ. Change the look of the paper here.
+// Page set-up and helpers for the document. Change the look of the paper here.
 
 // The number `n` of the section at `at`: 2.1, or A.1 in an appendix.
 #let section-number(at, n) = {
@@ -126,3 +126,9 @@
   set enum(full: true, numbering: (..n) => line.step() + context line.display(), spacing: 0.6em)
   block(width: 100%, stroke: (y: 0.5pt), inset: (y: 0.6em), body)
 }
+
+// The document's operators and statements.
+#let definition = theorem-like("Definition", kind: "theorem-definition", upright: true)
+#let lemma = theorem-like("Lemma", numbering: in-section)
+#let note = theorem-like("Note", numbering: none, upright: true)
+#let theorem = theorem-like("Theorem", numbering: in-section)

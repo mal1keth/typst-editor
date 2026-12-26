@@ -31,6 +31,8 @@ pub enum Tok {
     /// `\begin{name}` and `\end{name}`, made by the expander.
     Begin(Rc<str>),
     End(Rc<str>),
+    /// Where the text of an `\input` starts (true) and ends; `pos` says which file.
+    File(bool),
     /// The end of a list of tokens that is parsed on its own.
     Stop,
 }
@@ -134,7 +136,7 @@ pub fn source(tokens: &[Token]) -> String {
             Tok::Ch(c, _) => s.push(*c),
             Tok::Begin(n) => s.push_str(&format!("\\begin{{{n}}}")),
             Tok::End(n) => s.push_str(&format!("\\end{{{n}}}")),
-            Tok::Stop => {}
+            Tok::Stop | Tok::File(_) => {}
         }
     }
     s
@@ -201,7 +203,9 @@ impl Reader {
 
     pub fn push_file(&mut self, id: u16, text: Rc<str>) {
         self.open_files += 1;
-        self.opened.insert(id);
+        if id != Pos::NONE.file {
+            self.opened.insert(id);
+        }
         self.stack.push(Src::File { id, text, at: 0, line_start: true });
     }
 
@@ -285,6 +289,11 @@ impl Reader {
                 }
             }
         }
+    }
+
+    /// The innermost file being read.
+    pub fn current(&self) -> Option<u16> {
+        self.stack.iter().rev().find_map(|s| if let Src::File { id, .. } = s { Some(*id) } else { None })
     }
 
     /// The file being read, when the next token comes straight from it.

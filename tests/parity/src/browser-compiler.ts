@@ -4,10 +4,10 @@ import { request } from "./http.js";
 import type { TestServer } from "./server.js";
 
 /** The errors of the browser's compiler for a project, given the files the app would give it. */
-export async function browserErrors(server: TestServer, projectId: string, cookie: string): Promise<string[]> {
+export async function browserErrors(server: TestServer, projectId: string, cookie: string, main = "main.typ"): Promise<string[]> {
   const files = await request(server, "GET", `/api/projects/${projectId}/files-all`, { cookie });
   const script = fileURLToPath(new URL("./browser-compiler.mjs", import.meta.url));
-  return JSON.parse(execFileSync("node", [script], { input: files.body, encoding: "utf8" })) as string[];
+  return JSON.parse(execFileSync("node", [script, main], { input: files.body, encoding: "utf8" })) as string[];
 }
 
 /** A PDF of one page with a filled square. */

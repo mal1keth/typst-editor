@@ -1,4 +1,4 @@
-// Page set-up and helpers for the document in main.typ. Change the look of the paper here.
+// Page set-up and helpers for the document. Change the look of the paper here.
 #let equation-number = "(1)"
 #let section-number(at, n) = [#n]
 

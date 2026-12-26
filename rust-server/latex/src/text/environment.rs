@@ -78,11 +78,16 @@ pub(super) fn loose_captions(blocks: Vec<Blk>, targets: &[Target]) -> Vec<Blk> {
                 out.push(Blk::Theorem { env, title, body: loose_captions(body, targets), target });
             }
             Blk::Proof { title, body } => out.push(Blk::Proof { title, body: loose_captions(body, targets) }),
+            Blk::File(id, body) => out.push(Blk::File(id, loose_captions(body, targets))),
             Blk::Caption { .. } => {
                 let shown = |b: &Blk| match b {
                     Blk::Par(v) => v.iter().all(|i| matches!(i, Inl::Image(_) | Inl::Space(_) | Inl::Break)),
                     b => matches!(b, Blk::Table(_) | Blk::Mini { .. } | Blk::Part { .. } | Blk::Boxed { .. }) && !has_float(b),
                 };
+                // `\input{table}\captionof{table}{...}`
+                while let Some(Blk::File(_, v)) = out.pop_if(|b| matches!(b, Blk::File(_, v) if v.last().is_some_and(shown))) {
+                    out.extend(v);
+                }
                 let mut part: Vec<Blk> = out.pop_if(|b| shown(b)).into_iter().collect();
                 part.push(b);
                 out.extend(own_floats(part, targets));
@@ -221,8 +226,16 @@ impl Parser<'_> {
 
     /// What stands in an environment, up to its end.
     fn content(&mut self) -> Vec<Blk> {
+        let around = std::mem::replace(&mut self.page, false);
+        let v = self.page();
+        self.page = around;
+        v
+    }
+
+    /// The same for one that is part of the page, where a file can stay a file.
+    fn page(&mut self) -> Vec<Blk> {
         self.x.open_group();
-        let v = self.flow(End::Env);
+        let v = self.flow_here(End::Env);
         self.x.close_group();
         v
     }
@@ -301,7 +314,7 @@ impl Parser<'_> {
         match base {
             // Of a subfile: its text belongs here.
             "document" if self.begun => {
-                let v = self.flow(End::Env);
+                let v = self.flow_here(End::Env);
                 f.add(v);
             }
             "document" => {
@@ -310,6 +323,9 @@ impl Parser<'_> {
                 // The preamble prints nothing; what it says about the paper is in `front`.
                 f.line.clear();
                 f.blocks.clear();
+                f.in_line.clear();
+                f.files.clear();
+                self.silent = self.x.r.opened.clone();
                 self.x.report.found.iter_mut().filter(|n| n.0 == "unconverted").for_each(|n| n.0 = "preamble");
                 let v = self.flow(End::File);
                 f.add(v);
@@ -460,9 +476,10 @@ impl Parser<'_> {
             }
             "abstract" | "abstracts" | "onecolabstract" | "@twocolumnfalse" => {
                 self.x.opt();
-                let v = self.content();
+                let v = self.page();
                 if base == "abstract" && self.front.summary.is_empty() {
                     self.front.summary = v;
+                    self.summary_from = self.x.r.current();
                 } else {
                     f.add(v);
                 }
@@ -495,14 +512,14 @@ impl Parser<'_> {
             }
             "appendix" | "appendices" => {
                 f.block(Blk::Appendix);
-                let v = self.flow(End::Env);
+                let v = self.flow_here(End::Env);
                 f.add(v);
             }
             "acks" | "acknowledgments" | "acknowledgements" | "acknowledgement" | "acknowledgment" | "Acknowledgments"
             | "ack" => {
                 let t = self.new_target(TargetKind::Section { numbered: false, title: "Acknowledgements".into() });
                 f.block(Blk::Head { level: 1, title: vec![Inl::Text("Acknowledgements".into())], target: t });
-                let v = self.flow(End::Env);
+                let v = self.flow_here(End::Env);
                 f.add(v);
             }
             "mdframed" | "framed" | "tcolorbox" | "shaded" | "boxedminipage" | "fmpage" | "shadequote" | "boxedtext" | "fbox" => {
@@ -550,7 +567,7 @@ impl Parser<'_> {
                     "scriptsize" | "tiny" => self.size = Some("0.7em"),
                     _ => {}
                 }
-                let mut v = self.content();
+                let mut v = self.page();
                 self.size = was;
                 match base {
                     "em" | "it" => restyle(&[Style::Emph], &mut v),

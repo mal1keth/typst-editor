@@ -94,6 +94,12 @@ pub struct Parser<'a> {
     images: HashMap<u16, (Option<String>, Option<usize>)>,
     /// After `\\begin{document}`; a subfile has another one.
     begun: bool,
+    /// The files read before that, and later those that print nothing.
+    silent: HashSet<u16>,
+    /// What is read now is the text of the page, where a file can stay a file.
+    page: bool,
+    /// The file whose abstract is the paper's.
+    summary_from: Option<u16>,
     bib_files: Vec<String>,
     /// Entries written in the document itself.
     pub bib_own: Vec<crate::bib::Entry>,
@@ -104,6 +110,9 @@ pub struct Parser<'a> {
     class: Class,
     saw_bibliography: bool,
 }
+
+/// How many files that started are looked through for the one that ends.
+const MOST_OPEN: usize = 100;
 
 /// Text being put together: finished blocks and the open paragraph.
 #[derive(Default)]
@@ -118,6 +127,9 @@ pub struct Flow {
     /// Set by `\centering`, for the rest of the group.
     centered: bool,
     stepped: bool,
+    /// Where files start (true) and end: how much of `line` comes before, then how many of `blocks`.
+    in_line: Vec<(usize, u16, bool)>,
+    files: Vec<(usize, u16, bool)>,
 }
 
 impl Flow {
@@ -138,11 +150,20 @@ impl Flow {
 
     pub fn par(&mut self) {
         self.settle();
-        let v = tidy(std::mem::take(&mut self.line));
+        let line = std::mem::take(&mut self.line);
         self.from = 0;
+        // A file that starts or ends within the paragraph stays part of the text around it.
+        let blank = |i: &Inl| matches!(i, Inl::Space(_) | Inl::Break);
+        let last = line.iter().rposition(|i| !blank(i)).map_or(0, |i| i + 1);
+        let first = line.iter().position(|i| !blank(i)).unwrap_or(0);
+        let (before, after): (Vec<_>, Vec<_>) =
+            self.in_line.drain(..).filter(|m| m.0 <= first || m.0 >= last).partition(|m| m.0 <= first);
+        self.files.extend(before.into_iter().map(|m| (self.blocks.len(), m.1, m.2)));
+        let v = tidy(line);
         if !v.is_empty() {
             self.blocks.push(Blk::Par(v));
         }
+        self.files.extend(after.into_iter().map(|m| (self.blocks.len(), m.1, m.2)));
     }
 
     fn block(&mut self, b: Blk) {
@@ -218,14 +239,35 @@ impl Flow {
         }
     }
 
-    fn done(mut self) -> Vec<Blk> {
+    fn done(self) -> Vec<Blk> {
+        self.with_files(|_, body| body)
+    }
+
+    /// The blocks, with what `wrap` makes of those that are a whole file.
+    fn with_files(mut self, mut wrap: impl FnMut(u16, Vec<Blk>) -> Vec<Blk>) -> Vec<Blk> {
         self.par();
-        if self.centered
-            && self
-                .blocks
-                .iter()
-                .any(|b| matches!(b, Blk::Par(v) if !v.iter().all(|i| matches!(i, Inl::Image(_) | Inl::Space(_)))))
-        {
+        let text = |b: &Blk| matches!(b, Blk::Par(v) if !v.iter().all(|i| matches!(i, Inl::Image(_) | Inl::Space(_))));
+        let centered = self.centered && self.blocks.iter().any(text);
+        if !self.files.is_empty() {
+            let mut out: Vec<Blk> = Vec::new();
+            let mut open: Vec<(u16, usize)> = Vec::new();
+            let mut files = std::mem::take(&mut self.files).into_iter().peekable();
+            for (i, b) in std::mem::take(&mut self.blocks).into_iter().map(Some).chain([None]).enumerate() {
+                while let Some((_, id, start)) = files.next_if(|f| f.0 <= i) {
+                    if start {
+                        open.push((id, out.len()));
+                    } else if let Some(n) = (open.len().saturating_sub(MOST_OPEN)..open.len()).rfind(|n| open[*n].0 == id) {
+                        // Files that didn't end before this one weren't whole.
+                        let body = out.split_off(open[n].1);
+                        open.truncate(n);
+                        out.extend(wrap(id, body));
+                    }
+                }
+                out.extend(b);
+            }
+            self.blocks = out;
+        }
+        if centered {
             return vec![Blk::Aligned("center", self.blocks)];
         }
         self.blocks
@@ -281,8 +323,46 @@ fn restyle(set: &[Style], blocks: &mut [Blk]) {
                 *v = styled(set, old);
             }
             Blk::List { items, .. } => items.iter_mut().for_each(|i| restyle(set, &mut i.body)),
-            Blk::Quote(v) | Blk::Aligned(_, v) => restyle(set, v),
+            Blk::Quote(v) | Blk::Aligned(_, v) | Blk::File(_, v) => restyle(set, v),
             _ => {}
+        }
+    }
+}
+
+/// `\appendix` letters what follows it, but in Typst only to the end of its file. So it goes before
+/// the file that it starts, and a file with it further on stays in the text unless it is the last.
+fn appendix_first(v: Vec<Blk>, last: bool) -> Vec<Blk> {
+    let n = v.len();
+    let mut out = Vec::new();
+    for (i, b) in v.into_iter().enumerate() {
+        let Blk::File(id, body) = b else {
+            out.push(b);
+            continue;
+        };
+        let last = last && i + 1 == n;
+        let mut body = appendix_first(body, last);
+        if matches!(body.first(), Some(Blk::Appendix)) {
+            out.push(body.remove(0));
+        }
+        if last || !body.iter().any(|b| matches!(b, Blk::Appendix)) {
+            out.push(Blk::File(id, body));
+        } else {
+            out.extend(body);
+        }
+    }
+    out
+}
+
+/// Takes `list` to where the document has its bibliography.
+fn put_references(blocks: &mut Vec<Blk>, list: &mut Option<Vec<Blk>>) {
+    for i in 0..blocks.len() {
+        match &mut blocks[i] {
+            Blk::Bibliography => drop(blocks.splice(i..=i, list.take().unwrap_or_default())),
+            Blk::File(_, body) => put_references(body, list),
+            _ => {}
+        }
+        if list.is_none() {
+            return;
         }
     }
 }
@@ -320,6 +400,9 @@ pub fn parse(project: &Project, main: u16, limits: Limits, start: Instant) -> Re
         enum_last: 0,
         images: HashMap::new(),
         begun: false,
+        silent: HashSet::new(),
+        page: false,
+        summary_from: None,
         bib_files: Vec::new(),
         bib_own: Vec::new(),
         listed: Vec::new(),
@@ -347,7 +430,8 @@ pub fn parse(project: &Project, main: u16, limits: Limits, start: Instant) -> Re
 
 impl Parser<'_> {
     fn finish(mut self, blocks: Vec<Blk>, main: u16) -> Document {
-        let mut blocks = environment::loose_captions(blocks, &self.targets);
+        let blocks = environment::loose_captions(blocks, &self.targets);
+        let mut blocks = appendix_first(blocks, true);
         // The references of a paper that came with only its .bbl.
         let has_bib = !self.bib_files.is_empty() && self.bib_files.iter().all(|f| self.x.project.find(f, &["bib"]).is_some());
         if !has_bib && self.listed.is_empty() && self.bib_own.is_empty() {
@@ -368,12 +452,9 @@ impl Parser<'_> {
                     self.x.r.push_file(id, text);
                     let list = self.flow(End::File);
                     if !self.listed.is_empty() {
-                        match blocks.iter().position(|b| matches!(b, Blk::Bibliography)) {
-                            Some(i) => {
-                                blocks.splice(i..=i, list);
-                            }
-                            None => blocks.extend(list),
-                        }
+                        let mut list = Some(list);
+                        put_references(&mut blocks, &mut list);
+                        blocks.extend(list.into_iter().flatten());
                     }
                 }
             }
@@ -445,6 +526,9 @@ impl Parser<'_> {
         let bib = if !self.listed.is_empty() { Vec::new() } else { self.bibliography(&files, &cited, self.cite_all) };
         let mut pictures: Vec<u16> = self.images.into_keys().collect();
         pictures.sort_unstable();
+        let opened = self.x.r.opened.iter().copied();
+        let mut inside: Vec<u16> = opened.filter(|id| !self.silent.contains(id) && self.x.project.typ(*id).is_some()).collect();
+        inside.sort_unstable();
         Document {
             pictures,
             blocks,
@@ -458,6 +542,8 @@ impl Parser<'_> {
             report: self.x.report,
             bib,
             listed: self.listed,
+            main,
+            inside,
             cite_all: self.cite_all,
             others: Vec::new(),
             class: self.class,
@@ -539,6 +625,14 @@ impl Parser<'_> {
 
     /// Text up to `end`.
     pub fn flow(&mut self, end: End) -> Vec<Blk> {
+        let around = std::mem::replace(&mut self.page, end == End::File);
+        let v = self.flow_here(end);
+        self.page = around;
+        v
+    }
+
+    /// The same for an environment that is part of the page when the text around it is.
+    fn flow_here(&mut self, end: End) -> Vec<Blk> {
         self.depth += 1;
         let mut f = Flow::default();
         if self.depth > self.limits.depth && end != End::File {
@@ -546,7 +640,7 @@ impl Parser<'_> {
             self.depth -= 1;
             return f.done();
         }
-        while let Some(t) = self.x.next() {
+        while let Some(t) = self.next_here() {
             if end == End::Cell && self.close_cell(&t) {
                 continue;
             }
@@ -593,12 +687,37 @@ impl Parser<'_> {
                     }
                     break;
                 }
+                Tok::File(start) => {
+                    f.settle();
+                    if !start && f.in_line.last() == Some(&(f.line.len(), t.pos.file, true)) {
+                        self.silent.insert(t.pos.file);
+                    }
+                    f.in_line.push((f.line.len(), t.pos.file, *start));
+                    continue;
+                }
                 _ => {}
             }
             self.step(&t, &mut f, end);
         }
         self.depth -= 1;
-        f.done()
+        f.with_files(|id, body| {
+            if !body.is_empty() {
+                return vec![Blk::File(id, body)];
+            }
+            self.silent.insert(id);
+            // `\input{abstract}`: its text has gone to the front of the paper.
+            if self.summary_from.take_if(|from| *from == id).is_some() {
+                self.front.summary = vec![Blk::File(id, std::mem::take(&mut self.front.summary))];
+            }
+            body
+        })
+    }
+
+    fn next_here(&mut self) -> Option<Token> {
+        self.x.marks = self.page;
+        let t = self.x.next();
+        self.x.marks = false;
+        t
     }
 
     /// Puts what the column adds before `t` when that ends a cell.
@@ -689,7 +808,7 @@ impl Parser<'_> {
                 let n = n.clone();
                 self.environment(&n, t.pos, f);
             }
-            Tok::End(_) | Tok::Stop => {}
+            Tok::End(_) | Tok::Stop | Tok::File(_) => {}
         }
     }
 

@@ -551,7 +551,7 @@ impl Parser<'_> {
                 match p.find(&file, &["tex", "txt"]).and_then(|id| std::str::from_utf8(p.bytes(id)).ok()) {
                     Some(text) => {
                         self.x.count(text.len() as u64);
-                        f.block(Blk::Verbatim { lang, text: text.to_owned() });
+                        f.block(Blk::Verbatim { lang, text: crate::project::clean(text.to_owned()) });
                     }
                     None => {
                         let i = self.unconverted(&format!("\\{n}"), format!("\\{n}{{{file}}}"), pos);

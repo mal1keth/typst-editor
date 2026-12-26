@@ -1,6 +1,6 @@
 //! Running text: escaping, styles, references, citations and formulas.
 
-use super::{indent, string, At, Writer};
+use super::{indent, path, string, At, Writer};
 use crate::math::Eq;
 use crate::names;
 use crate::text::{only_space, plain_text, FloatKind, Image, Inl, RefKind, Style, TargetKind};
@@ -507,7 +507,7 @@ impl Writer<'_> {
         if im.problem.is_some() {
             return format!("unconverted({})", string(&format!("Image: {}", im.path)));
         }
-        let mut s = format!("image({}", string(&im.path));
+        let mut s = format!("image({}", path(&im.path));
         let share = |w: &str| match w.strip_suffix('%').and_then(|w| w.parse::<f64>().ok()) {
             Some(p) if self.share > 1 => format!("{}%", (p * self.share as f64).round().min(100.0)),
             _ => w.to_owned(),

@@ -1,4 +1,4 @@
-// Page set-up and helpers for the document in main.typ. Change the look of the paper here.
+// Page set-up and helpers for the document. Change the look of the paper here.
 
 // The number `n` of the section at `at`: 2.1, or A.1 in an appendix.
 #let section-number(at, n) = {

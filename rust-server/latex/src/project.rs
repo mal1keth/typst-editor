@@ -44,8 +44,11 @@ fn decode(b: &[u8]) -> String {
         Ok(s) => s.to_owned(),
         Err(_) => b.iter().map(|&c| if (0x80..0xA0).contains(&c) { HIGH[c as usize - 0x80] } else { c as char }).collect(),
     };
-    let s = if s.contains('\r') { s.replace("\r\n", "\n").replace('\r', "\n") } else { s };
-    // Control characters and the private-use characters the writer uses as marks have no place in the text.
+    clean(if s.contains('\r') { s.replace("\r\n", "\n").replace('\r', "\n") } else { s })
+}
+
+/// Control characters and the private-use characters the writer uses as marks have no place in the text.
+pub fn clean(s: String) -> String {
     let s = s.replace(['\u{2028}', '\u{2029}'], " ");
     s.replace(|c: char| c.is_control() && c != '\n' && c != '\t' || ('\u{e000}'..='\u{e0ff}').contains(&c), "")
 }
@@ -131,6 +134,25 @@ impl Project {
         &self.files[id as usize].path
     }
 
+    /// The path of the Typst file that a LaTeX file becomes; None for other files.
+    pub fn typ(&self, id: u16) -> Option<String> {
+        let path = self.path(id);
+        let stem = path.strip_suffix(ext(path)).map_or(path, |p| p.trim_end_matches('.'));
+        self.is_source(id).then(|| format!("{stem}.typ"))
+    }
+
+    /// Whether the file can hold a part of a document.
+    fn is_source(&self, id: u16) -> bool {
+        self.is_text(id) && matches!(&ext(self.path(id)).to_ascii_lowercase()[..], "tex" | "ltx" | "latex" | "txt" | "")
+    }
+
+    /// `name`, or `name-2` and so on when a LaTeX file takes that path.
+    pub fn free(&self, name: &str) -> String {
+        let taken: HashSet<String> = (0..self.files.len() as u16).filter_map(|id| self.typ(id)).collect();
+        let mut names = std::iter::once(name.to_owned()).chain((2..).map(|i| format!("{name}-{i}")));
+        format!("{}.typ", names.find(|n| !taken.contains(&format!("{n}.typ"))).expect("endless"))
+    }
+
     pub fn bytes(&self, id: u16) -> &[u8] {
         &self.files[id as usize].bytes
     }
@@ -169,11 +191,8 @@ impl Project {
             let name = file.split_once("\"filename\"")?.1.split('"').nth(1)?;
             self.find(name, &["tex"])
         });
-        let source = |&id: &u16| {
-            self.is_text(id) && matches!(&ext(self.path(id)).to_ascii_lowercase()[..], "tex" | "ltx" | "latex" | "txt" | "")
-        };
         let texts: Vec<(u16, String)> =
-            (0..self.files.len() as u16).filter(source).map(|id| (id, uncommented(&self.text(id)))).collect();
+            (0..self.files.len() as u16).filter(|&id| self.is_source(id)).map(|id| (id, uncommented(&self.text(id)))).collect();
         // The names that some file reads.
         let read: HashSet<&str> = texts
             .iter()

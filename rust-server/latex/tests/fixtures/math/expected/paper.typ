@@ -1,7 +1,5 @@
 #import "template.typ": *
 
-#let argmin = math.op("arg min", limits: true)
-
 #show: paper.with(
   title: [Formulas],
   authors: (

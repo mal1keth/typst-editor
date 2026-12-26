@@ -15,7 +15,7 @@ fn file<'a>(c: &'a Converted, name: &str) -> &'a str {
 
 /// The document's text, without the lines every document starts with.
 fn text(c: &Converted) -> String {
-    file(c, "main.typ").split_once("#show: paper\n\n").unwrap().1.trim().to_owned()
+    std::str::from_utf8(&c.files[0].1).unwrap().split_once("#show: paper\n\n").unwrap().1.trim().to_owned()
 }
 
 fn check(cases: &[(&str, &str)]) {

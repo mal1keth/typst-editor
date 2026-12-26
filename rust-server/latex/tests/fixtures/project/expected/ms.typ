@@ -16,13 +16,9 @@
   keywords: [files, pieces],
 )
 
-= Introduction
+#include "sections/intro.typ"
 
-This paper comes in several pieces~@a, @b, as in~@b[Ch.~2].
-
-= End
-
-That was it.
+#include "sections/end.typ"
 
 #heading(numbering: none)[References]
 

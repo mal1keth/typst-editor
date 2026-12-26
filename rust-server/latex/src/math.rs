@@ -308,7 +308,7 @@ impl Parser<'_> {
                 self.x.r.push(t);
                 (String::new(), K::Empty)
             }
-            Tok::Ch(_, Cat::Close | Cat::Math | Cat::Align) | Tok::Stop | Tok::Begin(_) | Tok::End(_) => {
+            Tok::Ch(_, Cat::Close | Cat::Math | Cat::Align) | Tok::Stop | Tok::File(_) | Tok::Begin(_) | Tok::End(_) => {
                 self.x.r.push(t);
                 (String::new(), K::Empty)
             }
@@ -437,7 +437,7 @@ impl Parser<'_> {
                 let n = n.clone();
                 self.math_env(&n, t.pos, out);
             }
-            Tok::End(_) | Tok::Stop => {}
+            Tok::End(_) | Tok::Stop | Tok::File(_) => {}
         }
     }
 
