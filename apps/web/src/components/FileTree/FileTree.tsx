@@ -327,12 +327,27 @@ function FileTreeNode({ node, depth, shared }: { node: TreeNode; depth: number; 
       <button
         onClick={() => onSelectFile(node.path)}
         aria-current={isActive ? "true" : undefined}
+        title={isMain ? "Main file" : undefined}
         className="flex h-full min-w-0 flex-1 items-center gap-1.5 text-left focus-visible:outline-offset-[-2px]"
       >
         <FileIcon isMain={isMain} />
         <span className="truncate">{node.name}</span>
         {isMain && <span className="sr-only">(main file)</span>}
       </button>
+      )}
+      {onSetMainFile && !isRenaming && node.name.endsWith(".typ") && (
+        <button
+          onClick={() => !isMain && onSetMainFile(node.path)}
+          onDoubleClick={(e) => e.stopPropagation()}
+          aria-pressed={isMain}
+          aria-label={`Set ${node.name} as main file`}
+          title={isMain ? "Main file: the preview shows it" : "Set as main file, to show it in the preview"}
+          className={`ml-1 flex h-full w-6 shrink-0 items-center justify-center rounded-control focus-visible:opacity-100 any-pointer-coarse:w-9 ${
+            isMain ? "text-ink" : "text-muted opacity-0 hover:text-ink group-hover:opacity-100 any-pointer-coarse:opacity-100"
+          }`}
+        >
+          <EyeIcon />
+        </button>
       )}
       {isModified && (
         <span
@@ -342,20 +357,6 @@ function FileTreeNode({ node, depth, shared }: { node: TreeNode; depth: number; 
           <span aria-hidden="true">M</span>
           <span className="sr-only">Modified</span>
         </span>
-      )}
-      {onSetMainFile && node.name.endsWith(".typ") && (
-        <button
-          onClick={() => !isMain && onSetMainFile(node.path)}
-          onDoubleClick={(e) => e.stopPropagation()}
-          aria-pressed={isMain}
-          aria-label={`Preview ${node.name}`}
-          title={isMain ? "The preview shows this file (main file)" : "Preview this file (set as main file)"}
-          className={`ml-1 flex h-full w-6 shrink-0 items-center justify-center rounded-control focus-visible:opacity-100 pointer-coarse:w-9 ${
-            isMain ? "text-ink" : "text-muted opacity-0 hover:text-ink group-hover:opacity-100 pointer-coarse:opacity-100"
-          }`}
-        >
-          <EyeIcon />
-        </button>
       )}
     </div>
   );

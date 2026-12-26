@@ -24,7 +24,7 @@ const button = (name: string) => [...host.querySelectorAll("button")].find((b) =
 const row = (name: string) => button(name).closest<HTMLElement>("[draggable]")!;
 const rows = () => [...host.querySelectorAll(".truncate")].map((n) => n.textContent);
 const labelled = (label: string) => host.querySelector<HTMLInputElement>(`[aria-label="${label}"]`)!;
-const eye = (name: string) => host.querySelector(`[aria-label="Preview ${name}"]`);
+const eye = (name: string) => host.querySelector(`[aria-label="Set ${name} as main file"]`);
 const click = (el: Element) => act(async () => (el as HTMLElement).click());
 /** Sends a mouse or drag event; true if the tree took it over from the browser. */
 const fire = async (el: Element, type: string, init: object = {}) => {
@@ -153,6 +153,7 @@ describe("FileTree", () => {
     };
     await pick("one.typ", "Rename");
     const input = labelled("Rename one.typ");
+    expect(eye("one.typ")).toBeNull();
     expect(document.activeElement).toBe(input);
     expect([input.selectionStart, input.selectionEnd]).toEqual([0, 3]);
     expect(input.closest("[draggable]")!.getAttribute("draggable")).toBe("false");
