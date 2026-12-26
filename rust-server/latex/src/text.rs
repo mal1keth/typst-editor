@@ -56,6 +56,8 @@ pub struct Parser<'a> {
     pub limits: Limits,
     pub depth: u32,
     pub display: bool,
+    /// How many `array`s the formula is in here.
+    pub arrays: u32,
     pub held: Vec<Vec<Inl>>,
     pub operators: BTreeMap<String, String>,
     pub targets: Vec<Target>,
@@ -67,10 +69,13 @@ pub struct Parser<'a> {
     pub front: Front,
     pub qed_here: bool,
     pub size: Option<&'static str>,
-    /// What `\footnotetext` says for each `\footnotemark` read, by the mark, and how many marks it has.
-    marks: Vec<(String, Vec<Blk>, usize)>,
-    /// The group just read ended with a paragraph's end.
+    /// What `\footnotetext` says for each `\footnotemark` read, and how many marks it has.
+    marks: Vec<(Vec<Blk>, usize)>,
+    /// Those that have no text yet, by their number as written.
+    open_marks: HashMap<String, Vec<usize>>,
+    /// The group just read ended with a paragraph's end, or with a line break.
     par_ended: bool,
+    line_ended: bool,
     pub cell_end: Option<String>,
     pub multicolumn: Option<Cell>,
     /// How many rows, and whether they go up from here.
@@ -327,7 +332,13 @@ fn styled(set: &[Style], mut v: Vec<Inl>) -> Vec<Inl> {
         // What has a size of its own keeps it.
         let has = |i: &Inl| matches!(i, Inl::Styled(Style::Size(_), _));
         let parts = v.chunk_by(|a, b| has(a) == has(b));
-        v = parts.flat_map(|p| if has(&p[0]) { p.to_vec() } else { vec![Inl::Styled(s.clone(), p.to_vec())] }).collect();
+        let wrapped = parts.flat_map(|p| {
+            let blank = |i: &Inl| matches!(i, Inl::Space(_) | Inl::Break);
+            let Some(from) = p.iter().position(|i| !blank(i)).filter(|_| !has(&p[0])) else { return p.to_vec() };
+            let to = p.iter().rposition(|i| !blank(i)).map_or(from, |i| i + 1);
+            [&p[..from], &[Inl::Styled(s.clone(), p[from..to].to_vec())], &p[to..]].concat()
+        });
+        v = wrapped.collect();
     }
     v
 }
@@ -397,6 +408,7 @@ pub fn parse(project: &Project, main: u16, limits: Limits, start: Instant) -> Pa
         limits,
         depth: 0,
         display: false,
+        arrays: 0,
         held: Vec::new(),
         operators: BTreeMap::new(),
         targets: Vec::new(),
@@ -407,7 +419,9 @@ pub fn parse(project: &Project, main: u16, limits: Limits, start: Instant) -> Pa
         qed_here: false,
         size: None,
         marks: Vec::new(),
+        open_marks: HashMap::new(),
         par_ended: false,
+        line_ended: false,
         cell_end: None,
         multicolumn: None,
         multirow: None,
@@ -602,7 +616,7 @@ impl<'a> Parser<'a> {
             report: std::mem::take(&mut self.x.report),
             bib,
             more_bib,
-            marks: self.marks.iter().map(|(_, text, n)| (text.clone(), *n)).collect(),
+            marks: self.marks.clone(),
             listed: self.listed.clone(),
             main,
             inside,
@@ -761,6 +775,7 @@ impl<'a> Parser<'a> {
             self.step(&t, &mut f, end);
         }
         self.depth -= 1;
+        self.line_ended = matches!(f.line.iter().rfind(|i| !matches!(i, Inl::Space(_))), Some(Inl::Break));
         self.par_ended = f.line.is_empty() && matches!(f.blocks.last(), Some(Blk::Par(_)));
         f.with_files(|id, body| {
             if !body.is_empty() {
@@ -848,6 +863,8 @@ impl<'a> Parser<'a> {
                     f.add(v);
                     if self.par_ended {
                         f.par();
+                    } else if self.line_ended {
+                        f.line.push(Inl::Break);
                     }
                 }
                 Cat::Math => {

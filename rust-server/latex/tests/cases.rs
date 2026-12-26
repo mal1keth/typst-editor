@@ -438,12 +438,16 @@ fn pages() {
             "\\documentclass[twocolumn]{article}\\usepackage{usenix-2020-09}",
             "0.75, right: 0.75, top: 1, bottom: 1 , columns: 2, column-gap: 0.33",
         ),
+        (
+            "\\documentclass[5p,twocolumn]{elsarticle}",
+            "paper: \"a4\", 0.52, right: 0.52, top: 1.13, bottom: 1.13 , columns: 2, column-gap: 0.25",
+        ),
         ("\\documentclass{own}", unknown),
         // `geometry`.
         ("\\documentclass{own}\\usepackage[margin=1in]{geometry}", "1, right: 1, top: 1, bottom: 1"),
         (
             "\\documentclass{own}\\usepackage[a4paper]{geometry}\\geometry{hmargin={2cm,3cm},top=1in}",
-            "paper: \"a4\", 0.79, right: 1.18, top: 1, bottom: 2.1",
+            "paper: \"a4\", 0.79, right: 1.18, top: 1, bottom: 1.4",
         ),
         ("\\documentclass{own}\\usepackage[total={6in,8in}]{geometry}", "1.25, right: 1.25, top: 1.2, bottom: 1.8"),
         (
@@ -452,6 +456,7 @@ fn pages() {
         ),
         ("\\documentclass{own}\\usepackage[margin=\\wide]{geometry}", unknown),
         ("\\documentclass{own}\\usepackage[margin=9in]{geometry}", unknown),
+        ("\\documentclass{own}\\usepackage[paperwidth=5in,margin=1in]{geometry}", unknown),
         // LaTeX's lengths.
         (
             "\\documentclass[11pt]{article}\\setlength{\\textwidth}{6.5in}\\oddsidemargin=0pt",
@@ -475,6 +480,15 @@ fn pages() {
     assert_eq!(page(own, &[("own.sty", style)]), "1.25, right: 1.25, top: 1, bottom: 1");
     // Under a condition it may not hold.
     assert_eq!(page(own, &[("own.sty", "\\textwidth 6in\\ifwide\\textwidth 7in\\fi")]), unknown);
+    let load = "\\ifwide\\input{size}\\fi";
+    assert_eq!(page(own, &[("own.sty", load), ("size.tex", "\\textwidth 6in")]), unknown);
+    assert_eq!(
+        page(own, &[("own.sty", "\\DeclareOption*{\\textwidth 1in}\\newlength\\w\\setlength\\w{6in}\\textwidth=\\w")]),
+        page(own, &[("own.sty", "\\textwidth 6in")])
+    );
+    // The sizes of a package known here hold, whatever its file does.
+    let known = "\\documentclass{own}\\usepackage{fullpage}";
+    assert_eq!(page(known, &[("fullpage.sty", "\\textwidth 2in")]), page(known, &[]));
     // The text's own changes are not the page's.
     assert_eq!(page("\\documentclass{own}\\begin{document}\\setlength{\\textwidth}{6in}", &[]), unknown);
 }
@@ -495,6 +509,10 @@ fn ruled_arrays() {
         array("c", "a \\\\ \\hline"),
         "$#ruled(table(\n  columns: 1, align: center, stroke: none,\n  [$a$],\n  table.hline(stroke: 0.5pt),\n))$"
     );
+    // Tables in tables have an end in Typst.
+    let nested = |n: usize| format!("{}a{}", "\\begin{array}{|c|}\\hline ".repeat(n), "\\end{array}".repeat(n));
+    let deep = text(&run(&format!("${}$", nested(9)), &[]));
+    assert_eq!(deep.matches("#ruled(").count(), 3);
     assert_eq!(array("c|c", "a & b \\\\ \\hline c & d"), "$mat(delim: #none, augment: #(hline: 1, vline: 1), a, b; c, d)$");
 }
 
@@ -517,6 +535,13 @@ fn title_made_by_hand() {
         ("{\\bfseries\\small a}\n\nb", "#text(size: 0.9em)[*a*]\n\nb"),
         ("\\section{\\large a}", "= a"),
         ("{a\\par}b", "a\n\nb"),
+        // The blanks at the ends of a size are not the line's.
+        ("{\\Large a\\\\} b", "#text(size: 1.4em)[a] \\\nb"),
+        // An outline repeats a heading, so a label can't be in it.
+        (
+            "\\section{A\\footnotemark[1]} b\\footnotemark[1] c\\footnotemark[1]\\footnotetext[1]{X}",
+            "= A#footnote[X]\n\nb#footnote[X] <note-0> c#footnote(<note-0>)",
+        ),
         // Two marks that wait: neither is sure to be the one.
         ("a\\footnotemark b\\footnotemark\n\n\\footnotetext{c}", "ab\n\n#place(hide[#footnote[c]])"),
     ]);

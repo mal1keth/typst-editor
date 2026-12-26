@@ -1226,7 +1226,6 @@ impl<'a> Expander<'a> {
                 self.opt();
                 for n in names.split(',').map(str::trim).filter(|n| !n.is_empty()) {
                     self.packages.insert(n.to_owned());
-                    self.page_package(n, &given);
                     // The other options only change looks.
                     if n == "natbib" && ["numbers", "super"].iter().any(|o| opts.contains(o)) {
                         self.packages.insert("numbers".into());
@@ -1234,7 +1233,9 @@ impl<'a> Expander<'a> {
                     if n == "glossaries" && opts.split(',').any(|o| matches!(o.trim(), "smallcaps" | "smallcaps=true")) {
                         self.packages.insert("smallcaps".into());
                     }
+                    let page = self.page.clone();
                     self.load(n, "sty");
+                    self.page_package(n, &given, page);
                 }
             }
             "else" | "or" => drop(self.skip_branch(false)),
@@ -1339,17 +1340,19 @@ impl<'a> Expander<'a> {
         self.in_package = true;
         self.r.push(Token::new(Tok::Stop, Pos::NONE));
         self.r.push_file(id, self.project.text(id));
-        let mut ifs = 0_u32;
+        let (mut ifs, unsure) = (0_u32, self.page.unsure);
         while let Some(t) = self.raw() {
             match &t.tok {
                 Tok::Stop => break,
                 Tok::Cs(n) => {
                     let n = n.clone();
+                    self.page.unsure = unsure || ifs > 0;
                     match &*n {
                         "fi" => ifs = ifs.saturating_sub(1),
                         "DeclareOption" => {
-                            self.star();
-                            self.arg();
+                            if !self.star() {
+                                self.arg();
+                            }
                             self.arg();
                         }
                         // `\ifthenelse{` and the like have no `\fi`.
@@ -1358,16 +1361,13 @@ impl<'a> Expander<'a> {
                             None => ifs += 1,
                         },
                         _ if names::is("definition", &n) => drop(self.primitive(&n, &t)),
-                        _ => {
-                            self.page.unsure = ifs > 0;
-                            self.set_page(&n);
-                        }
+                        _ => drop(self.set_page(&n)),
                     }
                 }
                 _ => {}
             }
         }
-        self.page.unsure = false;
+        self.page.unsure = unsure;
         self.r.at_letter = at;
         self.in_package = was;
     }

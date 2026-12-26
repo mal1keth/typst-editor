@@ -59,6 +59,8 @@ struct Pass {
     notes: Vec<(&'static str, String, Pos)>,
     /// The `\footnotemark`s whose note is written.
     noted: HashSet<usize>,
+    /// The text being written is a heading or a caption, which an outline repeats: no label in it.
+    repeated: bool,
     /// Figures over both columns that wait for the end of the list or box they are in.
     wide: Vec<String>,
     /// Equations that got a label here, by the file they are in.
@@ -506,7 +508,9 @@ impl<'a> Writer<'a> {
                     [Inl::Styled(Style::Strong, v)] => v,
                     _ => title,
                 };
+                self.now.repeated = true;
                 let t = self.line(title);
+                self.now.repeated = false;
                 let l = self.label(*target);
                 if self.now.appendix {
                     self.now.in_appendix.insert(*target);

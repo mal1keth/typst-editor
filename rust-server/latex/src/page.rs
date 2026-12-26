@@ -138,6 +138,10 @@ impl Page {
             _ => return false,
         };
         self.lengths = HashMap::new();
+        if name.starts_with("ams") {
+            self.set("headheight", 8.0);
+            self.set("headsep", 14.0);
+        }
         self.put(width, height, top);
         // These use `geometry` themselves, so loading it again changes nothing.
         let own = name == "acmart" || name == "elsarticle" && ["1p", "3p", "5p"].iter().any(|o| has(o));
@@ -172,11 +176,10 @@ impl Page {
                 };
                 self.put(width * INCH, height, None);
             }
-            _ if name.starts_with("usenix") => {
+            _ => {
                 self.put(7.0 * INCH, 9.0 * INCH, None);
                 self.set("columnsep", 0.33 * INCH);
             }
-            _ => {}
         }
     }
 
@@ -192,7 +195,7 @@ impl Page {
                 (None, Some(b)) if g[i].text.is_some() => (space - b, paper - space),
                 (a, b) => {
                     let a = a.unwrap_or(space * share);
-                    (a, paper - a - b.unwrap_or(space * (1.0 - share)))
+                    (a, paper - a - b.unwrap_or(space * share))
                 }
             }
         });
@@ -262,7 +265,9 @@ impl Expander<'_> {
                 Some("cc") => 12.84,
                 Some(_) => f64::NAN,
                 None => match self.raw() {
-                    Some(Token { tok: Tok::Cs(n), .. }) if names::is("length", &n) => self.page.get(&n),
+                    Some(Token { tok: Tok::Cs(n), .. }) if names::is("length", &n) || self.page.lengths.contains_key(&*n) => {
+                        self.page.get(&n)
+                    }
                     Some(t) => {
                         self.r.push(t);
                         f64::NAN
@@ -339,8 +344,13 @@ impl Expander<'_> {
         true
     }
 
-    /// What a package that sets the page does when it is loaded.
-    pub fn page_package(&mut self, name: &str, options: &[Token]) {
+    /// What a package that sets the page does when it is loaded. Its file, if the paper brings it, has been
+    /// read; `page` is as it was before that.
+    pub fn page_package(&mut self, name: &str, options: &[Token], page: Page) {
+        if !matches!(name, "geometry" | "fullpage" | "a4wide") && !name.starts_with("usenix") {
+            return;
+        }
+        self.page = page;
         if name == "geometry" {
             self.set_geometry(options);
         } else {
@@ -350,6 +360,7 @@ impl Expander<'_> {
 
     fn set_geometry(&mut self, options: &[Token]) {
         let mut g = self.page.geometry.clone();
+        let mut read = true;
         for (key, v) in key_values(options) {
             if key == "pass" {
                 return;
@@ -380,8 +391,15 @@ impl Expander<'_> {
                 "vscale" => y.text = Some(share(0) * h),
                 "scale" => (x.text, y.text) = (Some(share(0) * w), Some(share(1) * h)),
                 "columnsep" => self.page.set("columnsep", a),
+                // Another page, or one that is set in a way not read here: the template's margins.
+                "paperwidth" if (a - w).abs() < 2.0 => {}
+                "paperheight" if (a - h).abs() < 2.0 => {}
+                "paperwidth" | "paperheight" | "papersize" | "landscape" | "divide" | "hdivide" | "vdivide" => read = false,
                 _ => {}
             }
+        }
+        if !read {
+            g = [0, 1].map(|_| Side { before: Some(f64::NAN), ..Side::default() });
         }
         self.page.apply(g);
     }

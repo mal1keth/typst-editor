@@ -108,7 +108,9 @@ impl Writer<'_> {
         }
         a.push(inner);
         if let Some(c) = caption {
+            self.now.repeated = true;
             a.push(format!("caption: {}", brackets(self.inlines(c, At::default()).trim())));
+            self.now.repeated = false;
         }
         a.retain(|a| !a.is_empty());
         format!("#figure(\n{},\n){l}", indent(&a.join(",\n"), 2))

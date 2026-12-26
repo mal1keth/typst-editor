@@ -167,8 +167,9 @@ impl Parser<'_> {
             _ if name.starts_with("revtex") && has("preprint") => 12.0,
             _ => 10.0,
         });
-        // The class says so in its file, which few papers bring.
-        if name == "elsarticle" {
+        // These say so in their files, which few papers bring.
+        let journal = name == "elsarticle" && ["1p", "3p", "5p"].iter().any(|o| has(o));
+        if journal || matches!(name.as_str(), "mnras" | "mn2e" | "svjour3") {
             page.set_paper("a4paper");
         }
         opts.iter().for_each(|o| page.set_paper(o));

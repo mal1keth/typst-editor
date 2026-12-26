@@ -49,8 +49,7 @@
   // A line whose formula has high or stacked indices gets the space that keeps them off its neighbours,
   // from an empty box after the formula.
   show math.equation.where(block: false): it => it + context {
-    let height = measure({ set par(leading: 0pt); it }).height
-    if height > 1.3em.to-absolute() { sym.wj + box(height: height - 0.35em, baseline: 0.15em) }
+    if measure({ set par(leading: 0pt); it }).height > 1.3em.to-absolute() { sym.wj + box(height: 1em, baseline: 0.15em) }
   }
   set heading(numbering: section-numbering)
   if title != none or authors.len() > 0 or date != none {

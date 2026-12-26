@@ -263,8 +263,9 @@ impl Writer<'_> {
                     if text.is_empty() {
                         continue;
                     }
-                    let name = if *times > 1 { format!("note-{i}") } else { String::new() };
-                    if self.now.noted.insert(*i) {
+                    let own = self.now.repeated && !self.now.noted.contains(i);
+                    let name = if *times > 1 && !own { format!("note-{i}") } else { String::new() };
+                    if own || self.now.noted.insert(*i) {
                         let label = if name.is_empty() { name } else { format!(" <{name}>") };
                         format!("#footnote[{}]{label}", self.blocks(text, At::default()).trim())
                     } else {

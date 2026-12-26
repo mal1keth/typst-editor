@@ -142,10 +142,13 @@ impl Parser<'_> {
                 self.x.opt();
                 let spec = self.x.arg();
                 let spec = self.columns(&spec);
+                self.arrays += 1;
                 let inner = self.math_list(End::Env);
+                self.arrays -= 1;
                 let g = grid(inner.clone());
                 let wide = g.iter().map(Vec::len).max().unwrap_or(0);
-                if let Some(t) = ruled(&g, &spec, wide) {
+                // Typst stops at tables that are nested deeper than a few levels.
+                if let Some(t) = ruled(&g, &spec, wide).filter(|_| self.arrays < 3) {
                     out.push(self.hold(Inl::Blocks(vec![Blk::Table(t)])));
                     return;
                 }
