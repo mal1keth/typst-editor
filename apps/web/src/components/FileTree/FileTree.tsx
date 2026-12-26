@@ -114,15 +114,20 @@ function FolderIcon({ open }: { open: boolean }) {
   );
 }
 
-function FileIcon({ isMain, onClick }: { isMain: boolean; onClick?: (e: React.MouseEvent) => void }) {
+function FileIcon({ isMain }: { isMain: boolean }) {
   return (
-    <svg
-      {...ICON}
-      className={`shrink-0 ${isMain ? "text-ink" : "text-subtle"} ${onClick ? "cursor-pointer" : ""}`}
-      onClick={onClick}
-    >
+    <svg {...ICON} className={`shrink-0 ${isMain ? "text-ink" : "text-subtle"}`}>
       <path d={PAGE} fill={isMain ? "currentColor" : "none"} fillOpacity={isMain ? 0.15 : undefined} />
       <path d="M9.5 1.5v3h3" />
+    </svg>
+  );
+}
+
+function EyeIcon() {
+  return (
+    <svg {...ICON}>
+      <path d="M1 8s2.5-4.5 7-4.5S15 8 15 8s-2.5 4.5-7 4.5S1 8 1 8z" />
+      <circle cx="8" cy="8" r="2" />
     </svg>
   );
 }
@@ -303,14 +308,6 @@ function FileTreeNode({ node, depth, shared }: { node: TreeNode; depth: number; 
     );
   }
 
-  const setMain =
-    onSetMainFile && !isMain && node.name.endsWith(".typ")
-      ? (e: React.MouseEvent) => {
-          e.stopPropagation();
-          onSetMainFile(node.path);
-        }
-      : undefined;
-
   return (
     <div
       className={`group flex h-7 items-center justify-between rounded-control pr-2 text-[13px] ${
@@ -332,9 +329,7 @@ function FileTreeNode({ node, depth, shared }: { node: TreeNode; depth: number; 
         aria-current={isActive ? "true" : undefined}
         className="flex h-full min-w-0 flex-1 items-center gap-1.5 text-left focus-visible:outline-offset-[-2px]"
       >
-        <span title={setMain ? "Click to set as main file" : isMain ? "Main file" : undefined}>
-          <FileIcon isMain={isMain} onClick={setMain} />
-        </span>
+        <FileIcon isMain={isMain} />
         <span className="truncate">{node.name}</span>
         {isMain && <span className="sr-only">(main file)</span>}
       </button>
@@ -347,6 +342,20 @@ function FileTreeNode({ node, depth, shared }: { node: TreeNode; depth: number; 
           <span aria-hidden="true">M</span>
           <span className="sr-only">Modified</span>
         </span>
+      )}
+      {onSetMainFile && node.name.endsWith(".typ") && (
+        <button
+          onClick={() => !isMain && onSetMainFile(node.path)}
+          onDoubleClick={(e) => e.stopPropagation()}
+          aria-pressed={isMain}
+          aria-label={`Preview ${node.name}`}
+          title={isMain ? "The preview shows this file (main file)" : "Preview this file (set as main file)"}
+          className={`ml-1 flex h-full w-6 shrink-0 items-center justify-center rounded-control focus-visible:opacity-100 pointer-coarse:w-9 ${
+            isMain ? "text-ink" : "text-muted opacity-0 hover:text-ink group-hover:opacity-100 pointer-coarse:opacity-100"
+          }`}
+        >
+          <EyeIcon />
+        </button>
       )}
     </div>
   );
