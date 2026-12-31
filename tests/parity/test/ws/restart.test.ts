@@ -148,8 +148,10 @@ describe("random typing, restarts and outside changes", () => {
     const projectId = createProject(w.server, w.db, w.ownerId, { [FILE]: "Hello world" });
     const tabs = await open(w, projectId, 1 + below(3));
 
+    /** What is typed: one character of its own each time, so that an outside change (put in letter by letter) splits none. */
+    const token = (n: number) => String.fromCharCode(0x4e00 + n);
     /** Typed and not deleted; `maybe`: an outside change may have removed it, or brought it back. */
-    const live = new Set<string>(["<0>"]);
+    const live = new Set<string>([token(0)]);
     const deleted = new Set<string>();
     const maybe = new Set<string>();
     let n = 0;
@@ -159,7 +161,7 @@ describe("random typing, restarts and outside changes", () => {
       const i = below(tabs.length);
       const { collab } = tabs[i]!;
       const text = collab.ytext.toString();
-      const tokens = [...text.matchAll(/<\d+>/g)];
+      const tokens = [...text.matchAll(/[\u4e00-\u5fff]/g)];
       if (!unseen && tokens.length > 3 && random() < 0.25) {
         const t = tokens[below(tokens.length)]!;
         edit(collab, t.index, t.index + t[0].length, "");
@@ -168,10 +170,10 @@ describe("random typing, restarts and outside changes", () => {
         log.push(`tab ${i} deletes ${t[0]}`);
       } else {
         const marks = [0, text.length, ...tokens.map((t) => t.index)];
-        const token = `<${++n}>`;
-        type(collab, marks[below(marks.length)]!, token);
-        live.add(token);
-        log.push(`tab ${i} types ${token}`);
+        const typed = token(++n);
+        type(collab, marks[below(marks.length)]!, typed);
+        live.add(typed);
+        log.push(`tab ${i} types ${typed}`);
       }
     };
     const typeFor = async (steps: number) => {
@@ -183,7 +185,7 @@ describe("random typing, restarts and outside changes", () => {
     };
 
     // The state of a document that nobody ever changed is not kept when it is idle.
-    type(tabs[0]!.collab, 0, "<0>");
+    type(tabs[0]!.collab, 0, token(0));
     expect(await client.whenSaved(tabs[0]!.collab, 5000)).toBe(true);
     for (let round = 0; round < 3; round++) {
       await typeFor(5 + below(25));
@@ -193,7 +195,7 @@ describe("random typing, restarts and outside changes", () => {
       if (outside && random() < 0.7) {
         const now = disk(w, projectId)!;
         const at = below(2) * now.length;
-        const added = `[${round}]`;
+        const added = String(round);
         write(w, projectId, now.slice(0, at) + added + now.slice(at));
         unseen = true;
         log.push(`outside: ${added} at ${at} of ${now}`);
