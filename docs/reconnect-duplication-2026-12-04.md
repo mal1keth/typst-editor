@@ -128,7 +128,7 @@ The review fixes added, in the same file: two writers with two accounts and the 
 ## Follow-ups (not in this fix)
 
 1. **Done (16 Dec):** see `docs/editor-yjs-binding.md`. **Bind CodeMirror to Yjs** (`y-codemirror.next` is already a dependency, unused). Remote edits never reach the visible editor today, and a keystroke after a remote edit is applied at the wrong position. The HTTP save is already off while a collaboration saves the file; the binding would let it go entirely.
-2. **Then persist the Yjs state (option b)**, so restarts keep CRDT history and the conflict row above disappears.
+2. **Done (D-512).** **Then persist the Yjs state (option b)**, so restarts keep CRDT history and the conflict row above disappears.
 3. **External writes don't reach an open Yjs doc.** GitHub pull, file reset and history restore write the file on disk, but the server's in-memory doc and the open tabs keep the old text; the next Yjs save can write the old text back.
 4. **No graceful shutdown.** SIGTERM exits without saving dirty docs (up to 5 s of edits). Clients now restore them on reconnect, but a tab closed during the deploy loses them.
 5. **Show the 1008 reason.** A refused socket (including "This page is out of date") only shows as offline. Show the reason, as the 1009 notice does, so the next protocol bump tells old tabs to reload.

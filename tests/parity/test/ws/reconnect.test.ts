@@ -2,6 +2,8 @@
 // to end). The real web client (apps/web/src/lib/collaboration/yjs-setup.ts, through
 // src/web-client.ts) runs against the parity server.
 // - A crash is web-client.ts's restart(): SIGKILL, then a new server on the same port and data dir.
+//   The server keeps its documents over a crash and a GC (D-512, ws/restart.test.ts); here they are
+//   lost (forgetDocuments), as after a power failure, so the client meets a rebuilt document.
 // - The server's timers are env at its start (YJS_SAVE_DEBOUNCE_MS, YJS_GC_MS, YJS_SYNC_BUFFER_BYTES),
 //   so each test starts its own server.
 // - "The server dropped the document" is waited for as the GC delay plus a
@@ -14,7 +16,7 @@ import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import WsWebSocket from "ws";
 import { authCookie } from "../../src/auth.js";
 import { addCollaborator, createGuest, createProject, createShareLink, createUser, projectDir } from "../../src/db.js";
-import { stopAll } from "../../src/server.js";
+import { forgetDocuments, stopAll } from "../../src/server.js";
 import {
   buildFrame,
   closeClients,
@@ -71,9 +73,10 @@ async function crash(r: Running, timers: Timers): Promise<Running> {
   return r;
 }
 
-/** Waits until the server has dropped a document whose last socket closed (its GC delay, and a margin). */
+/** Waits until the server has dropped a document whose last socket closed (its GC delay, and a margin), and forgets it. */
 async function gc(r: Running): Promise<void> {
   await sleep(r.timers.gcMs + 400);
+  forgetDocuments(r.server);
 }
 
 beforeAll(async () => {
