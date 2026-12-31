@@ -8,6 +8,8 @@ import {
 } from "@/lib/api";
 import { Button } from "@/components/ui/Button";
 import { Notice } from "@/components/ui/Notice";
+import { repoName, repoNote } from "./ImportGitHubDialog";
+import { PagedList } from "./PagedList";
 
 interface Props {
   projectId: string;
@@ -28,12 +30,11 @@ function defaultBranchName(): string {
 
 export function GitHubPanel({ projectId, onClose, onPullComplete, onBeforePush }: Props) {
   const [status, setStatus] = useState<GithubStatus | null>(null);
-  const [repos, setRepos] = useState<GithubRepo[]>([]);
   const [loading, setLoading] = useState(true);
   const [pulling, setPulling] = useState(false);
   const [pushing, setPushing] = useState(false);
   const [commitMsg, setCommitMsg] = useState("");
-  const [selectedRepo, setSelectedRepo] = useState("");
+  const [selectedRepo, setSelectedRepo] = useState<GithubRepo | null>(null);
   const [error, setError] = useState<string | null>(null);
   // The pull that waits for a yes; without a preview the server can't list the files.
   const [pullConfirm, setPullConfirm] = useState<{ preview?: GithubPullPreview } | null>(null);
@@ -49,12 +50,7 @@ export function GitHubPanel({ projectId, onClose, onPullComplete, onBeforePush }
   async function loadStatus() {
     setLoading(true);
     try {
-      const s = await api.github.status(projectId);
-      setStatus(s);
-      if (!s.linked) {
-        const r = await api.github.repos();
-        setRepos(r);
-      }
+      setStatus(await api.github.status(projectId));
     } catch (e) {
       setError((e as Error).message);
     } finally {
@@ -75,9 +71,9 @@ export function GitHubPanel({ projectId, onClose, onPullComplete, onBeforePush }
     }
   }
 
-  const handleLink = () =>
+  const handleLink = (repo: GithubRepo) =>
     sync(setPulling, async () => {
-      await api.github.link(projectId, selectedRepo);
+      await api.github.link(projectId, repo.fullName, repo.defaultBranch);
       await loadStatus();
       await startPull();
     });
@@ -269,21 +265,21 @@ export function GitHubPanel({ projectId, onClose, onPullComplete, onBeforePush }
         {status && !status.linked ? (
           <div className="space-y-3">
             <p className="text-sm text-muted">Link to a GitHub repository</p>
-            <select
-              value={selectedRepo}
-              onChange={(e) => setSelectedRepo(e.target.value)}
-              className="w-full rounded border border-control bg-raised px-2 py-1.5 text-sm text-ink"
-            >
-              <option value="">Select a repo…</option>
-              {repos.map((r) => (
-                <option key={r.fullName} value={r.fullName}>
-                  {r.fullName}
-                </option>
-              ))}
-            </select>
-            <Button variant="primary" onClick={handleLink} disabled={!selectedRepo || syncing} className="w-full">
-              {syncing ? "Linking…" : "Link & Pull"}
-            </Button>
+            {selectedRepo ? (
+              <>
+                <p className="text-sm font-medium break-words text-ink">{selectedRepo.fullName}</p>
+                <Button variant="primary" onClick={() => handleLink(selectedRepo)} disabled={syncing} className="w-full">
+                  {syncing ? "Linking…" : "Link & Pull"}
+                </Button>
+                <Button variant="secondary" onClick={() => setSelectedRepo(null)} disabled={syncing} className="w-full">
+                  Choose another
+                </Button>
+              </>
+            ) : (
+              <div className="flex max-h-96 flex-col">
+                <PagedList what="repositories" load={api.github.repos} name={repoName} note={repoNote} onPick={setSelectedRepo} />
+              </div>
+            )}
           </div>
         ) : status ? (
           <div className="space-y-3">

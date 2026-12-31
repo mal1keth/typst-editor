@@ -1,6 +1,10 @@
-import { useState, useEffect } from "react";
+import { useState } from "react";
 import { api, type GithubRepo } from "../../lib/api";
 import { Button } from "@/components/ui/Button";
+import { PagedList } from "./PagedList";
+
+export const repoName = (repo: GithubRepo) => repo.fullName;
+export const repoNote = (repo: GithubRepo) => repo.private && <span className="ml-2 text-xs text-muted">private</span>;
 
 interface Props {
   onClose: () => void;
@@ -8,23 +12,12 @@ interface Props {
 }
 
 export function ImportGitHubDialog({ onClose, onImported }: Props) {
-  const [repos, setRepos] = useState<GithubRepo[]>([]);
-  const [loading, setLoading] = useState(true);
   const [selectedRepo, setSelectedRepo] = useState<GithubRepo | null>(null);
   const [repoCheck, setRepoCheck] = useState<Awaited<ReturnType<typeof api.github.checkRepo>> | null>(null);
   const [checking, setChecking] = useState(false);
   const [importing, setImporting] = useState(false);
   const [projectName, setProjectName] = useState("");
   const [error, setError] = useState<string | null>(null);
-  const [search, setSearch] = useState("");
-
-  useEffect(() => {
-    api.github
-      .repos()
-      .then(setRepos)
-      .catch((e) => setError(e.message))
-      .finally(() => setLoading(false));
-  }, []);
 
   const handleSelectRepo = async (repo: GithubRepo) => {
     setSelectedRepo(repo);
@@ -59,10 +52,6 @@ export function ImportGitHubDialog({ onClose, onImported }: Props) {
     }
   };
 
-  const filteredRepos = repos.filter((r) =>
-    r.fullName.toLowerCase().includes(search.toLowerCase())
-  );
-
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50">
       <div className="flex max-h-[80vh] w-full max-w-lg flex-col rounded-lg border border-hairline bg-surface p-6">
@@ -85,39 +74,7 @@ export function ImportGitHubDialog({ onClose, onImported }: Props) {
         )}
 
         {!selectedRepo ? (
-          <>
-            <input
-              type="text"
-              placeholder="Search repositories…"
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              className="mb-3 w-full rounded border border-control bg-raised px-3 py-2 text-sm text-ink placeholder:text-subtle focus:border-ink"
-            />
-            <div className="flex-1 space-y-1 overflow-auto">
-              {loading ? (
-                <p className="text-sm text-muted">
-                  Loading repositories…
-                </p>
-              ) : filteredRepos.length === 0 ? (
-                <p className="text-sm text-muted">No repositories found.</p>
-              ) : (
-                filteredRepos.map((repo) => (
-                  <button
-                    key={repo.fullName}
-                    onClick={() => handleSelectRepo(repo)}
-                    className="w-full rounded px-3 py-2 text-left text-sm text-ink hover:bg-ink/[.06]"
-                  >
-                    {repo.fullName}
-                    {repo.private && (
-                      <span className="ml-2 text-xs text-muted">
-                        private
-                      </span>
-                    )}
-                  </button>
-                ))
-              )}
-            </div>
-          </>
+          <PagedList what="repositories" load={api.github.repos} name={repoName} note={repoNote} onPick={handleSelectRepo} />
         ) : (
           <div className="space-y-4">
             <button

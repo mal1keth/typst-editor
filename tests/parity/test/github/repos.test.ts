@@ -49,7 +49,8 @@ describe('GET /api/github/repos', () => {
           r.method === 'GET' &&
           /\/user\/repos$/.test(r.path) &&
           r.query.get('sort') === 'updated' &&
-          r.query.get('per_page') === '50',
+          r.query.get('per_page') === '100' &&
+          r.query.get('page') === '1',
       ),
     ).toBe(true);
   });
@@ -61,6 +62,38 @@ describe('GET /api/github/repos', () => {
     expect(res.status).toBe(200);
     expect(res.json()).toEqual([]);
     checkAuth(fake.log.slice(start), TOKEN);
+  });
+
+  it('gives out a long list in pages of 100', async () => {
+    fake.userRepos = Array.from({ length: 151 }, (_, i) => ({ full_name: `octo/r${i}`, name: `r${i}`, owner: { login: 'octo' } }));
+    const names = async (query: string) =>
+      (await request(server, 'GET', `/api/github/repos${query}`, { cookie: ownerCookie })).json().map((r: { name: string }) => r.name);
+    expect(await names('')).toHaveLength(100);
+    expect((await names('?page=2')).at(-1)).toBe('r150');
+    expect(await names('?page=3')).toEqual([]);
+    for (const bad of ['0', '-1', 'x', '']) expect((await names(`?page=${bad}`))[0]).toBe('r0');
+  });
+
+  it('says what to do about an ended sign-in and a used-up limit', async () => {
+    const asked = async (path: string) => {
+      const res = await request(server, 'GET', path, { cookie: ownerCookie });
+      return [res.status, res.json().error];
+    };
+    try {
+      for (const [status, message, shown] of [
+        [401, 'Bad credentials', /^GitHub no longer accepts your sign-in\./],
+        [403, 'API rate limit exceeded for user ID 9.', /^GitHub's limit on requests is used up for now\./],
+      ] as const) {
+        fake.failOn('GET', /./, status, message);
+        for (const path of ['/api/github/repos', '/api/github/repos/octo/paper/check'])
+          expect(await asked(path)).toEqual([502, expect.stringMatching(shown)]);
+        fake.clearFailures();
+      }
+      fake.failOn('GET', /./, 403, 'Resource protected by organization SAML enforcement.');
+      expect(await asked('/api/github/repos/octo/paper/check')).toEqual([403, 'Cannot access repository']);
+    } finally {
+      fake.clearFailures();
+    }
   });
 
   it('needs a token and a session', async () => {

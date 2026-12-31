@@ -2657,3 +2657,14 @@ Limits: the renderer never frees an image, so forty SVGs that are over 250 kB do
 phone. Each new version of such a figure adds its 8 to 11 MB until the page is reloaded. A small SVG with heavy filters is drawn anew with every keystroke on its page. An SVG with neither a size
 nor a `viewBox` was drawn too small and still is, now depending on the zoom; the PDF has it at the right size. With a new version of
 the renderer the install fails until the patch is made again, unless it still fits; `svgFigures.test.ts` says whether it does its job.
+
+## D-520: Lists from GitHub come in pages, and a refused sign-in or a used-up limit says so
+Decision:
+1. `GET /api/github/repos` takes `?page=` and asks GitHub for 100 repositories a page, the most it gives. The web loads a page more when the list is
+   short or scrolled near its end (`PagedList`). A search looks through the loaded names and goes on loading while it leaves the list short, so it finds
+   any repository. The import dialog and the GitHub panel use the same list. Amends D-414.
+2. A 401 from GitHub, and a 403 or 429 about its rate limit, answer 502 with a sentence that says what to do, on every GitHub route. Before, they
+   were "Internal Server Error" or "Cannot access repository".
+3. Linking a project uses the repository's default branch, not always `main`.
+Why not GitHub's search: it can't be limited to the repositories an account can reach (only to named owners), and has its own limit of 30 a minute.
+Limits: a search for a name that isn't there reads every page, 30 calls for 3,000 repositories, of the 5,000 an hour an account has.
