@@ -79,6 +79,7 @@ async fn v3_sockets_share_the_full_sync(limits: &str, fragment: usize) {
         id: 1,
         out,
         queued: queued.clone(),
+        heard: Arc::default(),
         permission: Permission::Write,
         user: Some(WsUser { user_id: "u".into(), display_name: "u".into(), avatar_url: None }),
         identity: "user:u".into(),

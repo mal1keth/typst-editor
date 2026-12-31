@@ -139,6 +139,7 @@ fn conn(id: u64, user: Option<&str>, permission: Permission) -> (ConnInit, mpsc:
         id,
         out,
         queued: Arc::new(AtomicUsize::new(0)),
+        heard: Arc::default(),
         permission,
         user: user.map(|u| WsUser { user_id: u.into(), display_name: u.into(), avatar_url: None }),
         identity: format!("user:{}", user.unwrap_or("x")),
@@ -227,7 +228,7 @@ impl Sock {
         loop {
             match self.next().await {
                 Out::Close(c, r) => return Err((c, r)),
-                Out::Binary(_) => {}
+                Out::Binary(_) | Out::Ping => {}
                 // A v3 connect sync, shown as the v2 sync JSON
                 // (header fields, `type`, `data`) so v3 tests read it like a v2 sync.
                 Out::SyncBin { head, shared, .. } => {
@@ -243,7 +244,7 @@ impl Sock {
                     let t = match o {
                         Out::Text(t) | Out::Saved(t) | Out::Applied(t) => t.to_string(),
                         Out::Sync { head, shared, tail, .. } => format!("{head}{shared}{tail}"),
-                        Out::Close(..) | Out::Binary(_) | Out::SyncBin { .. } => unreachable!(),
+                        Out::Close(..) | Out::Binary(_) | Out::Ping | Out::SyncBin { .. } => unreachable!(),
                     };
                     let v: Value = serde_json::from_str(&t).unwrap();
                     if v["type"] == kind {

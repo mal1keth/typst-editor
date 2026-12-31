@@ -2517,7 +2517,7 @@ Decision:
    server noticed that its old connection was lost. That old connection counts as nobody and its cursor messages are
    dropped.
 4. v2 sockets get the relay only, with the sender on it, and can still send. A tab from before this change ignores both messages.
-Known limit: the server does not ping, so the cursor of a computer that vanished (sleep, lost network) and does not come
+Known limit, until D-551: the server does not ping, so the cursor of a computer that vanished (sleep, lost network) and does not come
 back stays until the proxy or the kernel gives up on the connection, as its avatar does.
 Why: a client could show a cursor under someone else's name, and a client cannot tell from `presence`, which covers the
 whole project and lists each person once, whether anybody else is in this file.
@@ -2824,3 +2824,21 @@ Measured in Chromium with an empty cache, with a proxy that lets through 700 kB/
 The text to edit shows at the same time as before, and a later visit is no slower.
 Limits: offline, a document that starts to use a font this browser hasn't loaded keeps its old page until the connection is back: New Computer
 Modern as text, Noto Sans, math in bold text, and signs like ✓, which come from a math font.
+
+## D-551: The cursor of a lost connection goes within a minute
+Decision (ends D-502's known limit):
+1. A socket whose cursor others can see is pinged every 15 s. Browsers answer by themselves, unless the system has suspended the tab. Any message
+   counts as an answer. After three pings without one the others are told that the cursor left, and the socket is closed 1013
+   "Connection lost; reconnect". So a cursor goes 45 to 60 s after the last sign of life; the avatar once the closed connection is dropped, up to 30 s later.
+2. A poor line that is silent for less than 45 s changes nothing, so cursors don't flicker. After a longer silence the tab reconnects, merges as after
+   any drop, and its cursor is back.
+3. Only sockets with a cursor are pinged: a tab that is alone, one that is still loading a large document and a reader cost nothing and are never cut.
+   A socket that has a ping to answer is asked on without its cursor too: its tab may be back on a new connection, and the ping would keep the old one.
+Before, nothing asked: with somebody else typing, the unsent data was tried again for about 15 minutes (Linux's `tcp_retries2`); in a quiet
+file the proxy's TCP keepalive ended it after some 2.5 minutes. Both are the defaults of Linux and Go, not measured on the live site.
+Limits: the avatar of a vanished tab without a cursor stays as long as before. A tab that needs more than 45 s for one message, up or down, is cut once.
+Why closing and not only hiding the cursor: a ping nobody acknowledges is unsent data as well, and would keep a quiet connection for 15 minutes instead of 2.5.
+
+## D-552: A log line that can't be written is dropped
+The logger runs with `log_internal_errors(false)`. Its default is to report such a line on stderr, and that panics when stderr is closed
+too: any task that logged then ended, the one that handles signals among them, so SIGTERM did nothing.

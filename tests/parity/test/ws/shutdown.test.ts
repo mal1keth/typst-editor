@@ -79,6 +79,15 @@ describe("SIGTERM (D-025)", () => {
     60_000,
   );
 
+  it("a server whose output nobody reads any more still saves and stops (D-552)", async () => {
+    const server = await slowSaver();
+    const { projectId, cookie } = await world(server);
+    await editUnsaved(server, projectId, cookie, "z");
+    server.closeOutput();
+    expect((await server.stop("SIGTERM")).code).toBe(0);
+    expect(disk(server, projectId)).toBe("= Helloz");
+  }, 60_000);
+
   it("once SIGTERM has closed the open sockets, a new socket gets no document", async () => {
     const server = await slowSaver();
     const { projectId, cookie } = await world(server);
