@@ -11,6 +11,7 @@ import { formatKeymap } from "./formatKeymap";
 import { editorPrefs } from "./editorPrefs";
 import { typstComplete, type ProjectPaths } from "./typstComplete";
 import { useProjectStore } from "@/stores/projectStore";
+import { clearMarks, commentAt, commentMarks, placeMarks, selectedPlace, selectMark, type CommentPlace, type CommentsInEditor, type MarkMemory } from "./commentMarks";
 import { jumpHighlight } from "./jumpHighlight";
 import { jumpAnnotation } from "@/lib/jump";
 import type { JumpReplacement } from "./jumpReplacement";
@@ -23,7 +24,12 @@ export interface EditorHandle {
   insertText(at: number, text: string): void;
   openFind(): void;
   cursor(): number;
+  /** The selection as the place of a new comment, or the thread the cursor is in. */
+  commentTarget(): { place: CommentPlace | null; thread: number | null };
 }
+
+/** How long after a change the marks are placed again; until then they move with the text. */
+const PLACE_MARKS_MS = 500;
 
 interface EditorPanelProps {
   initialContent: string;
@@ -53,6 +59,8 @@ interface EditorPanelProps {
   otherReferences?: () => Promise<string[]>;
   /** Families of the project's own fonts. */
   projectFonts?: string[];
+  /** The file's comments; unset for those who may not see them. */
+  comments?: CommentsInEditor;
   /** Image files were pasted or dropped at this offset; the handler takes them over. */
   onPasteFiles?: (files: File[], pos: number) => void;
 }
@@ -94,7 +102,7 @@ function lockExtensions(locked: boolean, notify: () => void, notifySync: () => v
     : [];
 }
 
-export const EditorPanel = memo(function EditorPanel({ initialContent, onChange, onSyncLost, onUnmergedEdits, readOnly = false, locked = false, onLockedInput, collab, collabExpected = false, handleRef, jumpTo, onJumpApplied, onCursorActivity, onShowInPreview, otherReferences, projectFonts, onPasteFiles }: EditorPanelProps) {
+export const EditorPanel = memo(function EditorPanel({ initialContent, onChange, onSyncLost, onUnmergedEdits, readOnly = false, locked = false, onLockedInput, collab, collabExpected = false, handleRef, jumpTo, onJumpApplied, onCursorActivity, onShowInPreview, otherReferences, projectFonts, comments, onPasteFiles }: EditorPanelProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const viewRef = useRef<EditorView | null>(null);
   const bindingRef = useRef<EditorBinding | null>(null);
@@ -110,6 +118,12 @@ export const EditorPanel = memo(function EditorPanel({ initialContent, onChange,
   const onCursorRef = useRef(onCursorActivity);
   onCursorRef.current = onCursorActivity;
   const userActivityRef = useRef<() => void>(() => {});
+  const commentsRef = useRef(comments);
+  commentsRef.current = comments;
+  const collabRef = useRef(collab);
+  collabRef.current = collab;
+  const textChangedRef = useRef<(local: boolean) => void>(() => {});
+  const placeRef = useRef(() => {});
   // A jump placed before the first sync, waiting to be re-placed then (D-036, D-037).
   const replRef = useRef<JumpReplacement | null>(null);
   const appliedRef = useRef<{ view: EditorView; seq: number } | null>(null);
@@ -157,6 +171,12 @@ export const EditorPanel = memo(function EditorPanel({ initialContent, onChange,
         }),
         editorPrefs(readOnly),
         jumpHighlight(),
+        ...(readOnly
+          ? []
+          : [
+              commentMarks({ pick: (id) => commentsRef.current?.onPick(id), changed: (local) => textChangedRef.current(local) }),
+              keymap.of([{ key: "Mod-Alt-m", run: () => !!commentsRef.current && (commentsRef.current.onComment(), true) }]),
+            ]),
         lockCompartment.of(lockExtensions(lockedRef.current, notifyLocked, notifyLockedSync)),
         ...(hasPasteHandler
           ? [
@@ -213,6 +233,13 @@ export const EditorPanel = memo(function EditorPanel({ initialContent, onChange,
         if (viewRef.current) openSearchPanel(viewRef.current);
       },
       cursor: () => viewRef.current?.state.selection.main.head ?? 0,
+      commentTarget: () => {
+        const v = viewRef.current;
+        const c = collabRef.current;
+        if (!v || !c) return { place: null, thread: null };
+        const place = selectedPlace(v, textSource(c));
+        return { place, thread: place ? null : commentAt(v, v.state.selection.main.head) };
+      },
     };
     if (handleRef) handleRef.current = handle;
 
@@ -246,6 +273,56 @@ export const EditorPanel = memo(function EditorPanel({ initialContent, onChange,
     };
   }, [collab, relay]);
 
+  const markMemoryRef = useRef<{ of: typeof collab } & MarkMemory>(null);
+  const threads = comments?.threads;
+  // After the binding effect too: the marks need the shared text in the editor.
+  useEffect(() => {
+    const view = viewRef.current;
+    if (view && !threads) clearMarks(view);
+    if (!view || !collab || !threads) return;
+    const source = textSource(collab);
+    if (markMemoryRef.current?.of !== collab) markMemoryRef.current = { of: collab, anchors: new Map(), changed: false, edited: false };
+    const memory = markMemoryRef.current;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const placeIn = (ms: number) => {
+      clearTimeout(timer);
+      timer = setTimeout(place, ms);
+    };
+    const place = () => {
+      clearTimeout(timer);
+      const on = commentsRef.current;
+      const placed = on && placeMarks(view, source, threads, memory, on.onMoved);
+      if (!placed) return;
+      on.onPlaced([...placed].sort(([, a], [, b]) => a.from - b.from).map(([id]) => id));
+      if (!on.reveal) return;
+      on.onRevealed();
+      const at = placed.get(on.reveal.id);
+      if (!at) return;
+      view.dispatch({ selection: { anchor: at.from }, effects: EditorView.scrollIntoView(at.from, { y: "center" }) });
+      if (on.reveal.focus) view.focus();
+    };
+    textChangedRef.current = (local) => {
+      memory.changed = true;
+      memory.edited ||= local;
+      placeIn(PLACE_MARKS_MS);
+    };
+    placeRef.current = place;
+    const stop = source.onSync(() => placeIn(0));
+    place();
+    return () => {
+      clearTimeout(timer);
+      stop();
+      textChangedRef.current = placeRef.current = () => {};
+      commentsRef.current?.onPlaced(null);
+    };
+  }, [collab, threads]);
+  const reveal = comments?.reveal;
+  useEffect(() => {
+    if (reveal) placeRef.current();
+  }, [reveal]);
+  const selectedThread = comments?.selected ?? null;
+  useEffect(() => viewRef.current?.dispatch({ effects: selectMark.of(selectedThread) }), [selectedThread]);
+
   // Declared after the binding effect so its own sync transaction runs first. The jump is placed at once and
   // re-placed on the first sync (D-037).
   useEffect(() => {
@@ -275,7 +352,7 @@ export const EditorPanel = memo(function EditorPanel({ initialContent, onChange,
 
   return (
     <div className="flex h-full w-full flex-col gap-2">
-      {!readOnly && <FormatBar getView={() => viewRef.current} otherReferences={otherReferences} projectFonts={projectFonts} onShowInPreview={onShowInPreview} />}
+      {!readOnly && <FormatBar getView={() => viewRef.current} otherReferences={otherReferences} projectFonts={projectFonts} onShowInPreview={onShowInPreview} onComment={comments?.onComment} />}
       <div
         ref={containerRef}
         className="min-h-0 flex-1 overflow-hidden rounded-card border border-hairline bg-surface"
