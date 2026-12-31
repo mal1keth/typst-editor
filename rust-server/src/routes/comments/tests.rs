@@ -196,6 +196,22 @@ async fn what_the_browser_sends_is_checked() {
 }
 
 #[tokio::test]
+async fn a_new_thread_waits_for_a_move_of_its_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let st = setup(dir.path()).await;
+    let moving = st.lock_project("proj1").await.unwrap();
+    let sent = tokio::spawn({
+        let st = st.clone();
+        async move { send(&st, "writer", "POST", URI, new_thread("x")).await.0 }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    std::fs::rename(dir.path().join("projects/proj1/a"), dir.path().join("projects/proj1/b")).unwrap();
+    drop(moving);
+    assert_eq!(sent.await.unwrap(), 404);
+    assert!(all(&st).await.is_empty());
+}
+
+#[tokio::test]
 async fn numbers_are_limited_and_count_as_storage() {
     let dir = tempfile::tempdir().unwrap();
     let st = setup(dir.path()).await;
@@ -208,6 +224,8 @@ async fn numbers_are_limited_and_count_as_storage() {
     // Visitors have used up theirs; the others have not.
     let (status, v) = send(&st, "", "POST", &format!("{URI}?shareToken=wl"), new_thread("x")).await;
     assert_eq!((status, &v["code"]), (403, &json!("comment_limit")));
+    let (status, _) = send(&st, "guest", "POST", &format!("{URI}?shareToken=wl"), new_thread("x")).await;
+    assert_eq!(status, 403, "a guest account doesn't get around that");
     start(&st, "writer").await;
     sql(&st, "UPDATE comments SET user_id = 'owner' WHERE id <= 250; \
               INSERT INTO comments (project_id, user_id, body, created_at, path, anchor, words) \

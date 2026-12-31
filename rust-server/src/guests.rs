@@ -73,8 +73,9 @@ pub async fn project_owner_is_guest(db: &Db, project_id: &str) -> Result<bool, A
     Ok(db.query_opt(SQL, [project_id.to_owned()], |r| r.get(0)).await?.unwrap_or(false))
 }
 
-/// The bytes of the project's edit history (D-443.3) and comments (D-540), read through a short-lived read-only connection to the
-/// database in the data directory (callers hold only the storage). No database file: 0.
+/// The bytes of the project's edit history (D-443.3) and comments (D-540), read through a short-lived
+/// read-only connection to the database in the data directory (callers hold only the storage). No
+/// database file: 0.
 fn history_bytes(storage: &Storage, project_id: &str) -> Result<u64, AppError> {
     let path = storage.data_dir().join("db.sqlite");
     if !path.exists() {

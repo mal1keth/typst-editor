@@ -32,7 +32,7 @@ const MAX_BODY: usize = 2_000;
 const MAX_WORDS: usize = 2_000;
 const MAX_CONTEXT: usize = 64;
 const MAX_PER_PROJECT: i64 = 1_000;
-/// So that one link can't use up the project's; all visitors without an account are one author.
+/// So that one link can't use up the project's: guests and visitors without an account are one author together.
 const MAX_PER_AUTHOR: i64 = 500;
 /// What a row takes besides its texts, about.
 const ROW_BYTES: u64 = 300;
@@ -120,40 +120,61 @@ async fn access(state: &AppState, headers: &HeaderMap, id: &str, q: &HashMap<Str
     Ok(Who { budget: user.clone().unwrap_or(auth.identity), user, guest, admin: auth.permission >= Permission::Admin })
 }
 
-/// `access` for a write, which is charged.
-async fn writer(state: &AppState, headers: &HeaderMap, id: &str, q: &HashMap<String, String>) -> Result<Who, AppError> {
-    let who = access(state, headers, id, q).await?;
-    state.write_budget.take(&who.budget, who.guest, 0).map_err(refusal)?;
-    Ok(who)
+/// A comment as it is stored.
+struct Row {
+    id: i64,
+    thread: Option<i64>,
+    user: Option<String>,
+    name: Option<String>,
+    body: String,
+    created: String,
+    edited: bool,
+    /// Of a thread's first comment: file, anchor and words.
+    place: Option<(String, String, String)>,
+    resolved: bool,
 }
 
-/// The threads of a project, or only `thread` (none, if it is gone).
-fn threads(c: &Connection, id: &str, who: &Who, thread: Option<i64>) -> Result<Json<Value>, AppError> {
+/// The comments of a project, or only those of `thread` (none, if it is gone), oldest first.
+fn load(c: &Connection, id: &str, thread: Option<i64>) -> Result<Vec<Row>, AppError> {
     let mut stmt = c.prepare_cached(
         "SELECT c.id, c.thread_id, c.user_id, u.display_name, c.body, c.created_at, c.edited_at IS NOT NULL, \
          c.path, c.anchor, c.words, c.resolved_at IS NOT NULL \
          FROM comments c LEFT JOIN users u ON u.id = c.user_id \
          WHERE c.project_id = ?1 AND (?2 IS NULL OR c.id = ?2 OR c.thread_id = ?2) ORDER BY c.id",
     )?;
-    let mut rows = stmt.query(params![id, thread])?;
+    let rows = stmt.query_map(params![id, thread], |r| {
+        let path: Option<String> = r.get(7)?;
+        Ok(Row {
+            id: r.get(0)?,
+            thread: r.get(1)?,
+            user: r.get(2)?,
+            name: r.get(3)?,
+            body: r.get(4)?,
+            created: r.get(5)?,
+            edited: r.get(6)?,
+            place: path.map(|p| Ok::<_, rusqlite::Error>((p, r.get(8)?, r.get(9)?))).transpose()?,
+            resolved: r.get(10)?,
+        })
+    })?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+/// The answer to `who`, built without holding the database.
+fn threads(rows: Vec<Row>, who: &Who) -> Result<Json<Value>, AppError> {
     let mut found: BTreeMap<i64, (Value, Vec<Value>)> = BTreeMap::new();
-    while let Some(r) = rows.next()? {
-        let (comment, user): (i64, Option<String>) = (r.get(0)?, r.get(2)?);
+    for r in rows {
         let body = json!({
-            "id": comment, "author": author(&user, r.get(3)?), "mine": user.is_some() && user == who.user,
-            "body": r.get::<_, String>(4)?, "createdAt": r.get::<_, String>(5)?, "edited": r.get::<_, bool>(6)?,
+            "id": r.id, "author": author(&r.user, r.name), "mine": r.user.is_some() && r.user == who.user,
+            "body": r.body, "createdAt": r.created, "edited": r.edited,
         });
         // A thread's first comment has the lowest id.
-        if let Some(of) = r.get::<_, Option<i64>>(1)? {
-            found.entry(of).and_modify(|t| t.1.push(body));
-            continue;
+        if let Some((path, anchor, words)) = r.place {
+            let stored = |s: &str| serde_json::from_str::<Value>(s).map_err(AppError::internal);
+            let head = json!({ "id": r.id, "path": path, "anchor": stored(&anchor)?, "words": stored(&words)?, "resolved": r.resolved });
+            found.insert(r.id, (head, vec![body]));
+        } else if let Some(t) = r.thread.and_then(|of| found.get_mut(&of)) {
+            t.1.push(body);
         }
-        let stored = |i| -> Result<Value, AppError> { serde_json::from_str(&r.get::<_, String>(i)?).map_err(AppError::internal) };
-        let head = json!({
-            "id": comment, "path": r.get::<_, String>(7)?, "anchor": stored(8)?, "words": stored(9)?,
-            "resolved": r.get::<_, bool>(10)?,
-        });
-        found.insert(comment, (head, vec![body]));
     }
     let list = found.into_values().map(|(mut head, comments)| {
         head["comments"] = Value::Array(comments);
@@ -162,37 +183,38 @@ fn threads(c: &Connection, id: &str, who: &Who, thread: Option<i64>) -> Result<J
     Ok(Json(json!({ "threads": list.collect::<Vec<_>>(), "admin": who.admin })))
 }
 
-/// Runs a write that returns the thread it changed, tells the open tabs, and answers with that thread.
+/// Charges and runs a write that returns the thread it changed, tells the open tabs, and answers with that thread.
 async fn write(
     state: &AppState,
     id: String,
     who: Who,
     f: impl FnOnce(&Connection, &str, &Who) -> Result<i64, AppError> + Send + 'static,
 ) -> Result<Json<Value>, AppError> {
+    state.write_budget.take(&who.budget, who.guest, 0).map_err(refusal)?;
     let project = id.clone();
-    let (thread, answer) = state
+    let (who, thread, rows) = state
         .db
         .call(move |c| {
             let tx = c.transaction()?;
             let thread = f(&tx, &project, &who)?;
-            let answer = threads(&tx, &project, &who, Some(thread))?;
+            let rows = load(&tx, &project, Some(thread))?;
             tx.commit()?;
-            Ok((thread, answer))
+            Ok((who, thread, rows))
         })
         .await?;
     state.collab.presence().comments_changed(&id, Some(thread));
-    Ok(answer)
+    threads(rows, &who)
 }
 
 /// The bytes of a project's comments, for the account's storage.
 pub fn project_bytes(c: &Connection, project_id: &str) -> rusqlite::Result<u64> {
-    let sql = "SELECT COUNT(*), COALESCE(SUM(length(CAST(body AS BLOB)) + COALESCE(length(CAST(words AS BLOB)), 0)), 0) \
+    let sql = "SELECT COUNT(*), COALESCE(SUM(octet_length(body) + COALESCE(octet_length(words), 0)), 0) \
                FROM comments WHERE project_id = ?1";
     c.prepare_cached(sql)?.query_row([project_id], |r| Ok(r.get::<_, i64>(0)? as u64 * ROW_BYTES + r.get::<_, i64>(1)? as u64))
 }
 
-async fn room_for(state: &AppState, id: &str, bytes: usize) -> Result<(), AppError> {
-    quota::ensure(quota::check_project_write(&state.db, &state.storage, id, bytes as u64 + ROW_BYTES, 0).await?)
+async fn room_for(state: &AppState, id: &str, added: u64, removed: u64) -> Result<(), AppError> {
+    quota::ensure(quota::check_project_write(&state.db, &state.storage, id, added, removed).await?)
 }
 
 async fn list(
@@ -203,7 +225,7 @@ async fn list(
 ) -> Result<Json<Value>, AppError> {
     let who = access(&state, &headers, &id, &q).await?;
     let thread = q.get("thread").map(|t| t.parse().map_err(|_| bad("Invalid thread"))).transpose()?;
-    state.db.call(move |c| threads(c, &id, &who, thread)).await
+    threads(state.db.call(move |c| load(c, &id, thread)).await?, &who)
 }
 
 async fn add(
@@ -213,7 +235,9 @@ async fn add(
     Query(q): Query<HashMap<String, String>>,
     JsonBody(body): JsonBody,
 ) -> Result<Json<Value>, AppError> {
-    let who = writer(&state, &headers, &id, &q).await?;
+    let who = access(&state, &headers, &id, &q).await?;
+    // A new thread's file stays where it is until the thread is stored.
+    let mut _lock = None;
     let (thread, body, place) = match parse(body)? {
         New::Reply { thread, body } => (Some(thread), body, None),
         New::Thread { path, anchor, words, body } => {
@@ -221,6 +245,7 @@ async fn add(
             if passage.is_empty() || js_len(passage) > MAX_WORDS || js_len(before).max(js_len(after)) > MAX_CONTEXT {
                 return Err(bad("Invalid comment"));
             }
+            _lock = Some(state.lock_project(&id).await?);
             if !state.storage.file_path(&id, &path)?.is_file() {
                 return Err(file_not_found());
             }
@@ -228,10 +253,12 @@ async fn add(
         }
     };
     let body = checked_body(&body)?;
-    room_for(&state, &id, body.len() + place.as_ref().map_or(0, |p| p.2.len())).await?;
+    let bytes = body.len() + place.as_ref().map_or(0, |p| p.2.len());
+    room_for(&state, &id, bytes as u64 + ROW_BYTES, 0).await?;
     write(&state, id, who, move |c, id, who| {
-        let sql = "SELECT COUNT(*), COALESCE(SUM(user_id IS ?2), 0) FROM comments WHERE project_id = ?1";
-        let (all, own): (i64, i64) = c.query_row(sql, params![id, who.user], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        let sql = "SELECT COUNT(*), COALESCE(SUM(IIF(?3, c.user_id IS NULL OR u.auth_provider = 'guest', c.user_id IS ?2)), 0) \
+                   FROM comments c LEFT JOIN users u ON u.id = c.user_id WHERE c.project_id = ?1";
+        let (all, own): (i64, i64) = c.query_row(sql, params![id, who.user, who.guest], |r| Ok((r.get(0)?, r.get(1)?)))?;
         if all >= MAX_PER_PROJECT || own >= MAX_PER_AUTHOR {
             let full = "This project can't take more comments. Delete some that are no longer needed.";
             return Err(AppError::json_code(StatusCode::FORBIDDEN, full, "comment_limit"));
@@ -269,41 +296,36 @@ async fn change(
     Query(q): Query<HashMap<String, String>>,
     JsonBody(body): JsonBody,
 ) -> Result<Json<Value>, AppError> {
-    let who = writer(&state, &headers, &id, &q).await?;
-    let mut change: Change = parse(body)?;
-    let mut anchor = String::new();
-    match &mut change {
+    let who = access(&state, &headers, &id, &q).await?;
+    let (column, value, seen) = match parse(body)? {
         Change::Edit { body } => {
-            *body = checked_body(body)?;
-            room_for(&state, &id, body.len()).await?;
+            let body = checked_body(&body)?;
+            let old = "SELECT octet_length(body) FROM comments WHERE id = ?1 AND project_id = ?2";
+            let old: Option<i64> = state.db.query_opt(old, (comment, id.clone()), |r| r.get(0)).await?;
+            room_for(&state, &id, body.len() as u64, old.unwrap_or(0) as u64).await?;
+            ("body", Some(body), None)
         }
-        Change::Resolve { .. } => {}
-        Change::Move { anchor: a } => anchor = checked_anchor(a)?,
-    }
+        Change::Resolve { resolved, seen } => ("resolved_at", resolved.then(now_iso), resolved.then_some(seen)),
+        Change::Move { anchor } => ("anchor", Some(checked_anchor(&anchor)?), None),
+    };
     write(&state, id, who, move |c, id, who| {
         let (thread, starts, mine) = find(c, id, comment, who)?;
-        match change {
-            Change::Edit { body } if mine => {
-                c.execute("UPDATE comments SET body = ?2, edited_at = ?3 WHERE id = ?1", params![comment, body, now_iso()])?;
-            }
-            Change::Edit { .. } => {
+        if column == "body" {
+            if !mine {
                 return Err(AppError::json(StatusCode::FORBIDDEN, "Only its author can change a comment"));
             }
-            _ if !starts => return Err(bad("Invalid comment")),
-            Change::Resolve { resolved, seen } => {
-                let last: i64 =
-                    c.query_row("SELECT MAX(id) FROM comments WHERE id = ?1 OR thread_id = ?1", [thread], |r| r.get(0))?;
-                if resolved && last > seen {
-                    let newer = "Somebody has just replied. Read the reply first.";
-                    return Err(AppError::json_code(StatusCode::CONFLICT, newer, "new_reply"));
-                }
-                let at = resolved.then(now_iso);
-                c.execute("UPDATE comments SET resolved_at = ?2 WHERE id = ?1", params![thread, at])?;
-            }
-            Change::Move { .. } => {
-                c.execute("UPDATE comments SET anchor = ?2 WHERE id = ?1", params![thread, anchor])?;
+            c.execute("UPDATE comments SET edited_at = ?2 WHERE id = ?1", params![comment, now_iso()])?;
+        } else if !starts {
+            return Err(bad("Invalid comment"));
+        }
+        if let Some(seen) = seen {
+            let newer = "SELECT EXISTS (SELECT 1 FROM comments WHERE thread_id = ?1 AND id > ?2)";
+            if c.query_row(newer, [thread, seen], |r| r.get(0))? {
+                let newer = "Somebody has just replied. Read the reply first.";
+                return Err(AppError::json_code(StatusCode::CONFLICT, newer, "new_reply"));
             }
         }
+        c.execute(&format!("UPDATE comments SET {column} = ?2 WHERE id = ?1"), params![comment, value])?;
         Ok(thread)
     })
     .await
@@ -315,7 +337,7 @@ async fn remove(
     Path((id, comment)): Path<(String, i64)>,
     Query(q): Query<HashMap<String, String>>,
 ) -> Result<Json<Value>, AppError> {
-    let who = writer(&state, &headers, &id, &q).await?;
+    let who = access(&state, &headers, &id, &q).await?;
     write(&state, id, who, move |c, id, who| {
         let (thread, starts, mine) = find(c, id, comment, who)?;
         let others = "SELECT EXISTS (SELECT 1 FROM comments WHERE thread_id = ?1 AND user_id IS NOT ?2)";

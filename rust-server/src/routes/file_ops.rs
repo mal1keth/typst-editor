@@ -287,17 +287,15 @@ fn rewrite_rows(tx: &rusqlite::Transaction<'_>, id: &str, from: &str, to: &str) 
          (path = ?2 OR substr(path, 1, length(?3)) = ?3)",
         params![id, to, to_prefix],
     )?;
-    let mut moved = 0;
-    for table in ["project_files", "comments"] {
-        moved = tx.execute(
-            &format!(
-                "UPDATE {table} SET path = ?2 || substr(path, length(?3) + 1) WHERE project_id = ?1 AND \
-                 (path = ?3 OR substr(path, 1, length(?4)) = ?4)"
-            ),
-            params![id, to, from, from_prefix],
-        )?;
-    }
-    Ok(moved > 0)
+    let rename = |table: &str| {
+        let sql = format!(
+            "UPDATE {table} SET path = ?2 || substr(path, length(?3) + 1) WHERE project_id = ?1 AND \
+             (path = ?3 OR substr(path, 1, length(?4)) = ?4)"
+        );
+        tx.execute(&sql, params![id, to, from, from_prefix])
+    };
+    rename("project_files")?;
+    Ok(rename("comments")? > 0)
 }
 
 /// The main file after moving `from` to `to`.

@@ -370,7 +370,7 @@ mod tests {
         assert_eq!(
             tables,
             [
-                "collaborator_removals", "collaborators", "deleted_templates", "edit_history", "edit_history_files", "history_texts", "pdf_links", "project_files", "projects", "schema_version",
+                "collaborator_removals", "collaborators", "comments", "deleted_templates", "edit_history", "edit_history_files", "history_texts", "pdf_links", "project_files", "projects", "schema_version",
                 "share_links", "users"
             ]
         );
@@ -442,7 +442,7 @@ mod tests {
         baseline(&conn).unwrap();
         let before: Vec<_> = objects(&conn).into_iter().filter(|o| !o.1.starts_with("edit_history")).collect();
         migrate(&conn).unwrap();
-        let after: Vec<_> = objects(&conn).into_iter().filter(|o| !["schema_version", "collaborator_removals", "deleted_templates", "pdf_links", "history_texts"].contains(&o.1.as_str()) && !o.1.starts_with("edit_history")).collect();
+        let after: Vec<_> = objects(&conn).into_iter().filter(|o| !["schema_version", "collaborator_removals", "deleted_templates", "pdf_links", "history_texts"].contains(&o.1.as_str()) && !o.1.starts_with("edit_history") && !o.1.starts_with("comments")).collect();
         assert_eq!(after, before);
         assert_eq!(current_version(&conn).unwrap(), latest());
     }

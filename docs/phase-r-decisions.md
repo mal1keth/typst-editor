@@ -2773,27 +2773,31 @@ that someone else uploads shows here once this tab loads the file list again, as
 compiler keeps the old one's bytes until the page is reloaded. The pictures of templates in the gallery are made by the server, without the
 template's own fonts; no template has any.
 
-## D-540: Comments on text, on the server
+## D-531: The app's fonts load when a document uses them, and the compiler is packed smaller
 Decision:
-1. One table, `comments`. A row without `thread_id` starts a thread and has its file, its place and its words; the others are replies.
-   Rows go with the project. Ids are never used again.
-2. The place is an anchor, `{lineage, start, end}`: the Yjs ids of the first and last character, in the document of that lineage (D-512). An
-   anchor is good only as long as that document's state is, so the words are stored too, with up to 64 characters on each side. The browser sets
-   both, and the server checks only their form: who can send a wrong anchor can also change the text. A tab that finds a passage under a new
-   lineage stores its new anchor (`PATCH` with `anchor`). How it finds one is the app's decision, D-541.
-3. Who could open an editing socket may read and write comments, by the same function (`authorize_ws`): a write link is enough, a view link, an
-   invitation and somebody removed get 403. Only the author changes a comment. The author deletes it, but a thread with replies of others only an
-   owner or admin can delete. Visitors without an account can't be told apart, so theirs can only be deleted by an owner or admin.
-4. The socket says only which thread changed, `{"type":"comments","thread":id|null}` (null: any), and only to sockets that may edit. The tab then
-   reads it over HTTP, and reads all after each sync. So rights are checked at every read, and a tab that was away misses nothing.
-5. A reply reopens its thread. Resolving names the last comment the person has seen; if there is a newer one the answer is 409 `new_reply`.
-   So no reply disappears unread, whichever comes first.
-6. Limits: 2,000 characters a comment, 2,000 for its words, 1,000 comments a project and 500 of one author, all visitors without an account being
-   one. Each write is charged to the write budget (D-322). The bytes count towards the owner's storage and a guest project's limit.
-7. A moved file takes its comments along. Those of a deleted file stay, and are there when it is put back. A copied file or project, a project
-   made from a template and the zip have none. A guest who signs in keeps theirs; a deleted account's stay without a name.
-Limits: an older server ignores the table; a file moved while one runs leaves its comments under the old name. What replaces a deleted file
-under the same name gets that file's comments in its list.
+1. What the compiler reads from the app's 21 font files (names, styles, letters) is in the bundle (`infos.json`, 3 kB packed), so it can choose a font
+   without having the file. It asks for the file in the middle of a compile, and the worker then loads it while the compile waits
+   (`workers/appFonts.ts`). Libertinus Serif Regular and Bold, which nearly every document has, load along with the compiler. Once a page is
+   drawn, the six more that `_emph_`, `` `raw` `` and `$math$` need follow, so that typing these doesn't wait and works offline.
+2. When a font can't be loaded, the compiler takes another. That result is thrown away: the page shown stays, the preview says that it is
+   still loading and tries again, and a PDF fails with the font's name. To ask for a font again, the compiler has to be given all fonts anew, and it
+   never frees the ones it had, some 3 MB each time. So a retry first loads the missing font by itself. Without it, only a changed text is
+   compiled, as it may no longer need the font, and at most fifty times.
+3. The compiler is packed with brotli at its highest level: 7.2 MB instead of 8.1. That adds about a minute to a web build.
+Measured in Chromium with an empty cache, with a proxy that lets through 700 kB/s and adds 60 ms, before and after:
+
+| | before | after |
+|---|---|---|
+| first visit, all files | 14.2 MB, 5.2 of it fonts | 10.2 MB, 2.1 of it fonts |
+| page drawn, plain text | 21.8 s | 13.6 s |
+| page drawn, with math | 21.7 s | 15.1 s |
+| page drawn, Noto Sans | 21.7 s | 13.7 s |
+| page drawn, plain text, at 200 kB/s and 100 ms | 73 s | 44 s |
+| page drawn, plain text, no limit | 1.6 s | 1.3 to 1.7 s |
+
+The text to edit shows at the same time as before, and a later visit is no slower.
+Limits: offline, a document that starts to use a font this browser hasn't loaded keeps its old page until the connection is back: New Computer
+Modern as text, Noto Sans, math in bold text, and signs like ✓, which come from a math font.
 
 ## D-540: Comments on text, on the server
 Decision:

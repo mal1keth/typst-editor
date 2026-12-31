@@ -334,6 +334,7 @@ mod tests {
                 "p1",
                 conn_id,
                 None,
+                true,
                 out,
                 Arc::new(AtomicUsize::new(0)),
                 Some(link.to_owned()),

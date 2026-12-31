@@ -322,12 +322,14 @@ impl Presence {
 
     /// D-540: tells the project's sockets that may edit that `thread`, or any of the comments, changed.
     pub fn comments_changed(&self, project_id: &str, thread: Option<i64>) {
+        let start = Instant::now();
         let state = self.lock();
         let Some(project) = state.projects.get(project_id) else { return };
         let msg: Arc<str> = comments_msg(thread).into();
         for m in project.members.iter().filter(|m| m.writes) {
             send_checked(&m.out, &m.queued, msg.clone(), self.opts.limit.saturating_add(m.allowance));
         }
+        self.charge(start);
     }
 
     /// Cancels the revoke token of every socket of the project whose permission the link
@@ -531,7 +533,7 @@ mod tests {
         // A joiner's own list is part of its connect: never refused, even behind a large sync.
         let (tx, mut c) = mpsc::unbounded_channel();
         let qc = Arc::new(AtomicUsize::new(1000));
-        p.join("p", 3, user("u3", "Three"), tx, qc.clone(), None, CancellationToken::new(), None, Instant::now());
+        p.join("p", 3, user("u3", "Three"), true, tx, qc.clone(), None, CancellationToken::new(), None, Instant::now());
         assert!(last(&mut c).is_some());
         assert!(c.try_recv().is_err(), "no close");
     }
@@ -546,7 +548,7 @@ mod tests {
         // A socket authorized before the revoke joins afterwards: cancelled, not added, no list.
         let (tx, mut b) = mpsc::unbounded_channel();
         let tok = CancellationToken::new();
-        p.join("p", 2, None, tx, Arc::new(AtomicUsize::new(0)), Some("l1".into()), tok.clone(), None, Instant::now());
+        p.join("p", 2, None, true, tx, Arc::new(AtomicUsize::new(0)), Some("l1".into()), tok.clone(), None, Instant::now());
         assert!(tok.is_cancelled());
         assert!(b.try_recv().is_err());
         assert!(last(&mut a).is_none(), "no broadcast");
@@ -554,10 +556,10 @@ mod tests {
         // Another link, or the same link on another project, still joins.
         let (tx, _c) = mpsc::unbounded_channel();
         let tok2 = CancellationToken::new();
-        p.join("p", 3, None, tx, Arc::new(AtomicUsize::new(0)), Some("l2".into()), tok2.clone(), None, Instant::now());
+        p.join("p", 3, None, true, tx, Arc::new(AtomicUsize::new(0)), Some("l2".into()), tok2.clone(), None, Instant::now());
         let (tx, _d) = mpsc::unbounded_channel();
         let tok3 = CancellationToken::new();
-        p.join("q", 4, None, tx, Arc::new(AtomicUsize::new(0)), Some("l1".into()), tok3.clone(), None, Instant::now());
+        p.join("q", 4, None, true, tx, Arc::new(AtomicUsize::new(0)), Some("l1".into()), tok3.clone(), None, Instant::now());
         assert!(!tok2.is_cancelled() && !tok3.is_cancelled());
         assert_eq!(ids(&p, "p"), ["u1", "__anonymous__"]);
         // A member of a revoked link is cancelled and counted.
@@ -683,7 +685,7 @@ mod tests {
         // A joins with its sync (1000 bytes) still queued: its allowance.
         let (tx, mut a) = mpsc::unbounded_channel();
         let qa = Arc::new(AtomicUsize::new(1000));
-        p.join("p", 1, user("u1", "One"), tx, qa.clone(), None, CancellationToken::new(), None, Instant::now());
+        p.join("p", 1, user("u1", "One"), true, tx, qa.clone(), None, CancellationToken::new(), None, Instant::now());
         assert!(last(&mut a).is_some());
         // Past the limit but within limit + allowance: not closed.
         qa.store(1050, Ordering::SeqCst);
