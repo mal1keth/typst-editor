@@ -1,6 +1,7 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { api, type GithubRepo } from "../../lib/api";
 import { Button } from "@/components/ui/Button";
+import { BranchField } from "./BranchField";
 import { PagedList } from "./PagedList";
 
 export const repoName = (repo: GithubRepo) => repo.fullName;
@@ -13,25 +14,34 @@ interface Props {
 
 export function ImportGitHubDialog({ onClose, onImported }: Props) {
   const [selectedRepo, setSelectedRepo] = useState<GithubRepo | null>(null);
+  const [branch, setBranch] = useState("");
   const [repoCheck, setRepoCheck] = useState<Awaited<ReturnType<typeof api.github.checkRepo>> | null>(null);
   const [checking, setChecking] = useState(false);
   const [importing, setImporting] = useState(false);
   const [projectName, setProjectName] = useState("");
   const [error, setError] = useState<string | null>(null);
 
-  const handleSelectRepo = async (repo: GithubRepo) => {
-    setSelectedRepo(repo);
-    setProjectName(repo.name);
+  // What the chosen branch holds.
+  useEffect(() => {
+    if (!selectedRepo) return;
+    let current = true;
     setRepoCheck(null);
-    setChecking(true);
     setError(null);
-    try {
-      setRepoCheck(await api.github.checkRepo(repo.owner, repo.name));
-    } catch (e) {
-      setError((e as Error).message);
-    } finally {
-      setChecking(false);
-    }
+    setChecking(true);
+    api.github
+      .checkRepo(selectedRepo.fullName, branch)
+      .then((check) => current && setRepoCheck(check))
+      .catch((e) => current && setError((e as Error).message))
+      .finally(() => current && setChecking(false));
+    return () => {
+      current = false;
+    };
+  }, [selectedRepo, branch]);
+
+  const handleSelectRepo = (repo: GithubRepo) => {
+    setSelectedRepo(repo);
+    setBranch(repo.defaultBranch);
+    setProjectName(repo.name);
   };
 
   const handleImport = async () => {
@@ -41,7 +51,7 @@ export function ImportGitHubDialog({ onClose, onImported }: Props) {
     try {
       const result = await api.github.import(
         selectedRepo.fullName,
-        selectedRepo.defaultBranch,
+        branch,
         projectName
       );
       onImported(result.projectId);
@@ -84,10 +94,7 @@ export function ImportGitHubDialog({ onClose, onImported }: Props) {
         {selectedRepo && (
           <div className="space-y-4">
             <button
-              onClick={() => {
-                setSelectedRepo(null);
-                setRepoCheck(null);
-              }}
+              onClick={() => setSelectedRepo(null)}
               className="text-sm text-muted hover:text-ink"
             >
               &larr; Back to repo list
@@ -96,6 +103,7 @@ export function ImportGitHubDialog({ onClose, onImported }: Props) {
             <div className="text-sm font-medium text-ink">
               {selectedRepo.fullName}
             </div>
+            <BranchField repoFullName={selectedRepo.fullName} branch={branch} onPick={setBranch} disabled={importing} />
 
             {checking ? (
               <p className="text-sm text-muted">
@@ -108,7 +116,7 @@ export function ImportGitHubDialog({ onClose, onImported }: Props) {
                   {repoCheck.typFiles.length} .typ files
                 </p>
                 {repoCheck.hasTypFiles ? (
-                  <div className="text-xs text-muted">
+                  <div className="max-h-32 overflow-auto text-xs break-words text-muted">
                     Typst files: {repoCheck.typFiles.join(", ")}
                   </div>
                 ) : (

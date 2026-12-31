@@ -251,7 +251,7 @@ describe("GET /api/shared/:token/*", () => {
     const shared = await request(server, "GET", `/api/shared/${tRead}/files-all`);
     expect(shared.status).toBe(200);
     const { files, ...rest } = shared.json<{ files: FileEntry[] }>();
-    expect(rest).toEqual({ tooLarge: [], maxBinaryBytes: 5 * 1024 * 1024 });
+    expect(rest).toEqual({ tooLarge: [], maxBinaryBytes: 5 * 1024 * 1024, maxFontBytes: 10 * 1024 * 1024 });
     const owner = await request(server, "GET", `/api/projects/${P}/files-all`, {
       cookie: await authCookie(O),
     });

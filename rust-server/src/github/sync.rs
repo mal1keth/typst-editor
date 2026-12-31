@@ -1,6 +1,7 @@
 //! Import, merging pull and push planning (routes/github.ts:57-259, 463-512).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::future::Future;
 use std::sync::Arc;
 
 use axum::http::StatusCode;
@@ -85,6 +86,7 @@ pub async fn full_import(
 ) -> Result<usize, AppError> {
     let tree = gh.get_tree(owner, repo, commit_sha, "true").await?;
     let (blobs, dirs) = tree_items(&tree)?;
+    let before = on_disk(state, project_id, local_shas).await?;
     let staging = Staging::new(&state.storage)?;
     let sizes = download(gh, owner, repo, &blobs, &staging).await?;
     let file_count = blobs.len();
@@ -98,6 +100,10 @@ pub async fn full_import(
     if let Some((guard, ..)) = record {
         // What was typed during the download.
         state.collab.flush_locked(guard, project_id, None).await;
+    }
+    if on_disk(state, project_id, local_shas).await? != before {
+        let msg = "Your files changed while the ones from GitHub were downloaded. Nothing was replaced.";
+        return Err(AppError::json_body(StatusCode::CONFLICT, json!({ "error": msg, "remoteSha": commit_sha })));
     }
     let (staging, paths, unchanged, (changes, skipped)) = on_disk(state, project_id, move |st, pid| {
         let mut unchanged: HashSet<String> = HashSet::new();
@@ -130,6 +136,10 @@ pub async fn full_import(
         let summary = format!("{verb} {file_count} changed files from GitHub");
         record_pull(state, project_id, user_id, changes, not_kept(Some(summary), skipped)).await;
     }
+    // Until the caller records the new sync, the files may be half of one commit and half of another. If it ends
+    // here, the project counts as never pulled, so that no push or auto-pull takes them for the last sync's.
+    let unsynced = "UPDATE projects SET github_last_sync_sha = NULL WHERE id = ?1";
+    state.db.execute(unsynced, [project_id.to_string()]).await?;
     on_disk(state, project_id, move |st, pid| apply_full(st, pid, &staging, &paths, &dirs, &unchanged)).await?;
 
     let pid = project_id.to_string();
@@ -210,6 +220,11 @@ fn blocked_writes(plan: &MergePlan, local: &HashMap<String, String>) -> Vec<Stri
     plan.writes.iter().filter(is_blocked).cloned().collect()
 }
 
+fn all_conflicts(plan: &MergePlan, local: &HashMap<String, String>) -> Vec<String> {
+    let all: BTreeSet<String> = plan.conflicts.iter().cloned().chain(blocked_writes(plan, local)).collect();
+    all.into_iter().collect()
+}
+
 pub struct MergePull {
     pub file_count: usize,
     pub changes: Vec<FileChange>,
@@ -221,9 +236,9 @@ pub async fn merge_pull(
     gh: &GithubClient,
     owner: &str,
     repo: &str,
-    old_sha: &str,
-    new_sha: &str,
+    (old_sha, new_sha): (&str, &str),
     project_id: &str,
+    save_open: impl Future<Output = ()>,
 ) -> Result<MergePull, AppError> {
     let (new_tree, old_tree) = tokio::try_join!(
         gh.get_tree(owner, repo, new_sha, "true"),
@@ -239,10 +254,7 @@ pub async fn merge_pull(
 
     // D-415.2: all-or-nothing. Writes blocked by a local file or a non-empty folder are conflicts
     // too; any conflict means no download and no change.
-    let mut conflicts = plan.conflicts.clone();
-    conflicts.extend(blocked_writes(&plan, &local));
-    conflicts.sort();
-    conflicts.dedup();
+    let conflicts = all_conflicts(&plan, &local);
     if !conflicts.is_empty() {
         return Ok(MergePull { file_count: 0, changes: vec![], conflicts });
     }
@@ -278,6 +290,13 @@ pub async fn merge_pull(
     let pairs: Vec<(String, String)> =
         plan.writes.iter().filter_map(|p| remote.get(p).map(|s| (p.clone(), s.clone()))).collect();
     let sizes = download(gh, owner, repo, &pairs, &staging).await?;
+    // What was typed during the download counts as well.
+    save_open.await;
+    let local = on_disk(state, project_id, local_shas).await?;
+    let conflicts = all_conflicts(&plan_merge(&base, &remote, &local), &local);
+    if !conflicts.is_empty() {
+        return Ok(MergePull { file_count: 0, changes: vec![], conflicts });
+    }
 
     let (writes, deletes) = (plan.writes.clone(), plan.deletes.clone());
     let (skipped, changes, removed_dirs) = on_disk(state, project_id, move |st, pid| {
@@ -444,6 +463,7 @@ mod tests {
     use base64::engine::general_purpose::STANDARD;
     use base64::Engine;
     use serde_json::json;
+    use std::future::ready;
 
     #[test]
     fn blob_sha() {
@@ -689,7 +709,7 @@ mod tests {
         st.storage.write_file(pid, "scratch.typ", b"s").unwrap();
         let c2 = fake.commit("main", &[("a.typ", b"A2"), ("notes.md", b"N"), ("new.typ", b"NEW")]);
         let before = blob_gets(&fake);
-        let m = merge_pull(&st, &gh, "o", "r", &c1, &c2, pid).await.unwrap();
+        let m = merge_pull(&st, &gh, "o", "r", (&c1, &c2), pid, ready(())).await.unwrap();
         assert_eq!(m.file_count, 3);
         assert!(m.conflicts.is_empty());
         assert_eq!(blob_gets(&fake) - before, 2);
@@ -716,7 +736,7 @@ mod tests {
         st.storage.write_file(pid, "d.typ", b"D mine").unwrap();
         st.storage.write_file(pid, "dir", b"a file").unwrap();
         let c2 = fake.commit("main", &[("a.typ", b"A theirs"), ("dir/x.typ", b"X")]);
-        let m = merge_pull(&st, &gh, "o", "r", &c1, &c2, pid).await.unwrap();
+        let m = merge_pull(&st, &gh, "o", "r", (&c1, &c2), pid, ready(())).await.unwrap();
         assert_eq!(m.conflicts, vec!["a.typ", "d.typ", "dir/x.typ"]);
         assert_eq!(m.file_count, 0);
         assert_eq!(st.storage.read_text(pid, "a.typ").unwrap().as_deref(), Some("A mine"));
@@ -796,7 +816,7 @@ mod tests {
         st.storage.write_file(pid, "b.typ", b"B local").unwrap();
         let c2 = fake.commit("main", &[("a.typ", b"A2"), ("b.typ", b"B2")]);
         let before = blob_gets(&fake);
-        let m = merge_pull(&st, &gh, "o", "r", &c1, &c2, pid).await.unwrap();
+        let m = merge_pull(&st, &gh, "o", "r", (&c1, &c2), pid, ready(())).await.unwrap();
         assert_eq!(m.conflicts, vec!["b.typ"]);
         assert_eq!(m.file_count, 0);
         assert!(m.changes.is_empty());
@@ -813,7 +833,7 @@ mod tests {
         let c1 = fake.commit("main", &[("x/1.typ", b"ONE")]);
         full_import(&st, &gh, "o", "r", &c1, pid, None).await.unwrap();
         let c2 = fake.commit("main", &[("x", b"FILE")]);
-        let m = merge_pull(&st, &gh, "o", "r", &c1, &c2, pid).await.unwrap();
+        let m = merge_pull(&st, &gh, "o", "r", (&c1, &c2), pid, ready(())).await.unwrap();
         assert!(m.conflicts.is_empty());
         assert_eq!(m.file_count, 2);
         let x = st.storage.project_dir(pid).unwrap().join("x");
@@ -831,7 +851,7 @@ mod tests {
         full_import(&st, &gh, "o", "r", &c1, pid, None).await.unwrap();
         st.storage.create_dir(pid, "e.typ").unwrap();
         let c2 = fake.commit("main", &[("y/a.typ", b"A"), ("e.typ", b"E")]);
-        let m = merge_pull(&st, &gh, "o", "r", &c1, &c2, pid).await.unwrap();
+        let m = merge_pull(&st, &gh, "o", "r", (&c1, &c2), pid, ready(())).await.unwrap();
         assert!(m.conflicts.is_empty(), "{:?}", m.conflicts);
         let dir = st.storage.project_dir(pid).unwrap();
         assert_eq!(std::fs::read(dir.join("y/a.typ")).unwrap(), b"A");
@@ -848,7 +868,7 @@ mod tests {
         st.storage.write_file(pid, "docs/n.typ", b"mine").unwrap();
         let c2 = fake.commit("main", &[("a.typ", b"A2"), ("docs", b"remote file")]);
         let before = blob_gets(&fake);
-        let m = merge_pull(&st, &gh, "o", "r", &c1, &c2, pid).await.unwrap();
+        let m = merge_pull(&st, &gh, "o", "r", (&c1, &c2), pid, ready(())).await.unwrap();
         assert_eq!(m.conflicts, vec!["docs"]);
         assert_eq!(m.file_count, 0);
         assert_eq!(blob_gets(&fake), before);

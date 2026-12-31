@@ -8,7 +8,9 @@ import {
   type TypstCompiler,
 } from "@myriaddreamin/typst.ts";
 import { compilerWasmUrl } from "@/lib/typst-wasm";
-import { BUNDLED_FONT_FILES, TEXT_FONT_FILES, TEXT_FONT_URLS, bundledFontUrl } from "./textFonts";
+import { FIRST_FONTS, FONT_WAIT_MS, MARKUP_FONTS, isLoaded, missingFont, onFontLoad, preloadFonts } from "./appFonts";
+import { fontList, resetFonts, setProjectFonts, usedProjectFonts } from "./projectFonts";
+import { isFontPath } from "@/lib/fileKinds";
 import { createJumpState, type RawJump } from "./jumpState";
 import type { WorkerPerf, WorkerResource } from "@/lib/perf";
 import { encodeFilePath } from "@/lib/api";
@@ -22,9 +24,9 @@ let mounted = false;
 let loadedUrl = "";
 /** The files in the compiler, each with its version if the server gave one. */
 let loaded = new Map<string, string | undefined>();
-/** The compiler or the project's files could not be downloaded. */
+/** The compiler, a font or the project's files could not be downloaded. */
 class LoadError extends Error {
-  constructor(readonly what: "compiler" | "files", cause: unknown) {
+  constructor(readonly what: "compiler" | "font" | "files", cause: unknown) {
     super(cause instanceof Error ? cause.message : String(cause), { cause });
   }
 }
@@ -32,6 +34,21 @@ class LoadError extends Error {
 const NO_FILE = "failed to load file (access denied)";
 /** What to say instead when the server left files out as too large ("" if it didn't). */
 let leftOut = "";
+
+/** The text that was last compiled without a font it needs, and how often the compiler was given its fonts anew without that font. */
+let lackedText: string | null = null;
+let refits = 0;
+let markupFontsAsked = false;
+
+/** After a compile that lacked a font. The compiler never frees the fonts it had before (some megabytes), so it isn't given them anew for the same text, nor without end. */
+async function retryMissingFont(c: TypstCompiler, text: string | null) {
+  const missing = missingFont();
+  if (!missing) return;
+  await preloadFonts([missing], AbortSignal.timeout(FONT_WAIT_MS));
+  if (!isLoaded(missing) && (text === lackedText || ++refits > 50)) throw new LoadError("font", fontError(missing));
+  await resetFonts(c);
+}
+const fontError = (name: string) => `Could not load the font ${name}. Try again.`;
 
 const filesPrefetch = new FilesPrefetch();
 const packages = new PackagePrefetcher();
@@ -120,99 +137,6 @@ class PerfLog {
   }
 }
 
-/** `step` (a typst.ts beforeBuild step), timed as `name` when perf is on. */
-function timedStep(perf: PerfLog | null, name: string, step: initOptions.BeforeBuildFn): initOptions.BeforeBuildFn {
-  if (!perf) return step;
-  const timed: initOptions.BeforeBuildFn = async (stage, ctx) => {
-    const span = perf.begin(name);
-    await step(stage, ctx);
-    span.end();
-  };
-  // Keep typst.ts's markers (_kind, _preloadRemoteFontOptions): they decide which font loaders it adds.
-  return Object.assign(timed, step);
-}
-
-// ---------------------------------------------------------------------------
-// Fonts
-// ---------------------------------------------------------------------------
-
-/** TrueType / OpenType signatures: 0x00010000, "true", "OTTO". Guards against
- *  the dev server's SPA fallback answering a missing font with index.html. */
-function isFontFile(bytes: Uint8Array): boolean {
-  if (bytes.length < 4) return false;
-  const tag = String.fromCharCode(bytes[0], bytes[1], bytes[2], bytes[3]);
-  return tag === "\0\x01\0\0" || tag === "true" || tag === "OTTO";
-}
-
-async function fetchFont(name: string, url: string): Promise<Uint8Array> {
-  const res = await fetch(new URL(url, self.location.origin).href);
-  if (!res.ok) throw new Error(`${name}: HTTP ${res.status}`);
-  const bytes = new Uint8Array(await res.arrayBuffer());
-  if (!isFontFile(bytes)) throw new Error(`${name}: not a font file`);
-  return bytes;
-}
-
-/**
- * Fetch the bundled Noto Sans faces. Faces the server doesn't have are left out
- * with one warning, and the compiler still builds with the defaults. Rejects only
- * when the connection fails, as fetchTextFonts does.
- */
-async function fetchBundledFonts(): Promise<Uint8Array[]> {
-  const results = await Promise.allSettled(
-    BUNDLED_FONT_FILES.map((name) => fetchFont(name, bundledFontUrl(name))),
-  );
-  const fonts: Uint8Array[] = [];
-  const failures: string[] = [];
-  for (const r of results) {
-    if (r.status === "fulfilled") fonts.push(r.value);
-    else if (r.reason instanceof TypeError) throw r.reason; // what fetch reports without a connection
-    else failures.push(r.reason instanceof Error ? r.reason.message : String(r.reason));
-  }
-  if (failures.length > 0) {
-    console.warn(`Noto Sans did not fully load; compiling with the default fonts instead. ${failures.join("; ")}`);
-  }
-  return fonts;
-}
-
-/**
- * Fetch the typst.ts default text fonts (Libertinus Serif, New Computer Modern,
- * New CM Math, DejaVu Sans Mono) from our own origin (apps/web/src/assets/typst-fonts,
- * content-hashed under /assets/), not jsDelivr. Started early so they arrive
- * while the wasm module does. These fonts are required: any failure rejects, so
- * compiler init fails and is tried again later (see useTypstCompiler).
- */
-function fetchTextFonts(): Promise<Uint8Array[]> {
-  return Promise.all(TEXT_FONT_URLS.map((url, i) => fetchFont(TEXT_FONT_FILES[i], url)));
-}
-
-/** beforeBuild step that adds the text fonts fetched by fetchTextFonts. */
-function loadTextFonts(fonts: Promise<Uint8Array[]>): initOptions.BeforeBuildFn {
-  const step: initOptions.BeforeBuildFn = async (stage, ctx) => {
-    let bytes: Uint8Array[];
-    try {
-      bytes = await fonts;
-    } catch (err) {
-      throw new Error(`Default fonts did not load: ${err instanceof Error ? err.message : String(err)}`, { cause: err });
-    }
-    await initOptions.loadFonts(bytes, { assets: false })(stage, ctx);
-  };
-  // typst.ts appends its own jsDelivr font loader unless a step carries the markers loadFonts sets.
-  return Object.assign(step, { _preloadRemoteFontOptions: { assets: false }, _kind: "fontLoader" });
-}
-
-/** beforeBuild step that adds whichever bundled faces arrived. */
-function loadBundledFonts(fonts: Promise<Uint8Array[]>): initOptions.BeforeBuildFn {
-  return async (stage, ctx) => {
-    const bytes = await fonts;
-    if (bytes.length === 0) return;
-    try {
-      await initOptions.loadFonts(bytes)(stage, ctx);
-    } catch (err) {
-      console.warn("Noto Sans could not be added; compiling with the default fonts instead.", err);
-    }
-  };
-}
-
 // Previews compile through one held IncrementalServer, so each compile
 // returns a delta instead of the whole artifact. The server is dropped on any
 // exception: its state may be inconsistent after a failure, so the next
@@ -240,12 +164,7 @@ async function ensureCompiler(perf: PerfLog | null): Promise<TypstCompiler> {
   const accessModel = new MemoryAccessModel();
   const packageRegistry = new PrefetchingPackageRegistry(accessModel, packages);
 
-  // Font downloads start here, in parallel with the wasm fetch in c.init().
-  const textFonts = fetchTextFonts();
-  textFonts.catch(() => {}); // reported by loadTextFonts, not as an unhandled rejection
-  const bundledFonts = fetchBundledFonts();
-  bundledFonts.catch(() => {});
-
+  const fonts = preloadFonts(FIRST_FONTS); // along with the compiler
   const c = createTypstCompiler();
   await c.init({
     getModule: () => compilerWasmUrl,
@@ -253,10 +172,13 @@ async function ensureCompiler(perf: PerfLog | null): Promise<TypstCompiler> {
     beforeBuild: [
       initOptions.withAccessModel(accessModel),
       initOptions.withPackageRegistry(packageRegistry),
-      timedStep(perf, "tp:worker:fonts-default", loadTextFonts(textFonts)),
-      timedStep(perf, "tp:worker:fonts-bundled", loadBundledFonts(bundledFonts)),
+      // The fonts come with the files (setProjectFonts). Without a step marked like this, typst.ts loads its own from jsDelivr.
+      Object.assign(async () => {}, { _preloadRemoteFontOptions: { assets: false as const }, _kind: "fontLoader" as const }),
     ],
   });
+  const wait = perf?.begin("tp:worker:fonts-default");
+  await fonts;
+  wait?.end();
 
   compiler = c;
   init?.end();
@@ -273,6 +195,14 @@ async function base64ToBytes(b64: string): Promise<Uint8Array> {
 function readablePdf(bytes: Uint8Array): Uint8Array {
   if (String.fromCharCode(...bytes.subarray(0, 6)) === "%PDF-2") bytes.set([0x31, 0x2e, 0x37], 5);
   return bytes;
+}
+
+/** The project's font files that are in the compiler. */
+const fontFiles = new Map<string, Uint8Array>();
+
+function putBinary(c: TypstCompiler, path: string, bytes: Uint8Array) {
+  c.mapShadow("/" + path, readablePdf(bytes));
+  if (isFontPath(path)) fontFiles.set(path, bytes);
 }
 
 /** tp:worker:mount detail. textBytes counts UTF-16 units (bytes for ASCII);
@@ -325,7 +255,7 @@ async function doMount(
           const res = await get(url.replace(/-all$/, "/") + encodeFilePath(path), { credentials: "include" });
           if (!res.ok) throw new Error(`${path}: HTTP ${res.status}`);
           // Kept if a later one fails: the next try goes on from here.
-          c.mapShadow("/" + path, readablePdf(new Uint8Array(await res.arrayBuffer())));
+          putBinary(c, path, new Uint8Array(await res.arrayBuffer()));
           loaded.set(path, version);
         }
       } catch (e) {
@@ -356,20 +286,27 @@ async function doMount(
   const vfsAdd = perf?.begin("tp:worker:vfs-add");
   // One entry per path, the last one (guards against server dupes)
   const files = new Map(data.files.map((f) => [f.path, f]));
-  for (const path of loaded.keys()) if (!files.has(path)) c.unmapShadow("/" + path);
+  for (const path of loaded.keys()) {
+    if (files.has(path)) continue;
+    c.unmapShadow("/" + path);
+    fontFiles.delete(path);
+  }
   for (const { path, content, binary } of files.values()) {
     if (!binary) {
       c.addSource("/" + path, content);
       jump.setSource(path, content);
     } else if (content !== undefined) {
-      c.mapShadow("/" + path, readablePdf(await base64ToBytes(content)));
+      putBinary(c, path, await base64ToBytes(content));
     }
   }
   loaded = new Map([...files.values()].map((f) => [f.path, f.version]));
   loadedUrl = url;
-  const { tooLarge = [], maxBinaryBytes = 0 } = data;
+  const { tooLarge = [], maxBinaryBytes = 0, maxFontBytes = 0 } = data;
   const limit = `${maxBinaryBytes / 2 ** 20} MB`;
-  leftOut = tooLarge.length ? `failed to load file: it doesn't exist, or is one of those over ${limit}, which are left out: ${tooLarge.join(", ")}` : "";
+  const largeFiles = tooLarge.filter((path) => !isFontPath(path));
+  leftOut = largeFiles.length ? `failed to load file: it doesn't exist, or is one of those over ${limit}, which are left out: ${largeFiles.join(", ")}` : "";
+  const largeFonts = tooLarge.filter(isFontPath).map((path) => `${path} is over ${maxFontBytes / 2 ** 20} MB, the limit for fonts, so it is left out.`);
+  await setProjectFonts(c, fontFiles, largeFonts);
   vfsAdd?.end();
   mount?.end(mountStats(data.files));
 
@@ -393,7 +330,8 @@ async function handleMessage(e: MessageEvent) {
         c, msg.projectId, msg.shareToken, msg.templateSlug, perf, msg.pdf, msg.needsMount,
         msg.allowOffline ? () => { offline = true; } : undefined,
       );
-      self.postMessage({ id: msg.id, type: "started" });
+      const started = () => self.postMessage({ id: msg.id, type: "started" });
+      started();
 
       // Reset after mount to clear accumulated addSource tracking state.
       // This prevents false "duplicate label" errors from typst.ts 0.7.0-rc2.
@@ -417,6 +355,10 @@ async function handleMessage(e: MessageEvent) {
         if (!loaded.has(path)) loaded.set(path, undefined);
       }
       addSource?.end();
+
+      await retryMissingFont(c, msg.activeFileContent);
+      onFontLoad(started); // the page gives a compile some time, which a font on a slow line starts anew
+      started();
 
       // Imported packages download in parallel before the compile; anything not
       // prefetched in time is downloaded by the registry as before.
@@ -457,6 +399,12 @@ async function handleMessage(e: MessageEvent) {
         ...(kind && { kind }),
       });
 
+      const missing = missingFont();
+      if (missing) {
+        lackedText = msg.activeFileContent;
+        throw new LoadError("font", fontError(missing));
+      }
+
       let preview = {};
       if (out && inc) {
         inc.fresh = false;
@@ -478,11 +426,16 @@ async function handleMessage(e: MessageEvent) {
             ? []
             : (diagnostics ?? []).map((d) => (leftOut && d.message.startsWith(NO_FILE) ? { ...d, message: leftOut } : d)),
           ...preview,
+          fonts: fontList(),
           offline,
           ...(perf && { perf: perf.report() }),
         },
         result ? [result.buffer] : [],
       );
+      if (result && inc && !markupFontsAsked) {
+        markupFontsAsked = true;
+        void preloadFonts(MARKUP_FONTS.filter((name) => !isLoaded(name)));
+      }
     } else if (msg.type === "jump-click") {
       const target = jump.click(rawCompiler(compiler), msg.id, msg.serial, msg.page, msg.x, msg.y);
       self.postMessage({ id: msg.id, type: "jumped", target });
@@ -507,8 +460,12 @@ async function handleMessage(e: MessageEvent) {
     // Extract human-readable messages from that format.
     const err = caught as { message?: string } | null;
     let errorMsg = err?.message || String(err);
-    const rawMessages = [...errorMsg.matchAll(/message:\s*"([^"]+)"/g)].map(m => m[1]);
+    const rawMessages = [...errorMsg.matchAll(/message:\s*"((?:[^"\\]|\\.)+)"/g)].map((m) => m[1].replace(/\\(["\\])/g, "$1"));
     if (rawMessages.length > 0) errorMsg = rawMessages.join("\n");
+    const fonts = usedProjectFonts();
+    // The preview draws many damaged fonts; making a PDF is stricter, and doesn't say which file it was.
+    const why = /process font/.test(errorMsg) ? `${errorMsg}. ` : caught instanceof WebAssembly.RuntimeError ? "" : null;
+    if (msg.pdf && fonts.length && why !== null) errorMsg = `${why}A font of the project may be damaged: ${fonts.join(", ")}`;
     const notLoaded = caught instanceof LoadError ? caught.what : undefined;
     self.postMessage({ id: msg.id, type: "error", error: errorMsg, notLoaded, ...(perf && { perf: perf.report() }) });
   }

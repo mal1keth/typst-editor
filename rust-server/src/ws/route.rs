@@ -590,6 +590,10 @@ where
             let _ = tokio::time::timeout(CLOSE_LINGER, async { while stream.next().await.is_some() {} }).await;
         }
         Ok(conn) => {
+            if conn.wire == Wire::V2 {
+                // Counted in production before v2 is removed. No names or ids.
+                tracing::info!("Yjs: a protocol v2 socket connected");
+            }
             let too_big = read_loop(&mut stream, &collab, &conn, &out, close_rx).await;
             let _ = conn.doc.send(DocCmd::Detach { conn_id: conn.id });
             collab.presence().leave(&conn.project_id, conn.id);
