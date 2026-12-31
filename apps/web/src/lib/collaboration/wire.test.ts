@@ -143,6 +143,7 @@ describe("wire v3 codec", () => {
       replaced: true,
     });
     expect(decodeServerMessage('{"type":"presence","users":[]}')).toEqual({ type: "presence", users: [] });
+    expect(decodeServerMessage('{"type":"comments","thread":7}')).toEqual({ type: "comments", thread: 7 });
     expect(decodeServerMessage('{"type":"recovery","at":1,"text":"x"}')).toMatchObject({
       type: "recovery",
       at: 1,

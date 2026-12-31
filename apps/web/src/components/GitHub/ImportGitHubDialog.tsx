@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { api, type GithubRepo } from "../../lib/api";
+import { api, type GithubImport, type GithubRepo } from "../../lib/api";
 import { Button } from "@/components/ui/Button";
 import { BranchField } from "./BranchField";
 import { PagedList } from "./PagedList";
@@ -9,10 +9,11 @@ export const repoNote = (repo: GithubRepo) => repo.private && <span className="m
 
 interface Props {
   onClose: () => void;
-  onImported: (projectId: string) => void;
+  /** The import runs now. */
+  onStarted: (started: GithubImport) => void;
 }
 
-export function ImportGitHubDialog({ onClose, onImported }: Props) {
+export function ImportGitHubDialog({ onClose, onStarted }: Props) {
   const [selectedRepo, setSelectedRepo] = useState<GithubRepo | null>(null);
   const [branch, setBranch] = useState("");
   const [repoCheck, setRepoCheck] = useState<Awaited<ReturnType<typeof api.github.checkRepo>> | null>(null);
@@ -54,7 +55,7 @@ export function ImportGitHubDialog({ onClose, onImported }: Props) {
         branch,
         projectName
       );
-      onImported(result.projectId);
+      onStarted({ id: result.projectId, name: result.projectName, repo: selectedRepo.fullName, error: null });
     } catch (e) {
       setError((e as Error).message);
     } finally {
@@ -94,7 +95,10 @@ export function ImportGitHubDialog({ onClose, onImported }: Props) {
         {selectedRepo && (
           <div className="space-y-4">
             <button
-              onClick={() => setSelectedRepo(null)}
+              onClick={() => {
+                setSelectedRepo(null);
+                setError(null);
+              }}
               className="text-sm text-muted hover:text-ink"
             >
               &larr; Back to repo list

@@ -68,7 +68,7 @@ fn int_param(q: &HashMap<String, String>, name: &str, default: i128, max: i128) 
 
 /// The author shown for an entry. An entry has no user only when the edit came through a share link: without an
 /// account, or by a guest deleted since (D-507).
-fn author(user_id: &Option<String>, display_name: Option<String>) -> String {
+pub(crate) fn author(user_id: &Option<String>, display_name: Option<String>) -> String {
     let nameless = if user_id.is_some() { "Unknown" } else { "Someone with the share link" };
     display_name.filter(|name| !name.is_empty()).unwrap_or_else(|| nameless.to_string())
 }

@@ -57,6 +57,10 @@ const filePath = (projectId: string, path: string) =>
   `/projects/${projectId}/files/${encodeFilePath(path)}`;
 const githubPath = (projectId: string, action: string) =>
   `/github/projects/${projectId}/github/${action}`;
+function commentsPath(projectId: string, shareToken: string | undefined, rest = "", thread: number | null = null) {
+  const query = new URLSearchParams({ ...(shareToken && { shareToken }), ...(thread !== null && { thread: String(thread) }) });
+  return `/projects/${projectId}/comments${rest}?${query}`;
+}
 export type LatexImport = Project & { report: string[] };
 
 const templatePath = (slug: string, rest: string) => `/templates/${encodeURIComponent(slug)}/${rest}`;
@@ -154,12 +158,12 @@ export const api = {
       request<{ hasTypFiles: boolean; typFiles: string[]; defaultBranch: string; totalFiles: number }>(
         `/github/repos/${encodeFilePath(repoFullName)}/check?branch=${encodeURIComponent(branch)}`,
       ),
-    import: (repoFullName: string, branch?: string, projectName?: string) =>
-      send<Ok & { projectId: string; projectName: string; fileCount: number; typFileCount: number; mainFile: string }>(
-        "POST",
-        "/github/import",
-        { repoFullName, branch, projectName },
-      ),
+    /** Starts an import. The project is in the list once `imports` no longer has it. */
+    import: (repoFullName: string, branch: string, projectName: string) =>
+      send<Ok & { projectId: string; projectName: string }>("POST", "/github/import", { repoFullName, branch, projectName }),
+    /** The imports that run or failed, newest first. */
+    imports: () => request<GithubImport[]>("/github/imports"),
+    dismissImport: (id: string) => send<Ok>("DELETE", `/github/imports/${id}`),
   },
   shares: {
     create: (projectId: string, permission: "read" | "write") =>
@@ -207,6 +211,25 @@ export const api = {
         method: "POST",
         body: JSON.stringify({ path, text }),
       }),
+  },
+  // For everyone who may edit, through a write link too. Each answer has the threads it is about.
+  comments: {
+    /** All threads, or only `thread`: none, if it is gone. */
+    list: (projectId: string, shareToken: string | undefined, thread: number | null) =>
+      request<Comments>(commentsPath(projectId, shareToken, "", thread)),
+    start: (projectId: string, shareToken: string | undefined, comment: { path: string; anchor: CommentAnchor; words: CommentWords; body: string }) =>
+      send<Comments>("POST", commentsPath(projectId, shareToken), comment),
+    reply: (projectId: string, shareToken: string | undefined, thread: number, body: string) =>
+      send<Comments>("POST", commentsPath(projectId, shareToken), { thread, body }),
+    /** `seen`: the thread's last comment when the person resolved it; a newer one refuses that (409). */
+    change: (
+      projectId: string,
+      shareToken: string | undefined,
+      comment: number,
+      change: { body: string } | { resolved: boolean; seen: number } | { anchor: CommentAnchor; words: CommentWords },
+    ) => send<Comments>("PATCH", commentsPath(projectId, shareToken, `/${comment}`), change),
+    delete: (projectId: string, shareToken: string | undefined, comment: number) =>
+      send<Comments>("DELETE", commentsPath(projectId, shareToken, `/${comment}`)),
   },
   // Anonymous access via share token (no auth required)
   shared: {
@@ -309,6 +332,14 @@ export interface GithubPullPreview {
   unpushed: { path: string; action: "update" | "delete" }[];
 }
 
+/** `id` is the project's once it is done; `error` is null while it runs. */
+export interface GithubImport {
+  id: string;
+  name: string;
+  repo: string;
+  error: string | null;
+}
+
 /** What a push would send. `unifiedDiff` is null for a file that isn't text, is too large or isn't among the first 100. */
 export interface GithubPushPreview {
   files: { path: string; diffType: "create" | "modify" | "delete"; unifiedDiff: string | null; tooLarge: boolean }[];
@@ -374,6 +405,30 @@ export interface Collaborator {
   permission: "read" | "write" | "admin";
   addedViaShareLink: string | null;
   createdAt: string;
+}
+
+/** The Yjs ids of a passage's first and last character, in the document of this lineage (D-540). */
+export interface CommentAnchor {
+  lineage: string;
+  start: [client: number, clock: number];
+  end: [client: number, clock: number];
+}
+export type CommentWords = [before: string, words: string, after: string];
+
+export interface CommentThread {
+  id: number;
+  path: string;
+  anchor: CommentAnchor;
+  words: CommentWords;
+  resolved: boolean;
+  /** The first has the thread's id. */
+  comments: { id: number; author: string; mine: boolean; body: string; createdAt: string; edited: boolean }[];
+}
+
+export interface Comments {
+  threads: CommentThread[];
+  /** May delete what others wrote. */
+  admin: boolean;
 }
 
 export interface HistoryGroup {

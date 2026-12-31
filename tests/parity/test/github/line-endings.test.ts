@@ -6,7 +6,7 @@ import { createProject, createUser, openDb, projectDir, type Db } from '../../sr
 import { startGithubMock, type GithubMock } from '../../src/github-mock.js';
 import { request } from '../../src/http.js';
 import { startServer, type TestServer } from '../../src/server.js';
-import { FakeGithub, gitBlobSha } from './fake-github.js';
+import { FakeGithub, gitBlobSha, importsDone } from './fake-github.js';
 import { sleep } from "../../src/util.js";
 import { waitForHistory, historyRows } from "../../src/history.js";
 
@@ -185,7 +185,8 @@ describe('line endings outside the editor', () => {
       cookie: ownerCookie,
       json: { repoFullName: 'octo/roundtrip' },
     });
-    expect(imp.status).toBe(201);
+    expect(imp.status).toBe(202);
+    expect(await importsDone(server, ownerCookie)).toEqual([]);
     const P = imp.json<{ projectId: string }>().projectId;
     expect(disk(P, 'main.typ')).toBe(CRLF);
     expect((await put(P, 'main.typ', { content: LF_EDIT })).status).toBe(200);
