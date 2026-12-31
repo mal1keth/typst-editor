@@ -10,6 +10,7 @@ import { perf } from "@/lib/perf";
 import { rendererWasmUrl } from "@/lib/typst-wasm";
 import { compileDelay, trapAction } from "@/lib/compile-schedule";
 import { retryLater } from "@/lib/retryLater";
+import { unsavedTexts } from "@/lib/collaboration/registry";
 import type { JumpTarget, PreviewPosition, TextBox } from "@/lib/jump";
 import { openLiveDoc, runOnRenderer, type LiveDoc, type RenderDoc } from "@/lib/render-doc";
 
@@ -582,8 +583,9 @@ export function useTypstCompiler(
 }
 
 /**
- * The document as a PDF. The worker loads every file from the server again, since its copies of
- * files that aren't open may be old. `source` names where the files come from, as for compile.
+ * The document as a PDF. The worker asks the server for the project's files again, since its copies of files that
+ * aren't open may be old; one just left whose edits the server may not have yet is taken as it was left.
+ * `source` names where the files come from, as for compile.
  * With `onOffline`, a server that can't be reached doesn't fail it: the loaded copies are used, and
  * `onOffline` is called.
  */
@@ -603,6 +605,7 @@ export async function makePdf(
     projectId,
     activeFilePath,
     activeFileContent,
+    unsaved: unsavedTexts(projectId),
     mainFilePath: mainFile,
     allowOffline: !!onOffline,
     ...source,

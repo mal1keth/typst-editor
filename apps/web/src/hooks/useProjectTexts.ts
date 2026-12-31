@@ -16,7 +16,7 @@ export function useProjectTexts(url: string, files: readonly FileEntry[], active
 
   useEffect(() => {
     let stale = false;
-    void fetchFilesAll(url).then((data) => {
+    void fetchFilesAll(`${url}?binaries=listed`).then((data) => {
       if (stale) return;
       if (!data) return setMissing("The project's other files could not be loaded.");
       setMissing("");

@@ -73,6 +73,18 @@ export function clientToPagePoint(
   return null;
 }
 
+/** A height in the unzoomed content as a page and a part of that page, which a change of the width doesn't move. */
+export function placeAt(layout: readonly { top: number; height: number }[], y: number): { page: number; part: number } {
+  const page = Math.max(0, layout.findLastIndex((l) => l.top <= y));
+  return { page, part: (y - layout[page].top) / layout[page].height };
+}
+
+/** The reverse of placeAt; the last page stands for one that is gone. */
+export function heightOf(layout: readonly { top: number; height: number }[], { page, part }: { page: number; part: number }): number {
+  const l = layout[Math.min(page, layout.length - 1)];
+  return l.top + part * l.height;
+}
+
 export function pagePointToContent(
   i: { page: number; x: number; y: number } & PageGeometry,
 ): { left: number; top: number } | null {

@@ -173,6 +173,16 @@ impl Storage {
         }
     }
 
+    /// Names the contents of the file at `path`: another file there, or a write to it, gives another version.
+    pub fn file_version(&self, id: &str, path: &str) -> Result<Option<String>, AppError> {
+        use std::os::unix::fs::MetadataExt;
+        match fs::metadata(self.file_path(id, path)?) {
+            Ok(m) => Ok(Some(format!("{:x}-{:x}-{:x}{:08x}", m.ino(), m.len(), m.mtime(), m.mtime_nsec()))),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
     /// Deletes a file or a directory (recursively). false when nothing exists there.
     pub fn delete(&self, id: &str, path: &str) -> Result<bool, AppError> {
         let full = self.file_path(id, path)?;
