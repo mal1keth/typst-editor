@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use regex::Regex;
 use tokio::io::AsyncReadExt;
-use tokio::process::{Child, Command};
+use tokio::process::Command;
 
 use crate::config::Config;
 use crate::db::Db;
@@ -109,7 +109,7 @@ pub(crate) fn imports_typst_package(dir: &Path) -> std::io::Result<bool> {
 /// Without this a slip in a template can take all of the machine's memory within seconds.
 /// Set from here once Typst runs, so that no code has to run between fork and exec.
 #[cfg(target_os = "linux")]
-fn limit_memory(child: &Child) -> std::io::Result<()> {
+fn limit_memory(child: &tokio::process::Child) -> std::io::Result<()> {
     let pid = child.id().ok_or(std::io::ErrorKind::NotFound)?;
     // No core file: it would be as large, and land in the project's folder.
     for (what, most) in [(libc::RLIMIT_AS, MAX_MEMORY_BYTES), (libc::RLIMIT_CORE, 0)] {
@@ -122,7 +122,7 @@ fn limit_memory(child: &Child) -> std::io::Result<()> {
     Ok(())
 }
 
-async fn run_typst(
+pub(crate) async fn run_typst(
     config: &Config,
     args: &[String],
     cwd: &Path,

@@ -353,6 +353,11 @@ mod tests {
         }
         tokio::time::sleep(Duration::from_millis(1500)).await;
         assert_eq!((runs("fails"), runs("grows"), runs("hangs")), (1, 1, 3));
+        if cfg!(target_os = "linux") {
+            let project = dir.path().join("projects/grows");
+            let end = render::run_typst(&st.config, &["compile".into()], &project, &dir.path().join("packages")).await;
+            assert!(matches!(end, Err(RenderError::OutOfMemory)), "{end:?}");
+        }
         // A change that waits for its own render is not put off.
         t.schedule("hangs", Duration::from_secs(60));
         let waiting = lock(&t.inner.generations)["hangs"];
