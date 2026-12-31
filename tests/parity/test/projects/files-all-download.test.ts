@@ -63,18 +63,20 @@ describe("files-all", () => {
     if (!edge) throw new Error("edge.png missing");
     expect(edge.content === Buffer.alloc(5 * MIB, 2).toString("base64")).toBe(true);
     expect(edge.binary).toBe(true);
-    edge.content = "EDGE";
+    for (const f of files) if (f.content.length > MIB) f.content = "EDGE";
+    const version = expect.any(String);
     expect([...files].sort(byPath)).toEqual([
-      { path: "IMG2.PNG", content: PNG10.toString("base64"), binary: true },
+      { path: "IMG2.PNG", content: PNG10.toString("base64"), binary: true, version },
       { path: "blob.dat", content: "f�g", binary: false },
-      { path: "doc.pdf", content: "JVBERg==", binary: true },
-      { path: "edge.png", content: "EDGE", binary: true },
-      { path: "font.TTC", content: "dP8=", binary: true },
-      { path: "font.woff2", content: "AAECAw==", binary: true },
-      { path: "img/logo.png", content: PNG10.toString("base64"), binary: true },
+      { path: "doc.pdf", content: "JVBERg==", binary: true, version },
+      { path: "edge.otf", content: "EDGE", binary: true, version },
+      { path: "edge.png", content: "EDGE", binary: true, version },
+      { path: "font.TTC", content: "dP8=", binary: true, version },
+      { path: "font.woff2", content: "AAECAw==", binary: true, version },
+      { path: "img/logo.png", content: PNG10.toString("base64"), binary: true, version },
       { path: "main.typ", content: "= Hi\n", binary: false },
-      { path: "photo.webp", content: "Uv8=", binary: true },
-      { path: "pic.svg", content: "PHN2Zy8+", binary: true },
+      { path: "photo.webp", content: "Uv8=", binary: true, version },
+      { path: "pic.svg", content: "PHN2Zy8+", binary: true, version },
       { path: "refs.bib", content: "@book{x}\n", binary: false },
     ]);
   });
