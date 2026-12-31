@@ -130,6 +130,7 @@ beforeEach(() => {
 });
 afterEach(async () => {
   await act(async () => root.unmount());
+  localStorage.clear();
   host.remove();
   vi.useRealTimers();
   vi.restoreAllMocks();
@@ -363,6 +364,21 @@ describe("EditorLayout: GitHub", () => {
     expect(status()).toContain(text);
     await wait(1);
     expect(status()).toBe("");
+  });
+
+  it("shows the panel although the file pane is folded, and closes it only when it is shown", async () => {
+    await open();
+    const { onToggleFilePane } = child.toolbar;
+    const tap = () => act(async () => child.toolbar.onGitHub());
+    await act(async () => onToggleFilePane());
+    await tap();
+    expect(child.toolbar).toMatchObject({ filePaneCollapsed: false, showingGitHub: true });
+    await act(async () => onToggleFilePane());
+    expect(child.toolbar.showingGitHub).toBe(false);
+    await tap();
+    expect(child.toolbar).toMatchObject({ filePaneCollapsed: false, showingGitHub: true });
+    await tap();
+    expect(child.toolbar).toMatchObject({ filePaneCollapsed: false, showingGitHub: false });
   });
 
   it("saves the typed text before a push, once, and stops the push when it can't", async () => {
