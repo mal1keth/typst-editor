@@ -10,6 +10,7 @@ vi.mock("@myriaddreamin/typst.ts", async (original) => ({
       reset: async () => {},
       withIncrementalServer: (run: (server: object) => Promise<void>) => run({ setAttachDebugInfo() {}, reset() {} }),
       addSource: (path: string, text: string) => void (files[path] = text),
+      mapShadow: (path: string, bytes: Uint8Array) => void (files[path] = new TextDecoder().decode(bytes)),
       unmapShadow: (path: string) => void delete files[path],
       compile: async () =>
         "/fails.typ" in files
@@ -25,7 +26,12 @@ let start: (addNoto: (stage: null, ctx: null) => Promise<void>) => Promise<void>
 const LOAD_FAILED = "Could not load the project's files. Try again.";
 /** Answer the fonts and files-all. */
 let fonts: () => Promise<Response>;
-let server: (signal: AbortSignal) => Promise<Response>;
+let server: (signal: AbortSignal, listed: boolean) => Promise<Response>;
+/** Answers the file route. */
+const fileRoute = vi.fn<(path: string) => Promise<Response>>();
+/** The texts of files left with unsaved changes. */
+let unsaved: [string, string][];
+vi.mock("@/lib/collaboration/registry", () => ({ unsavedTexts: () => unsaved }));
 let makePdf: typeof import("@/hooks/useTypstCompiler").makePdf;
 const onOffline = vi.fn();
 
@@ -55,13 +61,19 @@ beforeEach(async () => {
   onOffline.mockClear();
   start = async () => {};
   fonts = unreachable;
+  unsaved = [];
+  fileRoute.mockReset();
   for (const method of ["error", "warn"] as const) vi.spyOn(console, method).mockImplementation(() => {});
   const worker = {} as { onmessage?: (e: { data: unknown }) => void };
   const page = { postMessage: (data: unknown) => worker.onmessage?.({ data }) } as unknown as typeof worker;
   vi.stubGlobal("self", Object.assign(page, { location: { origin: "http://localhost" } }));
-  vi.stubGlobal("fetch", (url: string, init?: RequestInit) =>
-    url.endsWith("/files-all") && !init?.signal?.aborted ? server(init!.signal!) : fonts(),
-  );
+  const realFetch = fetch;
+  vi.stubGlobal("fetch", (url: string, init?: RequestInit) => {
+    if (url.startsWith("data:")) return realFetch(url);
+    if (init?.signal?.aborted) return unreachable();
+    const [, all, query, file] = /^\/api\/projects\/\w+\/files(?:(-all)(\?binaries=listed)?|\/(.+))$/.exec(url) ?? [];
+    return all ? server(init!.signal!, !!query) : file ? fileRoute(file) : fonts();
+  });
   vi.stubGlobal("Worker", function () {
     return Object.assign(worker, { postMessage: (data: unknown) => page.onmessage?.({ data }) });
   });
@@ -126,6 +138,48 @@ it("forgets the copy of a file that has become too large", async () => {
   await openProject();
   server = answer(["main.typ"], ["b.typ"]);
   expect(await pdf()).toEqual({ "/main.typ": "typed" });
+});
+
+it("forgets a file that is gone", async () => {
+  await openProject();
+  server = answer(["main.typ"]);
+  expect(await pdf()).toEqual({ "/main.typ": "typed" });
+});
+
+it("asks only for the binary files that are new or changed", async () => {
+  const withBinaries = (versions: Record<string, string>) => async (_: AbortSignal, listed: boolean) =>
+    Response.json({
+      files: Object.entries(versions).map(([path, version]) => ({ path, version, binary: true, ...(!listed && { content: btoa(`${path} ${version}`) }) })),
+    });
+  server = withBinaries({ "a.png": "1", "b.png": "1", "c.png": "1" });
+  new Worker("").postMessage({ type: "compile", projectId: "p", needsMount: true, mainFilePath: "main.typ" });
+  await vi.waitFor(() => vi.advanceTimersByTimeAsync(10));
+  server = withBinaries({ "a.png": "1", "b.png": "2", "fig s/d.png": "1" });
+  fileRoute.mockImplementation(async (path) => new Response(`${path} new`));
+  const made = { "/main.typ": "typed", "/a.png": "a.png 1", "/b.png": "b.png new", "/fig s/d.png": "fig%20s/d.png new" };
+  expect(await pdf()).toEqual(made);
+  expect(await pdf()).toEqual(made);
+  expect(fileRoute.mock.calls).toEqual([["b.png"], ["fig%20s/d.png"]]);
+
+  // One arrives and the next doesn't: a second try asks only for that one.
+  server = withBinaries({ "a.png": "2", "b.png": "3" });
+  fileRoute.mockReset().mockImplementationOnce(async () => new Response("a.png newer")).mockImplementation(unreachable);
+  expect(await pdf(onOffline)).toEqual({ ...made, "/a.png": "a.png newer" });
+  expect(onOffline).toHaveBeenCalledTimes(1);
+  expect(await pdf()).toBe(LOAD_FAILED);
+  expect(fileRoute.mock.calls).toEqual([["a.png"], ["b.png"], ["b.png"]]);
+});
+
+it("gives the compiler a PDF 2.0 figure as 1.7", async () => {
+  server = async () =>
+    Response.json({ files: ["%PDF-2.0\n%%EOF", "%PDF-1.4\n%%EOF"].map((pdf, i) => ({ path: `${i}.pdf`, content: btoa(pdf), binary: true })) });
+  expect(await pdf()).toEqual({ "/0.pdf": "%PDF-1.7\n%%EOF", "/1.pdf": "%PDF-1.4\n%%EOF", "/main.typ": "typed" });
+});
+
+it("takes the text of a file left with unsaved changes, and the open file's own", async () => {
+  server = online;
+  unsaved = [["b.typ", "left"], ["main.typ", "older"]];
+  expect(await pdf()).toEqual({ "/main.typ": "typed", "/b.typ": "left" });
 });
 
 it("works with a server that doesn't say what it left out", async () => {

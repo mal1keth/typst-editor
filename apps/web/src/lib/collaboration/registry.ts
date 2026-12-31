@@ -184,6 +184,14 @@ export async function whenProjectSaved(projectId: string, timeoutMs: number): Pr
   return results.every(Boolean);
 }
 
+/** The paths and texts of the project's files that were left with changes not saved yet. */
+export function unsavedTexts(projectId: string): [string, string][] {
+  return [...draining.values()].flatMap((state) => {
+    const c = controls.get(state)!;
+    return c.projectId === projectId && c.needsSave() ? [[c.filePath, state.ytext.toString()] as [string, string]] : [];
+  });
+}
+
 /**
  * Destroys live collaborations (attached or draining): all with no
  * arguments, a project's with `projectId`, or one file and anything under it

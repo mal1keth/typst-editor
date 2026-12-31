@@ -2,7 +2,7 @@
 
 use std::net::SocketAddr;
 
-use axum::extract::{ConnectInfo, OriginalUri, Path, State};
+use axum::extract::{ConnectInfo, OriginalUri, Path, RawQuery, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -58,9 +58,13 @@ async fn project(State(state): State<AppState>, Path(slug): Path<String>) -> Res
     Ok(Json(v))
 }
 
-async fn files_all(State(state): State<AppState>, Path(slug): Path<String>) -> Result<Json<Value>, AppError> {
+async fn files_all(
+    State(state): State<AppState>,
+    Path(slug): Path<String>,
+    query: RawQuery,
+) -> Result<Json<Value>, AppError> {
     let template = template_for(&state, &slug).await?;
-    Ok(Json(all_files_body(&state, &template.id).await?))
+    Ok(Json(all_files_body(&state, &template.id, query).await?))
 }
 
 async fn file(State(state): State<AppState>, uri: OriginalUri) -> Result<Response, AppError> {
