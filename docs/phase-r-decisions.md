@@ -2771,6 +2771,9 @@ Decision:
    is tried. If the start dies on it, the next one moves its state to `DATA_DIR/live-aside/`, logs an error and uses the text.
 5. With nobody connected, the state is dropped if nobody ever changed the document, or if it has over 100,000 pieces or 2,000 client ids.
 6. A moved file takes its state along, a copy starts afresh, a deleted one loses it. That of a file a pull removes goes at the next start. The states count towards the account's storage.
+7. The time these writes take is charged to nobody, the process budget included: a slow disk, or somebody else who writes a lot, is not the typist's
+   doing, and a process in debt would close the honest person who spent most. How much gets written is bounded by the checks on the frame before it.
+   A slow write does hold the document up, as nobody is told of a change before it is in the file.
 Limits: the seqs of saves are still lost with a restart, so a tab sends again what it has; the server has it and changes nothing. A position in
 the state (a comment's anchor) is good only as long as the state is, so whoever stores one needs the words as well. What two people type while the server is
 down is merged, but only if their document was open or edited when it went.
@@ -2799,3 +2802,29 @@ Limits: a damaged font that draws wrong letters is not noticed. Replacing a font
 that someone else uploads shows here once this tab loads the file list again, as with images. Each time a font in use is replaced, the
 compiler keeps the old one's bytes until the page is reloaded. The pictures of templates in the gallery are made by the server, without the
 template's own fonts; no template has any.
+
+## D-531: The app's fonts load when a document uses them, and the compiler is packed smaller
+Decision:
+1. What the compiler reads from the app's 21 font files (names, styles, letters) is in the bundle (`infos.json`, 3 kB packed), so it can choose a font
+   without having the file. It asks for the file in the middle of a compile, and the worker then loads it while the compile waits
+   (`workers/appFonts.ts`). Libertinus Serif Regular and Bold, which nearly every document has, load along with the compiler. Once a page is
+   drawn, the six more that `_emph_`, `` `raw` `` and `$math$` need follow, so that typing these doesn't wait and works offline.
+2. When a font can't be loaded, the compiler takes another. That result is thrown away: the page shown stays, the preview says that it is
+   still loading and tries again, and a PDF fails with the font's name. To ask for a font again, the compiler has to be given all fonts anew, and it
+   never frees the ones it had, some 3 MB each time. So a retry first loads the missing font by itself. Without it, only a changed text is
+   compiled, as it may no longer need the font, and at most fifty times.
+3. The compiler is packed with brotli at its highest level: 7.2 MB instead of 8.1. That adds about a minute to a web build.
+Measured in Chromium with an empty cache, with a proxy that lets through 700 kB/s and adds 60 ms, before and after:
+
+| | before | after |
+|---|---|---|
+| first visit, all files | 14.2 MB, 5.2 of it fonts | 10.2 MB, 2.1 of it fonts |
+| page drawn, plain text | 21.8 s | 13.6 s |
+| page drawn, with math | 21.7 s | 15.1 s |
+| page drawn, Noto Sans | 21.7 s | 13.7 s |
+| page drawn, plain text, at 200 kB/s and 100 ms | 73 s | 44 s |
+| page drawn, plain text, no limit | 1.6 s | 1.3 to 1.7 s |
+
+The text to edit shows at the same time as before, and a later visit is no slower.
+Limits: offline, a document that starts to use a font this browser hasn't loaded keeps its old page until the connection is back: New Computer
+Modern as text, Noto Sans, math in bold text, and signs like ✓, which come from a math font.

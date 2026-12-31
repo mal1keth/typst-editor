@@ -97,8 +97,9 @@ impl Signals {
 /// On the first signal trigger the shutdown; a second one, or 8 s, exits at once.
 async fn watch_signals(shutdown: Shutdown, mut signals: Signals) {
     signals.next().await;
-    tracing::info!("Shutting down");
+    // Before the log line: with nobody left to read the output, logging can panic.
     shutdown.trigger();
+    tracing::info!("Shutting down");
     tokio::select! {
         _ = signals.next() => tracing::warn!("Second signal, exiting now"),
         _ = tokio::time::sleep(HARD_CAP) => tracing::warn!("Shutdown took too long, exiting"),

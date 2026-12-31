@@ -1,38 +1,27 @@
-import { createTypstCompiler, type TypstCompiler } from "@myriaddreamin/typst.ts";
-import { beforeAll, expect, it } from "vitest";
+import type { TypstCompiler } from "@myriaddreamin/typst.ts";
+import { beforeAll, expect, it, vi } from "vitest";
 import { readBytes } from "@/test/node";
-import { addAppFonts, fontList, setProjectFonts, usedProjectFonts } from "./projectFonts";
+import { fontList, setProjectFonts, usedProjectFonts } from "./projectFonts";
+import { compilePdf, compiler, pdfFonts } from "@/test/compiler";
 
 const font = (file: string) => readBytes(new URL(file, import.meta.url));
-const NOTO = "../../public/fonts/typst/NotoSans-Regular.ttf";
 const SERIF = "../assets/typst-fonts/LibertinusSerif-Regular.otf";
 const MONO = "../assets/typst-fonts/DejaVuSansMono.ttf";
+// An app with one font, so that its others can be a project's.
+vi.mock("./appFonts", async () => ({
+  forgetMissingFont() {},
+  appFonts: [{ info: (await import("../assets/typst-fonts/infos.json")).default["NotoSans-Regular.ttf"], blob: () => font("../../public/fonts/typst/NotoSans-Regular.ttf") }],
+}));
 
 let c: TypstCompiler;
 beforeAll(async () => {
-  c = createTypstCompiler();
-  await c.init({
-    getModule: () => readBytes(new URL("../../../../wasm/dist/typst-ts-web-compiler/pkg/typst_ts_web_compiler_bg.wasm", import.meta.url)),
-    getWrapper: () => import("@typst-editor/typst-ts-web-compiler"),
-    beforeBuild: [
-      Object.assign(async (_: unknown, ctx: { builder: Parameters<typeof addAppFonts>[0] }) => addAppFonts(ctx.builder, [font(NOTO)]), {
-        _preloadRemoteFontOptions: { assets: false },
-        _kind: "fontLoader",
-      }) as never,
-    ],
-  });
+  c = await compiler();
+  await set({});
 });
 
 const set = (files: Record<string, Uint8Array>, problems: string[] = []) => setProjectFonts(c, new Map(Object.entries(files)), problems);
 
-/** The fonts in the PDF of a word in `family`. */
-async function used(family: string) {
-  await c.reset();
-  c.addSource("/main.typ", `#set text(font: "${family}")\nword`);
-  const { result } = await c.compile({ mainFilePath: "/main.typ", format: 1, diagnostics: "full" });
-  const names = new TextDecoder("latin1").decode(result as Uint8Array).matchAll(/\/BaseFont\s*\/\w+\+([A-Za-z]+)/g);
-  return [...new Set([...names].map((m) => m[1]))];
-}
+const used = async (family: string) => pdfFonts(await compilePdf(c, `#set text(font: "${family}")\nword`));
 
 it("uses the project's fonts while it has them, and the app's own all the time", async () => {
   expect(await used("Libertinus Serif")).toEqual(["NotoSans"]);
