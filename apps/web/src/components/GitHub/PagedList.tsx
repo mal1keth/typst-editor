@@ -1,8 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Notice, NoticeButton } from "@/components/ui/Notice";
 
-/** What the server asks GitHub for at a time: a shorter page is the last. */
-const PAGE_SIZE = 100;
 /** The next page is loaded when less than this many pixels of the list are left below. */
 const NEAR_END = 200;
 
@@ -13,13 +11,15 @@ interface Props<T> {
   name: (item: T) => string;
   note?: (item: T) => ReactNode;
   onPick: (item: T) => void;
+  /** Keeps what is loaded and searched for while something else is shown. */
+  hidden?: boolean;
 }
 
 /**
  * A list GitHub gives out in pages, with a search. It loads pages until it is full, and more on scrolling. A search
  * that leaves the list short therefore goes through the pages that are left.
  */
-export function PagedList<T>({ what, load, name, note, onPick }: Props<T>) {
+export function PagedList<T>({ what, load, name, note, onPick, hidden }: Props<T>) {
   const [items, setItems] = useState<T[]>([]);
   /** The page to load next; null once all are here. */
   const [next, setNext] = useState<number | null>(1);
@@ -30,26 +30,32 @@ export function PagedList<T>({ what, load, name, note, onPick }: Props<T>) {
 
   const loadIfShort = async () => {
     const el = box.current;
-    if (!el || next === null || error || loading.current) return;
+    if (!el || hidden || next === null || error || loading.current) return;
     if (el.scrollHeight - el.scrollTop - el.clientHeight > NEAR_END) return;
     loading.current = true;
     try {
       const page = await load(next);
       // Something updated while the pages are read moves the others down, so one can come twice.
-      setItems((all) => [...new Map([...all, ...page].map((item) => [name(item), item])).values()]);
-      setNext(page.length < PAGE_SIZE ? null : next + 1);
+      const all = [...new Map([...items, ...page].map((item) => [name(item), item])).values()];
+      setItems(all);
+      // A short page need not be the last: GitHub can leave out what the account may not see.
+      setNext(all.length === items.length ? null : next + 1);
     } catch (e) {
       setError((e as Error).message);
     } finally {
       loading.current = false;
     }
   };
-  useEffect(() => void loadIfShort());
+  useEffect(() => {
+    void loadIfShort();
+    window.addEventListener("resize", loadIfShort);
+    return () => window.removeEventListener("resize", loadIfShort);
+  });
 
   const shown = items.filter((item) => name(item).toLowerCase().includes(search.toLowerCase()));
 
   return (
-    <>
+    <div className={hidden ? "hidden" : "contents"}>
       <input
         type="text"
         aria-label={`Search ${what}`}
@@ -80,6 +86,6 @@ export function PagedList<T>({ what, load, name, note, onPick }: Props<T>) {
           <p className="text-sm text-muted">No {what} found.</p>
         ) : null}
       </div>
-    </>
+    </div>
   );
 }
