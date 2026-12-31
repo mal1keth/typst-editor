@@ -19,7 +19,7 @@ export const LOAD_GROUPS = [
   { key: "boot", name: "App boot", phases: ["appBoot"] },
   { key: "project", name: "Project + file load, debounce", phases: ["projectAndFile", "toCompileStart"] },
   { key: "worker", name: "Worker boot + compiler WASM", phases: ["workerQueue", "compilerInit"] },
-  { key: "fonts", name: "Fonts", phases: ["fontsDefault", "fontsBundled"] },
+  { key: "fonts", name: "Fonts", phases: ["fontsDefault"] },
   { key: "files", name: "files-all + VFS", phases: ["filesFetch", "vfsAdd", "reset", "addSource"] },
   { key: "compile", name: "Compile (worker)", phases: ["compile"] },
   { key: "decode", name: "Transfer, renderer init, pages info", phases: ["transfer", "typingWait", "rendererInit", "pagesInfo"] },

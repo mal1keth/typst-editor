@@ -24,7 +24,8 @@ const precompressAssets = {
       if (buf.length <= 1024) continue;
       const br = zlib.brotliCompressSync(buf, {
         params: {
-          [zlib.constants.BROTLI_PARAM_QUALITY]: 9,
+          // 11 takes a minute for the compiler and saves a first visit 0.9 of its 8.1 MB.
+          [zlib.constants.BROTLI_PARAM_QUALITY]: name.endsWith(".wasm") ? 11 : 9,
           [zlib.constants.BROTLI_PARAM_SIZE_HINT]: buf.length,
         },
       });
