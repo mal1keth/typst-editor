@@ -995,10 +995,11 @@ impl Collab {
         let Ok(doc) = self.open(project_id, path, conn).await else { return };
         let _ = doc.tx.send(DocCmd::Detach { conn_id });
         let held = Some(Arc::downgrade(guard));
-        for done in [ask(&doc.tx, |reply| DocCmd::Flush { held, reply }), ask(&doc.tx, |reply| DocCmd::Shutdown { reply })] {
-            if let Some(done) = done {
-                let _ = done.await;
-            }
+        if let Some(saved) = ask(&doc.tx, |reply| DocCmd::Flush { held, reply }) {
+            let _ = saved.await;
+        }
+        if let Some(gone) = ask(&doc.tx, |reply| DocCmd::Shutdown { reply }) {
+            let _ = gone.await;
         }
     }
 }

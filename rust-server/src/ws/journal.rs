@@ -17,7 +17,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use yrs::updates::decoder::Decode;
-use yrs::{Doc, GetString, TextRef, Transact, Update};
+use yrs::{Doc, GetString, ReadTxn, TextRef, Transact, Update};
 
 use super::validate::Owners;
 use super::wire::{encode_frame, section, split_frame};

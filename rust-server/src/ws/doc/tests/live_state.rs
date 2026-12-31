@@ -60,6 +60,7 @@ async fn unsaved(w: &World, typed: &str) -> (Tx, Tab) {
     let tx = spawn_doc(w, 1, 60_000, 60_000, "");
     let a = open(&tx, 1, "u", 41).await;
     a.edit(&tx, 0, typed, 1);
+    live_text(&tx).await;
     (tx, a)
 }
 
