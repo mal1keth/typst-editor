@@ -64,7 +64,7 @@ it("names the files that can't be used, and uses the others", async () => {
   const unreadable = (path: string) => `${path} can't be read as a font. Typst takes TTF, OTF and TTC files.`;
   expect(fontList()).toEqual({
     families: ["DejaVu Sans Mono"],
-    problems: ["big.ttc is over 10 MB, so it is left out.", unreadable("cut.otf"), unreadable("endless.ttc"), unreadable("empty.ttf"), unreadable("web.woff")],
+    problems: ["big.ttc is over 10 MB, so it is left out.", unreadable("cut.otf"), unreadable("empty.ttf"), unreadable("endless.ttc"), unreadable("web.woff")],
   });
   expect(await used("DejaVu Sans Mono")).toEqual(["DejaVuSansMono"]);
 });
