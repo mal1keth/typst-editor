@@ -6,6 +6,8 @@ Licenses are in NOTICE: SIL OFL 1.1 (Libertinus), GUST Font License 1.0 (New Com
 
 To update, replace the files with the same names from a newer typst-assets tag, and replace the matching NOTICE sections.
 
+`infos.json` has what the compiler reads from each font file (names, styles, letters), so that most fonts load only when a document uses them (`src/workers/appFonts.ts`). A test compares it with the files; `vitest -u src/workers/appFonts.test.ts` in apps/web writes it anew.
+
 ## SHA-256
 
     0264914210ed51b3231ebc92ce529e9f2e166ba9eebf0cd4a579558690a27b64  LibertinusSerif-Bold.otf
