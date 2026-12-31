@@ -19,9 +19,8 @@ use super::github::{
 use crate::error::AppError;
 use crate::github::push_line_endings::{is_text_path, match_remote_line_endings, PushFile};
 use crate::github::staging::decode_blob_content;
-use crate::github::sync::{full_import, merge_pull, on_disk, plan_push, unpushed_before_pull};
+use crate::github::sync::{full_import, merge_pull, on_disk, plan_push, record_pull, unpushed_before_pull};
 use crate::github::{str_of, tree_blobs, GithubClient, GithubError};
-use crate::history::{record_edit, EditSource, FileChange, RecordEdit};
 use crate::http::json::{js_trim, opt_str};
 use crate::new_project::{check_project_limits, remove_new_project};
 use crate::state::AppState;
@@ -47,22 +46,6 @@ async fn settle_open_documents(state: &AppState, guard: &Arc<OwnedMutexGuard<()>
     } else {
         state.collab.rewrite_locked(guard, project_id, None).await;
     }
-}
-
-/// The history entry of a pull, if it changed any text; best effort.
-async fn record_pull(state: &AppState, project_id: &str, user_id: String, files: Vec<FileChange>, summary: String) {
-    if files.is_empty() {
-        return;
-    }
-    let edit = RecordEdit {
-        project_id: project_id.to_string(),
-        user_id: Some(user_id),
-        source: EditSource::GithubPull,
-        files,
-        summary: Some(summary),
-        new_group: false,
-    };
-    let _ = record_edit(&state.db, edit, None).await;
 }
 
 pub(super) async fn run_pull(
@@ -109,13 +92,11 @@ pub(super) async fn run_pull(
         // written; the reservation is held until the import has finished. A refusal writes nothing.
         let tree = gh.get_tree(&r.owner, repo, &sha, "true").await?;
         let reservation = check_pull_quota(&state, &project_id, &tree).await?;
-        let imported = full_import(&state, &gh, &r.owner, repo, &sha, &project_id).await;
+        let imported = full_import(&state, &gh, &r.owner, repo, &sha, &project_id, Some((&user_id, "Pulled"))).await;
         drop(reservation);
         settle_open_documents(&state, &guard, &project_id, imported.is_ok()).await;
-        let (file_count, changes) = imported?;
+        let file_count = imported?;
         state.thumbnails.notify_project_changed(&project_id);
-        let summary = format!("Pulled {file_count} changed files from GitHub");
-        record_pull(&state, &project_id, user_id, changes, summary).await;
         set_sync(&state, &project_id, &sha).await?;
         Ok(json!({ "ok": true, "commitSha": sha, "fileCount": file_count }))
     })
@@ -204,14 +185,16 @@ async fn auto_pull_inner(
             conflicts = m.conflicts;
             (m.file_count, m.changes)
         }),
-        None => full_import(state, gh, &r.owner, repo, &remote, project_id).await,
+        None => full_import(state, gh, &r.owner, repo, &remote, project_id, Some((user_id, "Auto-pulled")))
+            .await
+            .map(|n| (n, Vec::new())),
     };
     settle_open_documents(state, &guard, project_id, imported.is_ok()).await;
     drop(reservation);
     let (file_count, changes) = imported.map_err(am)?;
     state.thumbnails.notify_project_changed(project_id);
     let summary = format!("Auto-pulled {file_count} changed files from GitHub");
-    record_pull(state, project_id, user_id.to_string(), changes, summary).await;
+    record_pull(state, project_id, user_id, changes, Some(summary)).await;
     // D-415.2: all-or-nothing; the old sync stays while files diverge.
     if conflicts.is_empty() {
         set_sync(state, project_id, &remote).await.map_err(am)?;
@@ -476,11 +459,11 @@ pub(super) async fn run_import(state: AppState, user_id: String, token: String, 
             })
             .await?;
         // No history for the initial import: it is the baseline.
-        let imported = full_import(&state, &gh, &r.owner, repo, &sha, &project_id).await;
+        let imported = full_import(&state, &gh, &r.owner, repo, &sha, &project_id, None).await;
         if imported.is_err() {
             remove_new_project(&state, project_id.clone()).await;
         }
-        let (file_count, _) = imported?;
+        let file_count = imported?;
         drop(reservation);
         let sql = "UPDATE projects SET github_last_sync_sha = ?1 WHERE id = ?2";
         state.db.execute(sql, (sha, project_id.clone())).await?;
