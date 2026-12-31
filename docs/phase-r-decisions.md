@@ -2742,7 +2742,7 @@ with it. The base can move as well when a project that was never pulled is pushe
 ## D-523: Imports from GitHub run in the background
 Decision:
 1. `POST /api/github/import` checks what it did before (access, quota, project limit), then answers 202 with the project's id and fetches the files on
-   a task of its own. A running import is a row of `github_imports` (migration 6). `GET /api/github/imports` lists the account's; the documents page
+   a task of its own. A running import is a row of `github_imports` (migration 7). `GET /api/github/imports` lists the account's; the documents page
    shows them and asks every 1.5 s while one runs.
 2. The project does not exist until it is whole: its row, its file rows, its last sync and the removal of the import's row are one transaction,
    after the files are in place. So no route needs to know about unfinished projects, and nobody can type in one. The storage reservation is held until then.

@@ -25,7 +25,7 @@ pub const MIGRATIONS: &[Migration] = &[
     Migration { version: 3, name: "deleted_templates", up: deleted_templates },
     Migration { version: 4, name: "pdf_links", up: pdf_links },
     Migration { version: 5, name: "history_texts", up: history_texts },
-    Migration { version: 6, name: "github_imports", up: github_imports },
+    Migration { version: 7, name: "github_imports", up: github_imports },
 ];
 
 const VERSION_DDL: &str = "CREATE TABLE IF NOT EXISTS schema_version (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at TEXT NOT NULL DEFAULT (datetime('now')))";
