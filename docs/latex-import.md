@@ -61,6 +61,8 @@ Choices:
 - **A figure taller than the page gets smaller text, down to three quarters, or smaller pictures.** Typst never breaks a floating figure: it draws what doesn't fit over the rest. If that isn't enough, it breaks: where it is written when it is one column wide, on pages of its own when it is as wide as two. The template measures this, so it holds after an edit too. In two columns, a figure higher than 40% of a column doesn't float either, because Typst doesn't check whether it fits below a title or a wide figure. One as wide as the page that takes more than 85% of its height gets a page of its own, unless it has a footnote.
 - **`figure*` is as wide as the page**, with a caption or without. In a list or a box Typst can't do that, so the figure comes after the list or box.
 - **A formula wider than its column is made smaller**, and its number with it. TeX lets it run over the margin.
+- **A table that looks wider than its column gets smaller text**, `text(size: 0.85em, table(...))`, down to seven tenths, and less if it is higher than the page too. The width is a guess from the letters, so that nothing has to be measured at each compile. A cell that wraps anyway doesn't count: one that spans columns, or is over half as wide as the column. Columns with widths of their own (`p{8cm}`) keep them.
+- **A numbered formula in a heading loses its number**, and a reference to it names the section. The table of contents repeats the heading, and Typst stops at a label that is there twice.
 - **A list that is wide for its column is cut after its commas**: `$(a, b, c, d)$` becomes `$\(a,$ $b,$ $c,$ $d\)$`. Typst doesn't break a formula in brackets, and with one wider than the line it doesn't break the paragraph at all. Only a plain list with three commas or more is cut: not in a formula with a fraction, a matrix, a sum, a line break, code, or a bracket closed by another kind, as in `[0, n)`; not a list with brackets in it that hold something like `x_i^2`; and not in a table. The width is a guess from the letters; shorter lists stay as they are.
 - **`.tex` line breaks are kept** inside paragraphs. TeX comments are left out.
 
@@ -130,8 +132,8 @@ Left out on purpose, to keep the converter small. The first group stays in the o
 - `tikzpicture`, `picture` and other drawings; EPS images; a few commands that only one test paper used.
 - References to a line of a code listing.
 - Theorems with their own numbering scheme (`\thetheorem` set to letters) are numbered 1, 2, 3.
-- Tables and rows of boxes can be wider than the page.
-- A caption with no figure around it (`\captionof`) gets one made for it. In a list inside a box, a quotation or a minipage it doesn't, and loses its number. In a list item that has a `\label` and starts with a picture, the figure is empty and the picture stands beside it.
+- Rows of boxes can be wider than the page, and so can a table of many columns.
+- A caption with no figure around it (`\captionof`) gets one made for it. In a list inside a figure, in a footnote or in a table cell it doesn't, and loses its number.
 - A picture over 5 MB is not given to the browser's compiler. The compile stops with a message that names the pictures left out and the limit.
 - A picture file with the right header and damaged content stops the compile. Finding that out would need a decoder for each format.
 - The journal's look isn't copied: one template is used for all classes, with one or two columns as in the original.
