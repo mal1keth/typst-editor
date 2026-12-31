@@ -404,7 +404,7 @@ describe('cut file lists are refused (D-415.4, D-524)', () => {
       expect(refused.status).toBe(502);
       expect(refused.json<{ error: string }>().error).toContain('GitHub lists only part of this repository');
     }
-    expect(db.prepare("SELECT id FROM projects WHERE owner_id = ? AND name = 'e1'").all(O)).toEqual([]);
+    expect((await request(server, 'GET', '/api/github/imports', { cookie: oCookie })).json()).toEqual([]);
   });
 });
 

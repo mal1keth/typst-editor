@@ -1,6 +1,6 @@
 import { useEffect, useId, useMemo, useRef, useState, type ChangeEvent, type FormEvent, type ReactNode } from "react";
 import { Link } from "react-router";
-import { api, type LatexImport, type ProjectWithRole } from "@/lib/api";
+import { api, type GithubImport, type LatexImport, type ProjectWithRole } from "@/lib/api";
 import { formatServerDate, parseServerDate } from "@/lib/dates";
 import { useProjectStore } from "@/stores/projectStore";
 import { useAuthStore } from "@/stores/authStore";
@@ -21,6 +21,8 @@ interface Props {
 
 const DEFAULT_NAME = "Untitled document";
 const SKELETON_ROWS = 4;
+/** How often the page asks whether a running import is done. */
+const IMPORT_POLL_MS = 1500;
 
 /** A row of the project list, as the store holds it. */
 type ListedProject = ProjectWithRole;
@@ -96,6 +98,25 @@ function DocumentRow({ project, meta, badge, trailing }: RowProps) {
         {details && <span className="text-[13px] break-words text-subtle">{details}</span>}
       </Link>
       {trailing}
+    </li>
+  );
+}
+
+/** An import from GitHub that runs or failed. */
+function ImportRow({ item, onDismiss }: { item: GithubImport; onDismiss: () => void }) {
+  return (
+    <li role="status" className="flex items-center gap-2 pr-2 sm:pr-3">
+      <div className="flex min-w-0 flex-1 flex-col gap-0.5 py-3 pl-4">
+        <span className="font-medium break-words text-muted">{item.name}</span>
+        <span className={cx("text-[13px] break-words", item.error ? "text-danger" : "text-subtle")}>
+          {item.error ? `Import of ${item.repo} failed: ${item.error}` : `Importing from ${item.repo}…`}
+        </span>
+      </div>
+      {item.error && (
+        <Button variant="ghost" aria-label={`Dismiss the failed import of ${item.name}`} onClick={onDismiss}>
+          Dismiss
+        </Button>
+      )}
     </li>
   );
 }
@@ -193,6 +214,9 @@ export function ProjectList({ onOpenProject }: Props) {
   const [importing, setImporting] = useState<"zip" | "latex" | null>(null);
   /** A LaTeX import with something to tell before the document opens. */
   const [converted, setConverted] = useState<LatexImport | null>(null);
+  const [githubImports, setGithubImports] = useState<GithubImport[]>([]);
+  /** The import started here last: its document opens when it is done. */
+  const opensWhenDone = useRef<string | null>(null);
   const reportId = useId();
   const mounted = useRef(false);
   const zipInput = useRef<HTMLInputElement>(null);
@@ -210,6 +234,33 @@ export function ProjectList({ onOpenProject }: Props) {
       mounted.current = false;
     };
   }, [loadProjects]);
+
+  const canImport = !isGuest && !!user?.hasGithub;
+  useEffect(() => {
+    if (canImport) api.github.imports().then((now) => setGithubImports((all) => (all.length ? all : now)), () => {});
+  }, [canImport]);
+
+  // While an import runs, ask again. One that is gone from the list is done.
+  useEffect(() => {
+    const running = githubImports.filter((i) => !i.error);
+    if (running.length === 0) return;
+    let active = true;
+    const timer = setTimeout(async () => {
+      const now = await api.github.imports().catch(() => githubImports);
+      if (!active) return;
+      const done = running.filter((i) => !now.some((n) => n.id === i.id));
+      if (done.length > 0) await loadProjects();
+      if (!active) return;
+      setGithubImports([...now]);
+      const id = done.find((i) => i.id === opensWhenDone.current)?.id;
+      // It isn't there when the import failed and was dismissed in another tab.
+      if (id && useProjectStore.getState().ownedProjects.some((p) => p.id === id)) onOpenProject(id);
+    }, IMPORT_POLL_MS);
+    return () => {
+      active = false;
+      clearTimeout(timer);
+    };
+  }, [githubImports, loadProjects, onOpenProject]);
 
   // Show the "added to your account" notice once.
   useEffect(() => {
@@ -293,6 +344,16 @@ export function ProjectList({ onOpenProject }: Props) {
     }
   };
 
+  const handleDismissImport = async (id: string) => {
+    setRowError(null);
+    try {
+      await api.github.dismissImport(id);
+      setGithubImports((all) => all.filter((i) => i.id !== id));
+    } catch {
+      setRowError("Could not dismiss the failed import. Try again.");
+    }
+  };
+
   const toggleGallery = async (p: ListedProject) => {
     setSavingId(p.id);
     setRowError(null);
@@ -307,10 +368,10 @@ export function ProjectList({ onOpenProject }: Props) {
     }
   };
 
-  const hasDocuments = ownedRows.length > 0 || sharedRows.length > 0;
+  const hasOwn = ownedRows.length > 0 || githubImports.length > 0;
+  const hasDocuments = hasOwn || sharedRows.length > 0;
   const empty = loaded && !listError && !hasDocuments;
   const multipleSections = [ownedRows, sharedRows, templateRows].filter((l) => l.length > 0).length > 1;
-  const canImport = !isGuest && !!user?.hasGithub;
 
   const createForm = (
     <div className={empty ? "mt-10" : "mt-8"}>
@@ -467,8 +528,11 @@ export function ProjectList({ onOpenProject }: Props) {
                 )}
                 {empty && createForm}
 
-                {ownedRows.length > 0 && (
+                {hasOwn && (
                   <Section title={multipleSections ? "Your projects" : undefined}>
+                    {githubImports.map((i) => (
+                      <ImportRow key={i.id} item={i} onDismiss={() => void handleDismissImport(i.id)} />
+                    ))}
                     {ownedRows.map((p) => (
                       <DocumentRow
                         key={p.id}
@@ -534,10 +598,11 @@ export function ProjectList({ onOpenProject }: Props) {
       {showImport && canImport && (
         <ImportGitHubDialog
           onClose={() => setShowImport(false)}
-          onImported={(projectId) => {
+          onStarted={(started) => {
             setShowImport(false);
-            void loadProjects();
-            onOpenProject(projectId);
+            opensWhenDone.current = started.id;
+            // It takes the place of a failed import of the same repository, on the server as well.
+            setGithubImports((all) => [started, ...all.filter((i) => !i.error || i.repo !== started.repo)]);
           }}
         />
       )}
