@@ -2907,3 +2907,14 @@ After one minute, then after ten, through the same debounce as a change; a chang
 Before, a template whose first render hit `THUMBNAIL_TIMEOUT_MS` on a busy machine had no picture until its files changed or the server started again.
 Only a timeout is retried, as any other error would come again. Two tries, as a template that is simply too slow holds up the queue for the whole timeout each time.
 Not a setting. A restart forgets the pending retry; start-up schedules missing pictures itself, an outdated one waits for the next change.
+
+## D-562: The Typst that draws thumbnails gets 1 GB of memory
+Why: with `measure(body)` where `measure(it.body)` was meant, in a template's `show figure` rule, two figures are enough for Typst to grow without end.
+It takes a gigabyte in about a second, and the 20 s timeout came far too late: a run like it stopped the whole machine.
+1. `RLIMIT_AS` = 1 GB. The CLI is a static build that reserves little more than it uses. Smallest limit that still gave a picture: the templates
+   63 to 79 MB, the same with 64 threads 199, a 48-megapixel photo 231, 210,000 words with 300 formulas and tables 613.
+2. The log says "needed more than 1024 MB of memory". It is not tried again (D-554): it would come again.
+3. No core file (`RLIMIT_CORE` = 0): Typst aborts at the limit, and the file would land in the project's folder.
+4. Set with `prlimit` from the server once Typst runs, not between fork and exec, where little is allowed. Typst is far from the limit by then.
+`templates/check.sh` compiles every template within the same limit, and the slip, so a new Typst that needs more or aborts with other words is noticed.
+Limits: Linux only. Not a setting. The preview in the browser has no such limit.
