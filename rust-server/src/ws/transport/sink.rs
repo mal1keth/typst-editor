@@ -335,8 +335,6 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Sink<Outbound> for WsSocket<T> {
             Outbound::Msg(Message::Text(t)) if t.len() > max => Fragments::new(Bytes::from(t), max),
             Outbound::Msg(Message::Binary(b)) if b.len() > max => Fragments::binary(vec![b], max),
             Outbound::Sync(s) if s.len() > max => s.fragments(max),
-            Outbound::Sync(s) if s.len() > max => s.fragments(max),
-            Outbound::Sync(s) => return this.start(TsMessage::Text(s.joined().into())),
             Outbound::Sync(s) => return this.start(TsMessage::Binary(s.joined())),
             Outbound::Msg(m) => return this.start(into_tungstenite(m)),
         };
