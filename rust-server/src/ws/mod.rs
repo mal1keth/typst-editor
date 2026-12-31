@@ -997,7 +997,6 @@ impl Collab {
             seq_key: String::new(),
             owner_sid: String::new(),
             revoke: Default::default(),
-            wire: wire::Wire::V3,
             resume: None,
         };
         let conn_id = conn.id;
@@ -1186,7 +1185,6 @@ mod tests {
             seq_key: identity.to_owned(),
             owner_sid: identity.to_owned(),
             revoke: tokio_util::sync::CancellationToken::new(),
-            wire: crate::ws::wire::Wire::V2,
             resume: None,
         }
     }
@@ -1505,13 +1503,13 @@ mod tests {
     }
 
     /// A frame inserting `text` from a fresh client.
-    fn insert_frame(text: &str) -> String {
+    fn insert_frame(text: &str) -> Vec<u8> {
         use yrs::{ReadTxn, Text, Transact};
         let d = yrs::Doc::with_client_id(7);
         let t = d.get_or_insert_text(scan::TEXT_KEY);
         t.insert(&mut d.transact_mut(), 0, text);
         let u = d.transact().encode_state_as_update_v1(&yrs::StateVector::default());
-        format!(r#"{{"type":"update","data":{}}}"#, protocol::bytes_json(&u))
+        wire::testing::update_frame(&u, 1, None, None)
     }
 
     /// D-121.3 (c): an unedited missing-path document unloads as soon as its last socket leaves
@@ -1532,7 +1530,7 @@ mod tests {
         assert!(!charged("new.typ"));
 
         let e = c.collab.open(PROJECT, "edited.typ", conn_n("user:owner", Permission::Write, 3)).await.unwrap();
-        e.tx.send(DocCmd::Frame { conn_id: 3, text: insert_frame("hi"), permit: Default::default() }).unwrap();
+        e.tx.send(DocCmd::BinaryFrame { conn_id: 3, bytes: insert_frame("hi"), permit: Default::default() }).unwrap();
         assert_eq!(c.collab.live_text(PROJECT, "edited.typ").await.as_deref(), Some("hi"));
         detach(e, 3);
         tokio::time::sleep(Duration::from_millis(300)).await;
@@ -1552,7 +1550,7 @@ mod tests {
     async fn an_actor_evicts_only_when_idle_and_clean() {
         let c = world(true).await;
         let e = c.collab.open(PROJECT, "edited.typ", conn_n("user:owner", Permission::Write, 1)).await.unwrap();
-        e.tx.send(DocCmd::Frame { conn_id: 1, text: insert_frame("hi"), permit: Default::default() }).unwrap();
+        e.tx.send(DocCmd::BinaryFrame { conn_id: 1, bytes: insert_frame("hi"), permit: Default::default() }).unwrap();
         assert_eq!(c.collab.live_text(PROJECT, "edited.typ").await.as_deref(), Some("hi"));
         detach(e, 1);
         assert!(!evict(&c, "edited.typ").await, "unsaved changes");

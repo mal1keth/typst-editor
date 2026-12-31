@@ -34,11 +34,8 @@ async fn back(tab: &mut Tab, tx: &Tx, user: &str, seq: u32) {
 /// Every update that came for the tab so far.
 async fn take(tab: &mut Tab) {
     while let Some(o) = tab.quiet(150).await {
-        if let Out::Text(t) = o {
-            let v: Value = serde_json::from_str(&t).unwrap();
-            if v["type"] == "update" {
-                apply(&tab.d, &v);
-            }
+        if let Out::Binary(b) = o {
+            apply(&tab.d, &shown(&b));
         }
     }
 }

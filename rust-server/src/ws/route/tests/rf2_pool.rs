@@ -20,7 +20,7 @@ async fn rf2_flush_all_with_a_real_pool() {
     next_json(&mut b, "sync").await.unwrap();
     let (d, t) = ydoc(&sync, 61);
     t.insert(&mut d.transact_mut(), 5, " world");
-    a.send(&upd(&d, 1));
+    a.send_raw(Ok(upd(&d, 1)));
     // The relay shows the actor applied it (through the pool); the 60 s debounce leaves it dirty.
     next_json(&mut b, "update").await.unwrap();
     assert_eq!(w.disk().as_deref(), Some("hello"));

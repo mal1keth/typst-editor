@@ -58,7 +58,7 @@ async fn busy_then_empty_flood(user: &str) {
     let big: axum::extract::ws::Utf8Bytes = ignored_8mib().into();
     let mut socks = Vec::new();
     for k in 0..4 {
-        let mut c = r.open_as("main.typ", &format!("v=2&session=busy{user}{k}AAAA"), Some(user)).await;
+        let mut c = r.open_as("main.typ", &format!("v=3&session=busy{user}{k}AAAA"), Some(user)).await;
         next_json(&mut c, "sync").await.unwrap();
         socks.push(c);
     }

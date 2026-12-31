@@ -491,69 +491,23 @@ pub fn js_number(n: f64) -> String {
 mod tests {
     use super::*;
 
-    fn update(data: &[u8], base: Option<&[u8]>, seq: Option<f64>, ref_: Option<&str>, bad_bytes: bool) -> ClientFrame {
-        let (data, base, ref_) = (data.to_vec(), base.map(<[u8]>::to_vec), ref_.map(str::to_owned));
-        ClientFrame::Update { data, base, seq, ref_, bad_bytes }
-    }
-
     #[test]
-    fn frame_type_table() {
-        assert_eq!(frame_type(r#"{"type":"update"}"#).as_deref(), Some("update"));
-        assert_eq!(frame_type(r#"{"type":"x","type":"update"}"#).as_deref(), Some("update"));
-        assert_eq!(frame_type(r#"{"type":"update","type":"y"}"#).as_deref(), Some("y"));
-        assert_eq!(frame_type(r#" {"type":"awareness","a":[1]} "#).as_deref(), Some("awareness"));
-        assert_eq!(frame_type(r#"{"type":5}"#), None);
-        assert_eq!(frame_type(r#"{"a":1}"#), None);
-        assert_eq!(frame_type("[1]"), None);
-        assert_eq!(frame_type("nope"), None);
-        assert_eq!(frame_type("\u{FEFF}{\"type\":\"update\"}"), None);
-    }
-
-    #[test]
-    fn update_frames() {
+    fn frames_by_type() {
         let p = |t: &str| parse_client_frame(t, usize::MAX);
-        assert_eq!(p(r#"{"type":"update","data":[1,2,255]}"#), update(&[1, 2, 255], None, None, None, false));
-        assert_eq!(
-            p(r#" {"seq":7,"ref":"h","base":[0],"data":[],"type":"update"} "#),
-            update(&[], Some(&[0]), Some(7.0), Some("h"), false)
-        );
-        // seq only as a number, ref only as a string.
-        assert_eq!(p(r#"{"type":"update","data":[],"seq":"7","ref":5}"#), update(&[], None, None, None, false));
-        assert_eq!(p(r#"{"type":"update","data":[],"seq":1.5e3}"#), update(&[], None, Some(1500.0), None, false));
-        // Duplicate keys: the last wins.
-        assert_eq!(p(r#"{"type":"x","data":5,"type":"update","data":[3]}"#), update(&[3], None, None, None, false));
-        // Non-number elements (PROPOSED D-056), in data or base.
-        assert_eq!(p(r#"{"type":"update","data":[1,"2",null,[3],{}]}"#), update(&[1, 0, 0, 0, 0], None, None, None, true));
-        assert_eq!(p(r#"{"type":"update","data":[1],"base":[true]}"#), update(&[1], Some(&[0]), None, None, true));
-        // A lone surrogate escape, which JSON.parse accepts.
-        assert_eq!(p(r#"{"type":"update","data":[],"ref":"\ud800"}"#), update(&[], None, None, Some("\u{FFFD}"), false));
-    }
-
-    #[test]
-    fn ignored_frames() {
+        // An update as text is refused whatever it holds (D-211). The last of duplicate keys wins.
         for text in [
-            "", "nope", "null", "5", r#""update""#, "[1]", "\u{FEFF}{\"type\":\"update\",\"data\":[]}",
-            r#"{"type":"update"}"#, r#"{"type":"update","data":{"0":1}}"#, r#"{"type":"update","data":"ab"}"#,
-            r#"{"type":"update","data":[],"base":null}"#, r#"{"type":"update","data":[],"base":5}"#,
-            r#"{"type":"Update","data":[]}"#, r#"{"type":"sync","data":[]}"#, r#"{"data":[]}"#,
-            r#"{"type":"update","data":[]} x"#, r#"{"type":"update","data":[1,]}"#, r#"{"type":["update"],"data":[]}"#,
+            r#"{"type":"update"}"#, r#" {"seq":7,"data":[1,"x"],"type":"update"} "#, r#"{"type":"x","type":"update"}"#,
+            r#"{"type":"update","ref":"\ud800"}"#,
         ] {
-            assert_eq!(parse_client_frame(text, usize::MAX), ClientFrame::Ignore, "{text}");
+            assert_eq!(p(text), ClientFrame::Update, "{text}");
         }
-    }
-
-    #[test]
-    fn to_uint8_table() {
-        // new Uint8Array([n])[0], from Node.
-        for (n, b) in [
-            (0.0, 0), (1.0, 1), (255.0, 255), (256.0, 0), (257.0, 1), (-1.0, 255), (-255.0, 1), (-256.0, 0),
-            (-257.0, 255), (1.9, 1), (-1.9, 255), (255.99, 255), (4294967297.0, 1), (1e20, 0), (-1e20, 0),
-            (9007199254740994.0, 2), (1e308, 0), (f64::NAN, 0), (f64::INFINITY, 0), (f64::NEG_INFINITY, 0), (-0.0, 0),
+        for text in [
+            "", "nope", "null", "5", r#""update""#, "[1]", "\u{FEFF}{\"type\":\"update\"}", r#"{"type":"Update"}"#,
+            r#"{"type":"update","type":"y"}"#, r#"{"type":"sync","data":[]}"#, r#"{"data":[]}"#, r#"{"type":5}"#,
+            r#"{"type":"update"} x"#, r#"{"type":"update","data":[1,]}"#, r#"{"type":["update"]}"#,
         ] {
-            assert_eq!(to_uint8(n), b, "{n}");
+            assert_eq!(p(text), ClientFrame::Ignore, "{text}");
         }
-        let f = parse_client_frame(r#"{"type":"update","data":[256,-1,1.9,-1.9,1e20,4294967297,100000000000000000000000]}"#, usize::MAX);
-        assert_eq!(f, update(&[0, 255, 1, 255, 0, 1, 0], None, None, None, false));
     }
 
     #[test]
@@ -580,49 +534,6 @@ mod tests {
     const S: &str = "a\"b\\c\n\u{1}\u{1f}\u{7f} é 😀 \u{2028}\t\u{8}\u{c}\r/";
     const S_JSON: &str = "\"a\\\"b\\\\c\\n\\u0001\\u001f\u{7f} é 😀 \u{2028}\\t\\b\\f\\r/\"";
 
-    /// R6-S (D-121.4): the split sync (head, then the shared `data`, then the tail) is the same JSON
-    /// value as the whole message, for readers and writers, with and without savedSeq etc.
-    #[test]
-    fn the_split_sync_is_the_same_json_value_as_the_whole_message() {
-        let data = bytes_json(&[0, 1, 127, 128, 255]);
-        type Case<'a> = (&'a str, Option<&'a str>, Option<f64>, bool, bool);
-        let cases: [Case; 5] = [
-            ("L", None, None, false, false),
-            (S, Some("abc"), Some(1.5), true, true),
-            ("lin", Some(S), Some(42.0), false, false),
-            ("lin", None, Some(1e21), false, true),
-            ("lin", Some("h"), None, true, false),
-        ];
-        for (lineage, hash, seq, missing, read_only) in cases {
-            let whole: serde_json::Value =
-                serde_json::from_str(&sync_msg(&data, lineage, hash, seq, missing, read_only)).unwrap();
-            let head = sync_head(lineage, hash, seq, missing, read_only, false, &[]);
-            assert!(head.ends_with(r#""data":"#), "{head}");
-            let joined = format!("{head}{data}{SYNC_TAIL}");
-            let split: serde_json::Value = serde_json::from_str(&joined).unwrap();
-            assert_eq!(split, whole, "{joined}");
-            assert_eq!(joined.len(), sync_msg(&data, lineage, hash, seq, missing, read_only).len());
-        }
-    }
-
-    #[test]
-    fn sync_head_pins_the_recovery_field() {
-        assert_eq!(sync_head("L", None, None, false, false, false, &[]), r#"{"type":"sync","lineage":"L","data":"#);
-        assert_eq!(
-            sync_head("L", Some("h"), Some(2.0), false, false, false, &[1700000000123, 5]),
-            r#"{"type":"sync","lineage":"L","diskHash":"h","savedSeq":2,"recovery":[1700000000123,5],"data":"#
-        );
-        assert_eq!(
-            sync_head("L", Some("h"), Some(2.0), false, false, true, &[5]),
-            r#"{"type":"sync","lineage":"L","diskHash":"h","savedSeq":2,"ackApplied":true,"recovery":[5],"data":"#
-        );
-        assert_eq!(
-            sync_head("L", None, None, false, true, true, &[]),
-            r#"{"type":"sync","lineage":"L","readOnly":true,"ackApplied":true,"data":"#
-        );
-        assert_eq!(applied_msg(3.0), r#"{"type":"applied","seq":3}"#);
-    }
-
     #[test]
     fn recovery_frames_parse() {
         let p = |t: &str| parse_client_frame(t, usize::MAX);
@@ -640,14 +551,6 @@ mod tests {
     #[test]
     fn builders_match_json_stringify() {
         // Expected strings printed by Node's JSON.stringify for the same values.
-        assert_eq!(
-            sync_msg(&bytes_json(&[0, 1, 255]), S, Some("abc"), Some(1.5), true, true),
-            format!(r#"{{"type":"sync","data":[0,1,255],"lineage":{S_JSON},"diskHash":"abc","savedSeq":1.5,"missing":true,"readOnly":true}}"#)
-        );
-        assert_eq!(sync_msg("[]", "L", None, None, false, false), r#"{"type":"sync","data":[],"lineage":"L"}"#);
-        assert_eq!(update_msg(&[0, 1, 127, 128, 255]), r#"{"type":"update","data":[0,1,127,128,255]}"#);
-        assert_eq!(restore_update_msg(&[0, 255], true), r#"{"type":"update","data":[0,255],"restore":true,"replaced":true}"#);
-        assert_eq!(restore_update_msg(&[], false), r#"{"type":"update","data":[],"restore":true,"replaced":false}"#);
         assert_eq!(saved_msg("L", Some(S), Some(1e21)), format!(r#"{{"type":"saved","lineage":"L","diskHash":{S_JSON},"seq":1e+21}}"#));
         assert_eq!(saved_msg("L", None, None), r#"{"type":"saved","lineage":"L"}"#);
         assert_eq!(restored_msg(true), r#"{"type":"restored","replaced":true}"#);
@@ -663,7 +566,7 @@ mod tests {
             )
         );
         assert_eq!(presence_msg(&[]), r#"{"type":"presence","users":[]}"#);
-        assert_eq!(bytes_json(&[]), "[]");
+        assert_eq!(applied_msg(3.0), r#"{"type":"applied","seq":3}"#);
     }
 
     #[test]
@@ -688,17 +591,11 @@ mod tests {
         assert!(matches!(parse_client_frame(text, n), ClientFrame::Awareness(_)));
         assert_eq!(parse_client_frame(text, n - 1), ClientFrame::AwarenessTooBig { len: n });
         // Only an awareness frame is judged by it, and a malformed one is still ignored.
-        assert_eq!(parse_client_frame(r#"{"type":"update","data":[]}"#, 1), update(&[], None, None, None, false));
+        assert_eq!(parse_client_frame(r#"{"type":"update","data":[]}"#, 1), ClientFrame::Update);
         assert_eq!(parse_client_frame(r#"{"type":"x","a":"bbbbbbbbbbbb"}"#, 1), ClientFrame::Ignore);
         assert_eq!(parse_client_frame(r#"{"type":"awareness","a":"#, 1), ClientFrame::Ignore);
         // A lone surrogate in a too-big awareness frame is judged the same.
         let sur = r#"{"type":"awareness","a":"\ud800"}"#;
         assert_eq!(parse_client_frame(sur, 4), ClientFrame::AwarenessTooBig { len: sur.len() });
-    }
-
-    #[test]
-    fn lone_surrogate_update_equals_the_old_result() {
-        let f = parse_client_frame(r#"{"type":"update","data":[1],"seq":2,"ref":"a\ud800b\udc00\ud83d\ude00"}"#, 64);
-        assert_eq!(f, update(&[1], None, Some(2.0), Some("a\u{FFFD}b\u{FFFD}\u{1F600}"), false));
     }
 }

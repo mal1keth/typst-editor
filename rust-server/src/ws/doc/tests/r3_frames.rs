@@ -9,12 +9,13 @@ use tokio::sync::watch;
 use tokio_util::sync::PollSender;
 
 use super::*;
-use crate::config::V2Charge;
 use crate::ws::budget::FrameParts;
 use crate::ws::doc::frames::LAST_PARTS;
 
-/// The review's 39-byte no-op frame: Verdict::Nothing, with a seq (C7 acks it).
-const NOOP: &str = r#"{"type":"update","data":[0,0],"seq":1}"#;
+/// A no-op frame: Verdict::Nothing, with a seq (C7 acks it).
+fn noop(seq: u32) -> Vec<u8> {
+    frame(&[0, 0], Some(seq), None, None)
+}
 
 /// A socket attached to the actor whose outbound queue is drained by the real writer into a
 /// channel of one message; `wire` is what the writer wrote.
@@ -48,8 +49,8 @@ async fn attach_wired(tx: &Tx, id: u64, user: &str, prefill: bool) -> Wired {
 }
 
 impl Wired {
-    fn send(&self, tx: &Tx, text: &str) {
-        tx.send(DocCmd::Frame { conn_id: self.id, text: text.to_owned(), permit: Default::default() }).unwrap();
+    fn send(&self, tx: &Tx, bytes: Vec<u8>) {
+        tx.send(DocCmd::BinaryFrame { conn_id: self.id, bytes, permit: Default::default() }).unwrap();
     }
 
     /// Everything the writer writes until it has been quiet for `ms`.
@@ -80,7 +81,7 @@ fn parts_of(gen: u64) -> Vec<FrameParts> {
 }
 
 /// X1 (review round 3, REPRO `review_ack_flood_writer` adopted): a writer that never reads loops
-/// the 39-byte no-op frame. Its queued bytes stay bounded: at most one `saved` ack waits behind
+/// the no-op frame. Its queued bytes stay bounded: at most one `saved` ack waits behind
 /// the write that blocks, whatever the number of frames.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn r3_x1_ack_flood_of_a_writer_that_never_reads_stays_bounded() {
@@ -89,7 +90,7 @@ async fn r3_x1_ack_flood_of_a_writer_that_never_reads_stays_bounded() {
     let mut c = attach_wired(&tx, 1, "u", true).await;
     for _ in 0..20 {
         for _ in 0..1_000 {
-            c.send(&tx, NOOP);
+            c.send(&tx, noop(1));
         }
         // A barrier: the actor has handled every frame sent so far.
         live_text(&tx).await;
@@ -117,8 +118,8 @@ async fn r3_x1_two_queued_acks_coalesce_to_the_latest_seq() {
     let tx = spawn_doc(&w, 94_002, 60_000, 60_000, "");
     // The writer blocks on the sync: the acks queue behind it.
     let mut c = attach_wired(&tx, 1, "u", true).await;
-    c.send(&tx, r#"{"type":"update","data":[0,0],"seq":1}"#);
-    c.send(&tx, r#"{"type":"update","data":[0,0],"seq":2}"#);
+    c.send(&tx, noop(1));
+    c.send(&tx, noop(2));
     live_text(&tx).await;
     tokio::time::sleep(Duration::from_millis(100)).await;
     let msgs = c.drain(300).await;
@@ -138,12 +139,12 @@ async fn r3_x1_a_replaced_ack_never_overtakes_what_was_queued_before_it() {
     let tx = spawn_doc(&w, 94_009, 50, 60_000, "");
     let mut c = attach_wired(&tx, 1, "u", true).await;
     let mut b = open(&tx, 2, "v", 12).await;
-    c.send(&tx, r#"{"type":"update","data":[0,0],"seq":1}"#);
+    c.send(&tx, noop(1));
     live_text(&tx).await;
     // Another tab's edit is relayed to `c`, and saved (with `c`'s seq 1).
     b.edit(&tx, 0, "B", 1);
     b.next_of("saved").await.unwrap();
-    c.send(&tx, r#"{"type":"update","data":[0,0],"seq":2}"#);
+    c.send(&tx, noop(2));
     live_text(&tx).await;
     tokio::time::sleep(Duration::from_millis(100)).await;
     let kinds: Vec<(String, Option<u64>)> = c
@@ -152,8 +153,10 @@ async fn r3_x1_a_replaced_ack_never_overtakes_what_was_queued_before_it() {
         .iter()
         .filter_map(|m| match m {
             Message::Text(t) => serde_json::from_str::<Value>(t.as_str()).ok(),
+            Message::Binary(b) => Some(shown(b)),
             _ => None,
         })
+        .filter(|v| v["type"] != "peers")
         .map(|v| (v["type"].as_str().unwrap().to_owned(), v["seq"].as_u64()))
         .collect();
     let want: Vec<(String, Option<u64>)> = vec![
@@ -175,7 +178,7 @@ async fn r3_x1_a_reading_writer_sees_every_ack_in_order() {
     let mut c = attach_wired(&tx, 1, "u", false).await;
     let mut seqs = Vec::new();
     for n in 1..=5 {
-        c.send(&tx, &format!(r#"{{"type":"update","data":[0,0],"seq":{n}}}"#));
+        c.send(&tx, noop(n));
         live_text(&tx).await;
         seqs.extend(saved(&c.drain(100).await).iter().map(|v| v["seq"].as_u64().unwrap()));
     }
@@ -195,7 +198,7 @@ async fn r3_x1_ack_to_a_full_socket_closes_it_1013() {
     assert_eq!(attach_reply(&tx, conn).await, AttachReply::Attached);
     // The sync was never written: its bytes stay queued. Make sure they pass the limit.
     queued.fetch_add(10_000, Ordering::SeqCst);
-    tx.send(DocCmd::Frame { conn_id: 1, text: NOOP.to_owned(), permit: Default::default() }).unwrap();
+    tx.send(DocCmd::BinaryFrame { conn_id: 1, bytes: noop(1), permit: Default::default() }).unwrap();
     live_text(&tx).await;
     let last = drain(&mut rx).pop();
     assert!(
@@ -214,21 +217,19 @@ async fn r3_nothing_frames_get_the_floor_charge() {
     let mut a = attach(&tx, 1, Some("u"), Permission::Write).await;
     a.next_of("sync").await.unwrap();
     for _ in 0..200 {
-        send(&tx, &a, r#"{"type":"update","data":[0,0]}"#.to_owned());
+        send(&tx, &a, noop(1));
     }
     live_text(&tx).await;
     let parts = parts_of(GEN);
     assert_eq!(parts.len(), 200);
     for p in &parts {
-        for mode in [V2Charge::Reduced, V2Charge::Full] {
-            assert!(p.session_ms(mode) >= 0.02, "{mode:?}: {p:?}");
-        }
+        assert!(p.own_ms() >= 0.02, "{p:?}");
         assert!(p.full_ms() >= 0.02, "{p:?}");
     }
     shutdown(&tx).await;
 }
 
-/// D-108.1: a frame refused Invalid is charged its full scan (and parse), under `reduced` too.
+/// D-108.1: a frame refused Invalid is charged its full scan (and parse).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn r3_invalid_frames_are_charged_their_scan() {
     const GEN: u64 = 94_006;
@@ -240,12 +241,11 @@ async fn r3_invalid_frames_are_charged_their_scan() {
     assert_eq!(a.next_of("never").await, Err((1008, proto::MALFORMED.to_owned())));
     until(|| !parts_of(GEN).is_empty()).await;
     let p = parts_of(GEN)[0];
-    let own = p.parse_ms + p.scan_ms + p.rest_ms;
-    assert!(p.session_ms(V2Charge::Reduced) >= own - 1e-9, "{p:?}");
+    assert!(p.scan_ms > 0.0, "{p:?}");
     shutdown(&tx).await;
 }
 
-/// D-108.1: a frame refused TooCostly is charged its full scan (and parse), under `reduced` too.
+/// D-108.1: a frame refused TooCostly is charged its full scan (and parse).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn r3_too_costly_frames_are_charged_their_scan() {
     const GEN: u64 = 94_007;
@@ -261,8 +261,6 @@ async fn r3_too_costly_frames_are_charged_their_scan() {
     assert!(a.next_of("never").await.is_err());
     until(|| !parts_of(GEN).is_empty()).await;
     let p = parts_of(GEN)[0];
-    let own = p.parse_ms + p.scan_ms + p.rest_ms;
-    assert!(p.session_ms(V2Charge::Reduced) >= own - 1e-9, "{p:?}");
     assert!(p.scan_ms > 0.0, "{p:?}");
     shutdown(&tx).await;
 }
@@ -282,14 +280,14 @@ async fn r3_x1_ack_flood_1m_frames_rss_release() {
     let tx = spawn_doc(&w, 94_008, 60_000, 60_000, "session_capacity_ms=1e9,identity_capacity_ms=1e9");
     let c = attach_wired(&tx, 1, "u", true).await;
     for _ in 0..10 {
-        c.send(&tx, NOOP);
+        c.send(&tx, noop(1));
     }
     live_text(&tx).await;
     let before = rss_kb();
     let mut peak = before;
     for _ in 0..100 {
         for _ in 0..10_000 {
-            c.send(&tx, NOOP);
+            c.send(&tx, noop(1));
         }
         live_text(&tx).await;
         peak = peak.max(rss_kb());

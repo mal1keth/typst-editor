@@ -43,7 +43,7 @@ async fn rf2_revoke_during_open_closes_the_socket() {
     let l = log.clone();
     let collab = Collab::with_spawner(collab_deps(&state), Arc::new(move |s: ActorSpawn| slow_actor(s, l.clone())));
     let path = format!("/ws/yjs/{PROJECT}/main.typ");
-    let d = decide(&state, &path, "v=2&shareToken=wl&session=anonAAAA1", None).await;
+    let d = decide(&state, &path, "v=3&shareToken=wl&session=anonAAAA1", None).await;
     assert_eq!(d.as_ref().ok().and_then(|a| a.auth.link_id.clone()).as_deref(), Some("l2"));
     let mut c = start(&collab, d);
     tokio::time::sleep(Duration::from_millis(200)).await;

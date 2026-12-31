@@ -33,21 +33,20 @@ async fn rf2_ignored_frames_charged_at_least_20us() {
     let mut a = attach(&tx, 1, Some("u"), Permission::Write).await;
     a.next_of("sync").await.unwrap();
     for _ in 0..200 {
-        send(&tx, &a, String::new());
+        send_text(&tx, &a, String::new());
     }
     assert_eq!(a.next_of("never").await, Err((CLOSE_TRY_AGAIN, proto::SLOW_DOWN.to_owned())));
     shutdown(&tx).await;
 }
 
-/// N10: a frame closed for a non-number element is charged its parse.
+/// N10: an update sent as text, which closes its sender (D-211), is charged its parse.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn rf2_bad_bytes_frame_is_charged() {
+async fn rf2_a_refused_text_update_is_charged() {
     let w = world();
     let tx = spawn_doc(&w, 1, 60_000, 60_000, "session_capacity_ms=1,session_refill_ms=0");
     let mut a = attach_as(&tx, 1, "user:u", "u:badbytesAAA1", Permission::Write).await;
     a.next_of("sync").await.unwrap();
-    let s = format!(r#"{{"type":"update","data":[{}"x"]}}"#, "1,".repeat(1_000_000));
-    send(&tx, &a, s);
+    send_text(&tx, &a, format!(r#"{{"type":"update","data":[{}1]}}"#, "1,".repeat(1_000_000)));
     assert_eq!(a.next_of("never").await, Err((proto::CLOSE_POLICY, proto::MALFORMED.to_owned())));
     // The same session's next socket is in debt: its valid edit is refused.
     let mut b = attach_as(&tx, 2, "user:u", "u:badbytesAAA1", Permission::Write).await;
@@ -85,7 +84,7 @@ async fn rf2_panic_drops_the_pool_mirror() {
     let sv = a.d.transact().state_vector();
     a.t.insert(&mut a.d.transact_mut(), 0, "Y");
     let delta: Arc<[u8]> = Arc::from(a.d.transact().encode_diff_v1(&sv));
-    send(&tx, &a, crate::ws::doc::PANIC_FRAME.to_owned());
+    send_text(&tx, &a, crate::ws::doc::PANIC_FRAME);
     until(|| tx.is_closed() && released(&w, GEN)).await;
     assert_eq!(pool.apply(GEN, None, delta).await, ApplyOutcome::Missing { charge_to: None });
     pool.shutdown().await;

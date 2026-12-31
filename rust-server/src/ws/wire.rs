@@ -183,6 +183,31 @@ pub fn relay_frame(update: &[u8], restore: Option<bool>) -> Vec<u8> {
 }
 
 #[cfg(test)]
+pub(crate) mod testing {
+    use serde_json::Value;
+
+    /// An update as a tab sends it.
+    pub(crate) fn update_frame(update: &[u8], seq: u32, base: Option<&[u8]>, ref_: Option<&str>) -> Vec<u8> {
+        let mut header = serde_json::json!({ "seq": seq });
+        if let Some(r) = ref_ {
+            header["ref"] = r.into();
+        }
+        let header = header.to_string();
+        let sections: Vec<&[u8]> = [header.as_bytes(), update].into_iter().chain(base).collect();
+        super::encode_frame(super::TAG_UPDATE, &sections)
+    }
+
+    /// What the server sent, as JSON: the header's fields, `type` ("sync" or "update") and the update as `data`.
+    pub(crate) fn shown(frame: &[u8]) -> Value {
+        let (tag, sections) = super::split_frame(frame, 3).unwrap();
+        let mut v: Value = serde_json::from_slice(sections[0]).unwrap();
+        v["type"] = if tag == super::TAG_SYNC { "sync" } else { "update" }.into();
+        v["data"] = sections[1].into();
+        v
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

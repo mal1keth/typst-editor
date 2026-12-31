@@ -11,7 +11,7 @@ fn relay_clients(v: &Value) -> Vec<u64> {
 }
 
 /// Insert "x" at the end of `d` and return the whole-state frame.
-fn typed(d: &Doc, t: &TextRef, ch: &str) -> String {
+fn typed(d: &Doc, t: &TextRef, ch: &str) -> Vec<u8> {
     let n = t.get_string(&d.transact()).len() as u32;
     t.insert(&mut d.transact_mut(), n, ch);
     frame(&whole(d), None, None, None)
@@ -26,7 +26,7 @@ async fn run_ab(limits: &str) -> Vec<u64> {
     let b = open(&tx, 2, "v", 200).await;
     let mut o = attach(&tx, 3, Some("o"), Permission::Read).await;
     o.next_of("sync").await.unwrap();
-    send(&tx, &a, SLEEP_FRAME.into());
+    send_text(&tx, &a, SLEEP_FRAME);
     for _ in 0..20 {
         let f = typed(&a.d, &a.t, "a");
         send(&tx, &a, f);
@@ -62,7 +62,7 @@ async fn a_detach_runs_that_sockets_queued_frames_first() {
     let a = open(&tx, 1, "u", 100).await;
     let mut o = attach(&tx, 3, Some("o"), Permission::Read).await;
     o.next_of("sync").await.unwrap();
-    send(&tx, &a, SLEEP_FRAME.into());
+    send_text(&tx, &a, SLEEP_FRAME);
     for _ in 0..3 {
         let f = typed(&a.d, &a.t, "a");
         send(&tx, &a, f);
@@ -80,7 +80,7 @@ async fn a_barrier_sees_the_frames_before_it_and_not_after() {
     let w = world();
     let tx = spawn_doc(&w, 1, 60_000, 60_000, "");
     let a = open(&tx, 1, "u", 100).await;
-    send(&tx, &a, SLEEP_FRAME.into());
+    send_text(&tx, &a, SLEEP_FRAME);
     for _ in 0..5 {
         let f = typed(&a.d, &a.t, "a");
         send(&tx, &a, f);
@@ -103,7 +103,7 @@ async fn one_identitys_two_sockets_keep_send_order() {
     let a2 = open(&tx, 2, "u", 12).await;
     let mut o = attach(&tx, 3, Some("o"), Permission::Read).await;
     o.next_of("sync").await.unwrap();
-    send(&tx, &a1, SLEEP_FRAME.into());
+    send_text(&tx, &a1, SLEEP_FRAME);
     let mut want = Vec::new();
     for i in 0..5 {
         if i % 2 == 0 {

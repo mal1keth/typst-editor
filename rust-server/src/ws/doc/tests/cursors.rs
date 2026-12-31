@@ -1,10 +1,9 @@
 //! D-502: who a cursor belongs to, and who is sent it.
 
 use super::*;
-use crate::ws::wire::Wire;
 
 async fn v3(tx: &Tx, id: u64, user: Option<&str>, perm: Permission) -> Sock {
-    let mut s = attach_wire(tx, id, user, perm, Wire::V3, None).await;
+    let mut s = attach(tx, id, user, perm).await;
     s.next_of("sync").await.unwrap();
     s
 }
@@ -12,7 +11,7 @@ async fn v3(tx: &Tx, id: u64, user: Option<&str>, perm: Permission) -> Sock {
 /// The tab of `old`, a tab of "u", on a new socket.
 async fn v3_again(tx: &Tx, id: u64, old: &Sock) -> Sock {
     let (new, rx) = conn(id, Some("u"), Permission::Write);
-    let mut s = attach_conn(tx, ConnInit { seq_key: format!("u:session{:04}", old.id), wire: Wire::V3, ..new }, rx).await;
+    let mut s = attach_conn(tx, ConnInit { seq_key: format!("u:session{:04}", old.id), ..new }, rx).await;
     s.next_of("sync").await.unwrap();
     s
 }
