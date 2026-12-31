@@ -11,6 +11,7 @@ import { compilerWasmUrl } from "@/lib/typst-wasm";
 import { FIRST_FONTS, FONT_WAIT_MS, MARKUP_FONTS, isLoaded, missingFont, onFontLoad, preloadFonts } from "./appFonts";
 import { fontList, resetFonts, setProjectFonts, usedProjectFonts } from "./projectFonts";
 import { isFontPath } from "@/lib/fileKinds";
+import { exportPdf } from "./exportPdf";
 import { createJumpState, type RawJump } from "./jumpState";
 import type { WorkerPerf, WorkerResource } from "@/lib/perf";
 import { encodeFilePath } from "@/lib/api";
@@ -391,13 +392,16 @@ async function handleMessage(e: MessageEvent) {
       const compile = perf?.begin("tp:worker:compile");
       const { result: out, diagnostics } = inc
         ? await c.compile({ ...options, incrementalServer: inc.srv })
-        : await c.compile({ ...options, format: 1 /* PDF */ });
+        : exportPdf(c, options.mainFilePath, msg.pdfOptions);
       compile?.end({
         success: !!out,
         artifactBytes: out?.byteLength ?? 0,
         diagnostics: diagnostics?.length ?? 0,
         ...(kind && { kind }),
       });
+
+      const badFont = msg.pdf && diagnostics?.find((d) => d.message.includes("process font"));
+      if (badFont) throw new Error(badFont.message.split(", hints")[0]);
 
       const missing = missingFont();
       if (missing) {
@@ -409,7 +413,7 @@ async function handleMessage(e: MessageEvent) {
       if (out && inc) {
         inc.fresh = false;
         preview = { kind, generation: inc.generation, jumpSerial: jump.compileOk() };
-      } else if (out) {
+      } else if (msg.pdf) {
         // A PDF compile does not refresh the jump state: if the sources moved on since the
         // preview compile, clicks must do nothing until the next preview compile.
         jump.pdfOk(rawCompiler(c));

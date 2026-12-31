@@ -2842,3 +2842,19 @@ Why closing and not only hiding the cursor: a ping nobody acknowledges is unsent
 ## D-552: A log line that can't be written is dropped
 The logger runs with `log_internal_errors(false)`. Its default is to report such a line on stderr, and that panics when stderr is closed
 too: any task that logged then ended, the one that handles signals among them, so SIGTERM did nothing.
+
+## D-561: Export: some pages, or a PDF standard
+Decision:
+1. Download PDF stays one click for the whole document as PDF 1.7. More > "Export as PDF, PNG or SVG" is the dialog that was there for images, now with
+   PDF first. Its script loads when it is opened.
+2. Pages are written as before (`1-3, 5`, `4-`, `-2`; nothing means all) and count from the first page, whatever number is printed on it, as in Typst's
+   `--pages`. For a PDF the worker checks them against the text it exports, not against the preview, which can be older in Manual mode. A page
+   that doesn't exist is an error with the number of pages; nothing is left out without a word.
+3. One standard at a time, all that Typst 0.14.2 has. PDF/A-2u is recommended: like 2b it keeps the look, and its text can be searched. Typst's
+   manual advises it over 2b too. The "a" levels want a description for every image and formula, so few documents pass as they are.
+4. A document that breaks the standard gives no file. The dialog stays open with Typst's reason, hint, file and line. Every PDF error has the
+   file and line now, and says how many more there are after five.
+5. When Typst stops with "internal error: parent group" (a table or figure that breaks near floating ones), the PDF is made again without tags. A PDF
+   without them reads the same but is worse for screen readers; before, there was none at all. PDF/UA-1 and PDF/A-1a, -2a and -3a need tags, so
+   there the error says that instead. They also need the whole document (D-560).
+6. The PDF behind a public link (D-501) stays the whole document without a standard.

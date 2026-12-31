@@ -170,7 +170,8 @@ describe("EditorLayout: Download PDF", () => {
     child.makePdf.mockImplementation(async (...args: any[]) => (args[5]?.(), pdf));
     await act(async () => child.toolbar.onShare());
     expect(await child.share.makePdf()).toBe(pdf);
-    expect(child.makePdf.mock.calls[0][5]).toBeUndefined();
+    // The whole document, without a standard.
+    expect(child.makePdf.mock.calls[0].slice(5)).toEqual([undefined, undefined]);
     expect(host.textContent).not.toContain("Offline:");
 
     await act(async () => child.toolbar.onExportPdf());

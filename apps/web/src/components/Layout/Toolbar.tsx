@@ -28,8 +28,8 @@ interface Props {
   onShare: () => void;
   onGitHub: () => void;
   onExportPdf: () => void;
-  /** Export pages of the preview as images; the menu row shows only when set. */
-  onExportPages?: () => void;
+  /** Choose what to export, and as what; the menu row shows only when set. */
+  onExport?: () => void;
   /** Download the whole project as a .zip; the control shows only when set. */
   onDownloadZip?: () => void;
   exportingPdf: boolean;
@@ -77,7 +77,7 @@ export const Toolbar = memo(function Toolbar({
   onShare,
   onGitHub,
   onExportPdf,
-  onExportPages,
+  onExport,
   onDownloadZip,
   exportingPdf,
   onCompilerOutput,
@@ -229,7 +229,7 @@ export const Toolbar = memo(function Toolbar({
                 <div aria-hidden="true" className="my-1 h-px bg-hairline" />
               </div>
               {onFind && item("Find and replace", onFind)}
-              {onExportPages && item("Export pages as images", onExportPages)}
+              {onExport && item("Export as PDF, PNG or SVG", onExport)}
               <ViewOptions />
               <div aria-hidden="true" className="my-1 h-px bg-hairline" />
               <div className="px-3 pt-1 pb-1">

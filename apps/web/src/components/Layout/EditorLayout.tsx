@@ -10,7 +10,6 @@ import { OutlinePanel } from "@/components/Outline/OutlinePanel";
 import { NO_SEARCH, SearchPanel } from "@/components/Search/SearchPanel";
 import { GitHubPanel } from "@/components/GitHub/GitHubPanel";
 import { ShareDialog } from "@/components/Share/ShareDialog";
-import { ExportDialog } from "./ExportDialog";
 import { HistoryView } from "@/components/History/HistoryView";
 import { Toolbar } from "@/components/Layout/Toolbar";
 import { ResizeHandle } from "@/components/Layout/ResizeHandle";
@@ -35,6 +34,7 @@ import { downloadBlob } from "@/lib/download";
 import { pdfFileName } from "@/lib/fileName";
 import { useSourceJump } from "@/hooks/useSourceJump";
 import { useTypstCompiler, makePdf, TYPST_VERSION } from "@/hooks/useTypstCompiler";
+import type { PdfOptions } from "@/workers/exportPdf";
 import { api, ApiError } from "@/lib/api";
 import { textHash } from "@/lib/textHash";
 import { isBinaryPath, pastedImageName } from "@/lib/fileKinds";
@@ -182,8 +182,15 @@ export function EditorLayout({
   const [connected, setConnected] = useState(false);
   const [presenceUsers, setPresenceUsers] = useState<PresenceUser[]>([]);
   const [exportingPdf, setExportingPdf] = useState(false);
-  const [showExport, setShowExport] = useState(false);
   const [exportNote, setExportNote] = useState<{ tone: "warning" | "danger"; text: string } | null>(null);
+  /** The export dialog while it is open. Its script loads when it is first asked for. */
+  const [ExportDialog, setExportDialog] = useState<typeof import("./ExportDialog").ExportDialog | null>(null);
+  const openExport = useCallback(() => {
+    import("./ExportDialog").then(
+      (m) => setExportDialog(() => m.ExportDialog),
+      () => setExportNote({ tone: "danger", text: "Could not open the export dialog. Check your connection, then reload the page." }),
+    );
+  }, []);
   const [seenFontProblems, setSeenFontProblems] = useState("");
   // The server's reason, possibly "", once it closed the document for being
   // too large (code 1009); null otherwise.
@@ -756,7 +763,7 @@ export function EditorLayout({
   // The PDF clears what clicks in the preview need; the compile after it brings that back and shows what is in the PDF.
   // Only with `onOffline` may it be made from old files; a published PDF never is.
   const currentPdf = useCallback(
-    (onOffline?: () => void) =>
+    (onOffline?: () => void, options?: PdfOptions) =>
       makePdf(
         projectId,
         currentProject?.mainFile ?? "",
@@ -764,23 +771,31 @@ export function EditorLayout({
         contentRef.current,
         { shareToken, templateSlug },
         onOffline,
+        options,
       ).finally(triggerCompile),
     [currentProject, projectId, activeFilePath, activeBinary, shareToken, templateSlug, triggerCompile],
+  );
+
+  const pdfToKeep = useCallback(
+    (options?: PdfOptions) => {
+      setExportNote(null);
+      return currentPdf(() => setExportNote({ tone: "warning", text: "Offline: recent changes in other files may be missing" }), options);
+    },
+    [currentPdf],
   );
 
   const handleExportPdf = useCallback(async () => {
     if (!currentProject) return;
     setExportingPdf(true);
-    setExportNote(null);
     try {
-      const pdf = await currentPdf(() => setExportNote({ tone: "warning", text: "Offline: recent changes in other files may be missing" }));
+      const pdf = await pdfToKeep();
       downloadBlob(pdf, pdfFileName(currentProject.name));
     } catch (e: any) {
       setExportNote({ tone: "danger", text: `PDF export failed: ${e.message}` });
     } finally {
       setExportingPdf(false);
     }
-  }, [currentProject, currentPdf]);
+  }, [currentProject, pdfToKeep]);
 
   const isGuestOrAnonymous = useAuthStore((s) => !s.user || s.user.isGuest);
   const narrow = useMediaQuery(NARROW_QUERY);
@@ -1008,7 +1023,7 @@ export function EditorLayout({
         onBack={onBack}
         onShare={handleShare}
         onExportPdf={handleExportPdf}
-        onExportPages={doc ? () => setShowExport(true) : undefined}
+        onExport={doc ? openExport : undefined}
         onDownloadZip={!shareToken && !templateSlug ? () => api.projects.downloadZip(projectId) : undefined}
         exportingPdf={exportingPdf}
         onGitHub={handleToggleGitHub}
@@ -1390,11 +1405,12 @@ export function EditorLayout({
       </PanelGroup>
       </main>
 
-      {showExport && doc && (
+      {ExportDialog && doc && (
         <ExportDialog
           doc={doc}
           name={pdfFileName(currentProject.name).replace(/\.pdf$/, "")}
-          onClose={() => setShowExport(false)}
+          makePdf={pdfToKeep}
+          onClose={() => setExportDialog(null)}
         />
       )}
       {showShare && !readOnly && (

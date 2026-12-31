@@ -1,7 +1,8 @@
 import "@/test/dom";
 import { expect, it } from "vitest";
 import twoPages from "./__fixtures__/two-pages.svg?raw";
-import { parsePages, splitSvg } from "./exportPages";
+import { splitSvg } from "./exportPages";
+import { parsePages } from "./parsePages";
 
 it("reads page ranges", () => {
   expect(parsePages("", 3)).toEqual([0, 1, 2]);

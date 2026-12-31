@@ -13,7 +13,10 @@ vi.mock("@myriaddreamin/typst.ts", async (original) => ({
       mapShadow: (path: string, bytes: Uint8Array) => void (files[path] = new TextDecoder().decode(bytes)),
       setFonts: (fonts: { families: string[] }) => void (projectFonts = fonts.families.slice(0, -21)),
       unmapShadow: (path: string) => void delete files[path],
-      compile: async () => {
+      compile: async () => made(),
+      compiler: { snapshot: () => ({ page_count: () => 1, get_pdf: (...args: unknown[]) => (pdfAskedWith(...args), made()) }) },
+    };
+    function made() {
         if ("/crashes.typ" in files) for (const font of usedFonts) font();
         if ("/crashes.typ" in files) throw new WebAssembly.RuntimeError("Unreachable code should not be executed");
         try {
@@ -24,11 +27,11 @@ vi.mock("@myriaddreamin/typst.ts", async (original) => ({
         return "/fails.typ" in files
           ? { diagnostics: [{ path: "/fails.typ", severity: "error", range: "0:7-0:16", message: NO_FILE }] }
           : { result: new TextEncoder().encode(JSON.stringify(files)) };
-      },
-    };
+    }
   },
 }));
 
+const pdfAskedWith = vi.fn();
 /** The families the compiler was last given, without the app's 21, which come last; a font file here is the head of one without tables, then the name of its family or "damaged". */
 let projectFonts: string[];
 let usedFonts: (() => unknown)[] = [];
@@ -174,7 +177,17 @@ it.each([
   await vi.advanceTimersByTimeAsync(0);
   expect(replies.mock.lastCall![0].data.diagnostics).toMatchObject([{ path: "/fails.typ", message }]);
   vi.resetModules();
-  expect(await pdf()).toBe(message);
+  expect(await pdf()).toBe(`fails.typ, line 1: ${message.replace(", hints: ", ". Hint: ")}`);
+});
+
+it("makes a PDF of the whole document without a standard unless it is asked for something else", async () => {
+  server = online;
+  await pdf();
+  expect(pdfAskedWith.mock.lastCall).toEqual([new Uint32Array(), undefined, true]);
+  const made = makePdf("p", "main.typ", "main.typ", "typed", {}, undefined, { pages: "2", standard: "a-2u" });
+  await expect(made).rejects.toThrow("Write pages between 1 and 1");
+  await makePdf("p", "main.typ", "main.typ", "typed", {}, undefined, { pages: "1", standard: "a-2u" });
+  expect(pdfAskedWith.mock.lastCall).toEqual([new Uint32Array(), "a-2u", true]);
 });
 
 it("forgets the copy of a file that has become too large", async () => {
