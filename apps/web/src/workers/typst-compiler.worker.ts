@@ -11,6 +11,7 @@ import { compilerWasmUrl } from "@/lib/typst-wasm";
 import { BUNDLED_FONT_FILES, TEXT_FONT_FILES, TEXT_FONT_URLS, bundledFontUrl } from "./textFonts";
 import { createJumpState, type RawJump } from "./jumpState";
 import type { WorkerPerf, WorkerResource } from "@/lib/perf";
+import { encodeFilePath } from "@/lib/api";
 import { findReferences } from "@/lib/references";
 import { FilesPrefetch, filesAllUrl, fetchFilesAll, type FilesAll } from "./filesPrefetch";
 import { PackagePrefetcher, PrefetchingPackageRegistry, scanPackageImports } from "./packagePrefetch";
@@ -19,6 +20,8 @@ let compiler: TypstCompiler | null = null;
 let mounted = false;
 /** The files-all URL whose files are in the compiler. */
 let loadedUrl = "";
+/** Those files, each with its version if the server gave one. */
+let loaded = new Map<string, string | undefined>();
 /** The compiler or the project's files could not be downloaded. */
 class LoadError extends Error {
   constructor(readonly what: "compiler" | "files", cause: unknown) {
@@ -40,7 +43,7 @@ const PDF_LOAD_MS = 40_000;
 
 /** Start downloading every @preview package the project's text files import. */
 function prefetchPackagesOf(data: FilesAll) {
-  packages.prefetch(data.files.filter((f) => !f.binary).flatMap((f) => scanPackageImports(f.content)));
+  packages.prefetch(data.files.flatMap((f) => (f.binary ? [] : scanPackageImports(f.content!))));
 }
 
 const jump = createJumpState();
@@ -266,12 +269,18 @@ async function base64ToBytes(b64: string): Promise<Uint8Array> {
   return new Uint8Array(await res.arrayBuffer());
 }
 
+/** Typst can put a PDF 2.0 figure in the preview but not in a PDF, which is 1.7. Going by the header is all that stops it. */
+function readablePdf(bytes: Uint8Array): Uint8Array {
+  if (String.fromCharCode(...bytes.subarray(0, 6)) === "%PDF-2") bytes.set([0x31, 0x2e, 0x37], 5);
+  return bytes;
+}
+
 /** tp:worker:mount detail. textBytes counts UTF-16 units (bytes for ASCII);
  *  binaryBytes is the decoded size, from the base64 length. */
-function mountStats(files: Array<{ content: string; binary: boolean }>) {
+function mountStats(files: FilesAll["files"]) {
   let textBytes = 0;
   let binaryBytes = 0;
-  for (const { content, binary } of files) {
+  for (const { content = "", binary } of files) {
     if (!binary) textBytes += content.length;
     else binaryBytes += (content.length / 4) * 3 - (content.endsWith("==") ? 2 : content.endsWith("=") ? 1 : 0);
   }
@@ -294,6 +303,8 @@ async function doMount(
   const pre = forPdf ? null : filesPrefetch.take(url);
   let data: FilesAll | null;
   let refused = false;
+  /** The binary files a PDF needed that weren't loaded, or not as they are now. */
+  const fetched = new Map<string, Uint8Array>();
   if (pre) {
     data = await pre.data;
     if (data) perf?.span("tp:worker:files-fetch", pre.start, pre.end);
@@ -302,13 +313,25 @@ async function doMount(
     if (forPdf) {
       const stop = new AbortController();
       let timer = setTimeout(() => stop.abort(), PDF_ANSWER_MS);
-      data = await fetchFilesAll(url, async (input, init) => {
+      const get: typeof fetch = async (input, init) => {
         const res = await fetch(input, { ...init, signal: stop.signal });
         clearTimeout(timer);
         timer = setTimeout(() => stop.abort(), PDF_LOAD_MS);
         refused = !res.ok;
         return res;
-      });
+      };
+      data = await fetchFilesAll(`${url}?binaries=listed`, get);
+      try {
+        for (const { path, content, version } of data?.files ?? []) {
+          if (content !== undefined || (loadedUrl === url && loaded.has(path) && loaded.get(path) === version)) continue;
+          const res = await get(url.replace(/-all$/, "/") + encodeFilePath(path), { credentials: "include" });
+          if (!res.ok) throw new Error(`${path}: HTTP ${res.status}`);
+          fetched.set(path, new Uint8Array(await res.arrayBuffer()));
+        }
+      } catch (e) {
+        console.error("Failed to fetch a project file:", e);
+        data = null;
+      }
       clearTimeout(timer);
     } else {
       data = await fetchFilesAll(url);
@@ -332,19 +355,20 @@ async function doMount(
   jump.mount(rawCompiler(c));
   const vfsAdd = perf?.begin("tp:worker:vfs-add");
   // One entry per path, the last one (guards against server dupes)
-  for (const file of new Map(data.files.map((f) => [f.path, f])).values()) {
-    const vfsPath = "/" + file.path;
-    if (file.binary) {
-      c.mapShadow(vfsPath, await base64ToBytes(file.content));
-    } else {
-      c.addSource(vfsPath, file.content);
-      jump.setSource(file.path, file.content);
+  const files = new Map(data.files.map((f) => [f.path, f]));
+  for (const path of loaded.keys()) if (!files.has(path)) c.unmapShadow("/" + path);
+  for (const { path, content, binary } of files.values()) {
+    if (!binary) {
+      c.addSource("/" + path, content!);
+      jump.setSource(path, content!);
+      continue;
     }
+    const bytes = content === undefined ? fetched.get(path) : await base64ToBytes(content);
+    if (bytes) c.mapShadow("/" + path, readablePdf(bytes));
   }
+  loaded = new Map([...files.values()].map((f) => [f.path, f.version]));
   loadedUrl = url;
   const { tooLarge = [], maxBinaryBytes = 0 } = data;
-  // A smaller file may have been there before.
-  for (const path of tooLarge) c.unmapShadow("/" + path);
   const limit = `${maxBinaryBytes / 2 ** 20} MB`;
   leftOut = tooLarge.length ? `failed to load file: it doesn't exist, or is one of those over ${limit}, which are left out: ${tooLarge.join(", ")}` : "";
   vfsAdd?.end();
@@ -385,12 +409,15 @@ async function handleMessage(e: MessageEvent) {
       // and double-calling addSource() for the same path triggers a WASM bug in
       // typst.ts 0.7.0-rc2 where labels get registered twice. A PDF takes it: the text
       // may not be saved yet, and the reset below clears the labels.
-      if ((!justMounted || msg.pdf) && msg.activeFilePath && msg.activeFileContent !== null) {
-        const addSource = perf?.begin("tp:worker:add-source");
-        c.addSource("/" + msg.activeFilePath, msg.activeFileContent);
-        jump.setSource(msg.activeFilePath, msg.activeFileContent);
-        addSource?.end();
+      const typed = new Map<string, string>(msg.unsaved);
+      if ((!justMounted || msg.pdf) && msg.activeFilePath && msg.activeFileContent !== null) typed.set(msg.activeFilePath, msg.activeFileContent);
+      const addSource = perf?.begin("tp:worker:add-source");
+      for (const [path, text] of typed) {
+        c.addSource("/" + path, text);
+        jump.setSource(path, text);
+        if (!loaded.has(path)) loaded.set(path, undefined);
       }
+      addSource?.end();
 
       // Imported packages download in parallel before the compile; anything not
       // prefetched in time is downloaded by the registry as before.

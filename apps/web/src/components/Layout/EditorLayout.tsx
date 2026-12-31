@@ -4,7 +4,7 @@ import { Link, useSearchParams } from "react-router";
 import { EditorPanel, type EditorHandle } from "@/components/Editor/EditorPanel";
 import { CompilerOutputPanel } from "@/components/Editor/CompilerOutputPanel";
 import { PopupWindow } from "@/components/Preview/PopupWindow";
-import { PreviewPanel } from "@/components/Preview/PreviewPanel";
+import { PreviewPanel, type PreviewView } from "@/components/Preview/PreviewPanel";
 import { FileTree } from "@/components/FileTree/FileTree";
 import { OutlinePanel } from "@/components/Outline/OutlinePanel";
 import { NO_SEARCH, SearchPanel } from "@/components/Search/SearchPanel";
@@ -183,7 +183,7 @@ export function EditorLayout({
   const [presenceUsers, setPresenceUsers] = useState<PresenceUser[]>([]);
   const [exportingPdf, setExportingPdf] = useState(false);
   const [showExport, setShowExport] = useState(false);
-  const [exportError, setExportError] = useState<string | null>(null);
+  const [exportNote, setExportNote] = useState<{ tone: "warning" | "danger"; text: string } | null>(null);
   // The server's reason, possibly "", once it closed the document for being
   // too large (code 1009); null otherwise.
   const [docTooLarge, setDocTooLarge] = useState<string | null>(null);
@@ -765,12 +765,12 @@ export function EditorLayout({
   const handleExportPdf = useCallback(async () => {
     if (!currentProject) return;
     setExportingPdf(true);
-    setExportError(null);
+    setExportNote(null);
     try {
-      const pdf = await currentPdf(() => setExportError("Offline: recent changes in other files may be missing"));
+      const pdf = await currentPdf(() => setExportNote({ tone: "warning", text: "Offline: recent changes in other files may be missing" }));
       downloadBlob(pdf, pdfFileName(currentProject.name));
     } catch (e: any) {
-      setExportError(`PDF export failed: ${e.message}`);
+      setExportNote({ tone: "danger", text: `PDF export failed: ${e.message}` });
     } finally {
       setExportingPdf(false);
     }
@@ -780,10 +780,11 @@ export function EditorLayout({
   const narrow = useMediaQuery(NARROW_QUERY);
   // The window the preview is in while it has one of its own.
   const [popup, setPopup] = useState<Window | null>(null);
+  const previewView = useRef<PreviewView>({ zoom: 1 });
   const openPopup = useCallback(() => {
     const opened = window.open("", "", "popup,width=800,height=1000");
     setPopup(opened);
-    setExportError(opened ? null : "The browser blocked the preview's window. Allow pop-ups for this site, then try again.");
+    setExportNote(opened ? null : { tone: "danger", text: "The browser blocked the preview's window. Allow pop-ups for this site, then try again." });
   }, []);
   const closePopup = useCallback(() => setPopup(null), []);
   useEffect(() => {
@@ -958,6 +959,7 @@ export function EditorLayout({
 
   const preview = (
     <PreviewPanel
+      view={previewView}
       error={error}
       compiling={compiling}
       retrying={retrying}
@@ -1037,10 +1039,10 @@ export function EditorLayout({
           )}
         </Notice>
       )}
-      {exportError && (
-        <Notice tone="danger" className={noticeBar}>
-          <span className="whitespace-pre-wrap">{exportError}</span>{" "}
-          <NoticeButton onClick={() => setExportError(null)}>
+      {exportNote && (
+        <Notice tone={exportNote.tone} className={noticeBar}>
+          <span className="whitespace-pre-wrap">{exportNote.text}</span>{" "}
+          <NoticeButton onClick={() => setExportNote(null)}>
             Dismiss
           </NoticeButton>
         </Notice>

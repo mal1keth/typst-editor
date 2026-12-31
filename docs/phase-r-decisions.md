@@ -2657,3 +2657,16 @@ Limits: the renderer never frees an image, so forty SVGs that are over 250 kB do
 phone. Each new version of such a figure adds its 8 to 11 MB until the page is reloaded. A small SVG with heavy filters is drawn anew with every keystroke on its page. An SVG with neither a size
 nor a `viewBox` was drawn too small and still is, now depending on the zoom; the PDF has it at the right size. With a new version of
 the renderer the install fails until the patch is made again, unless it still fits; `svgFigures.test.ts` says whether it does its job.
+## D-513: Download PDF asks only for the figures it doesn't have
+Decision (amends D-506):
+1. `files-all` gives each binary file a `version` (inode, size and time of the last write). With `?binaries=listed` it leaves their contents out.
+   For a PDF the worker takes that list, keeps the binary files it has in the same version and gets the others from the file
+   route, one after the other, each with the 40 s that all of them had together. Texts still all come with the list, as they can be
+   newer on the server. The preview loads everything at once, as before.
+2. Files that are gone from the list are taken out of the compiler, for the preview too.
+3. A file left with edits the server hasn't saved, because the live connection is down, is compiled as it was left.
+4. A figure whose header says PDF 2.0 is given to the compiler as 1.7. Typst 0.14 refuses it by the header alone; what the figure
+   holds is copied either way. A version in the file's catalog (`/Version/2.0`) is left as it is and still stops the download.
+Limits: the compiler can't say which files a document uses before it has compiled, so the first load of a project still has all of them. A new
+figure over 40 s of the line's speed still stops the download.
+Why: tens of megabytes of figures made every download on a slow line time out, though the page had them.
