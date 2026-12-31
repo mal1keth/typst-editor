@@ -236,8 +236,7 @@ pub async fn merge_pull(
     gh: &GithubClient,
     owner: &str,
     repo: &str,
-    old_sha: &str,
-    new_sha: &str,
+    (old_sha, new_sha): (&str, &str),
     project_id: &str,
     save_open: impl Future<Output = ()>,
 ) -> Result<MergePull, AppError> {
@@ -710,7 +709,7 @@ mod tests {
         st.storage.write_file(pid, "scratch.typ", b"s").unwrap();
         let c2 = fake.commit("main", &[("a.typ", b"A2"), ("notes.md", b"N"), ("new.typ", b"NEW")]);
         let before = blob_gets(&fake);
-        let m = merge_pull(&st, &gh, "o", "r", &c1, &c2, pid, ready(())).await.unwrap();
+        let m = merge_pull(&st, &gh, "o", "r", (&c1, &c2), pid, ready(())).await.unwrap();
         assert_eq!(m.file_count, 3);
         assert!(m.conflicts.is_empty());
         assert_eq!(blob_gets(&fake) - before, 2);
@@ -737,7 +736,7 @@ mod tests {
         st.storage.write_file(pid, "d.typ", b"D mine").unwrap();
         st.storage.write_file(pid, "dir", b"a file").unwrap();
         let c2 = fake.commit("main", &[("a.typ", b"A theirs"), ("dir/x.typ", b"X")]);
-        let m = merge_pull(&st, &gh, "o", "r", &c1, &c2, pid, ready(())).await.unwrap();
+        let m = merge_pull(&st, &gh, "o", "r", (&c1, &c2), pid, ready(())).await.unwrap();
         assert_eq!(m.conflicts, vec!["a.typ", "d.typ", "dir/x.typ"]);
         assert_eq!(m.file_count, 0);
         assert_eq!(st.storage.read_text(pid, "a.typ").unwrap().as_deref(), Some("A mine"));
@@ -817,7 +816,7 @@ mod tests {
         st.storage.write_file(pid, "b.typ", b"B local").unwrap();
         let c2 = fake.commit("main", &[("a.typ", b"A2"), ("b.typ", b"B2")]);
         let before = blob_gets(&fake);
-        let m = merge_pull(&st, &gh, "o", "r", &c1, &c2, pid, ready(())).await.unwrap();
+        let m = merge_pull(&st, &gh, "o", "r", (&c1, &c2), pid, ready(())).await.unwrap();
         assert_eq!(m.conflicts, vec!["b.typ"]);
         assert_eq!(m.file_count, 0);
         assert!(m.changes.is_empty());
@@ -834,7 +833,7 @@ mod tests {
         let c1 = fake.commit("main", &[("x/1.typ", b"ONE")]);
         full_import(&st, &gh, "o", "r", &c1, pid, None).await.unwrap();
         let c2 = fake.commit("main", &[("x", b"FILE")]);
-        let m = merge_pull(&st, &gh, "o", "r", &c1, &c2, pid, ready(())).await.unwrap();
+        let m = merge_pull(&st, &gh, "o", "r", (&c1, &c2), pid, ready(())).await.unwrap();
         assert!(m.conflicts.is_empty());
         assert_eq!(m.file_count, 2);
         let x = st.storage.project_dir(pid).unwrap().join("x");
@@ -852,7 +851,7 @@ mod tests {
         full_import(&st, &gh, "o", "r", &c1, pid, None).await.unwrap();
         st.storage.create_dir(pid, "e.typ").unwrap();
         let c2 = fake.commit("main", &[("y/a.typ", b"A"), ("e.typ", b"E")]);
-        let m = merge_pull(&st, &gh, "o", "r", &c1, &c2, pid, ready(())).await.unwrap();
+        let m = merge_pull(&st, &gh, "o", "r", (&c1, &c2), pid, ready(())).await.unwrap();
         assert!(m.conflicts.is_empty(), "{:?}", m.conflicts);
         let dir = st.storage.project_dir(pid).unwrap();
         assert_eq!(std::fs::read(dir.join("y/a.typ")).unwrap(), b"A");
@@ -869,7 +868,7 @@ mod tests {
         st.storage.write_file(pid, "docs/n.typ", b"mine").unwrap();
         let c2 = fake.commit("main", &[("a.typ", b"A2"), ("docs", b"remote file")]);
         let before = blob_gets(&fake);
-        let m = merge_pull(&st, &gh, "o", "r", &c1, &c2, pid, ready(())).await.unwrap();
+        let m = merge_pull(&st, &gh, "o", "r", (&c1, &c2), pid, ready(())).await.unwrap();
         assert_eq!(m.conflicts, vec!["docs"]);
         assert_eq!(m.file_count, 0);
         assert_eq!(blob_gets(&fake), before);

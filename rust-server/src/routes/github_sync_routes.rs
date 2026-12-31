@@ -173,7 +173,7 @@ async fn auto_pull_inner(
     state.collab.flush_locked(&guard, project_id, None).await;
     // D-446.3: merge_pull reserves the quota from its merge plan.
     let save_open = state.collab.flush_locked(&guard, project_id, None);
-    let pulled = merge_pull(state, gh, &r.owner, repo, old, &remote, project_id, save_open).await;
+    let pulled = merge_pull(state, gh, &r.owner, repo, (old, &remote), project_id, save_open).await;
     settle_open_documents(state, &guard, project_id, pulled.is_ok()).await;
     let MergePull { file_count, changes, conflicts } = pulled.map_err(am)?;
     state.thumbnails.notify_project_changed(project_id);
