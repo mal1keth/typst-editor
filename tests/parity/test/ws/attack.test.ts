@@ -4,7 +4,6 @@
 // DEFAULT limits (EST-1's calibration on the chunked block list and the split-offset patch, D-082's apply deadline of
 // 600 ms): no YJS_TEST_LIMITS, except the rows that say why. Each row states its outcome:
 //   - "malformed": 1008 "Update could not be read" to the sender only (validation, §3.1);
-//   - "too big": 1009 from the 8 MiB message cap, before any parse (H5);
 //   - "refused": the estimate or a count refuses it before any apply, so the document is reset (D-051): 1013
 //     "Document reset; reconnect" to every other socket, and "Update too costly to apply; document reset"
 //     to the sender (D-133);
@@ -119,7 +118,7 @@ let OTHER_DOC_MAX_MS = OTHER_DOC_MAX_BASE_MS;
 /** Its median: ordinary small frames, on any build. */
 const OTHER_DOC_P50_MS = 250;
 
-type Outcome = "malformed" | "too big" | "refused" | "killed" | "applied";
+type Outcome = "malformed" | "refused" | "killed" | "applied";
 
 const isOpen = (c: WsConn) => c.ws.readyState === 1;
 let sid = 0;
@@ -368,7 +367,7 @@ const ROWS: Row[] = [
     expect: ["refused"],
     by: "integration steps",
   },
-  { name: "deleteSplits(500k)", build: () => deleteSplits(500_000), expect: ["too big", "refused"], by: "the 8 MiB message cap (else the range count, D-066.1)" },
+  { name: "deleteSplits(500k)", build: () => deleteSplits(500_000), expect: ["refused"], by: "the range count, D-066.1" },
   {
     name: "frontSplits(30k, 30k)",
     // Its base (30k two-char items typed at the front) is installed as its history, 1,000 items per frame.
@@ -391,7 +390,7 @@ const ROWS: Row[] = [
   { name: "mergePairs(150k + 2)", build: () => mergePairs(150_002), expect: ["refused"], by: "new structs" },
   { name: "oneRangeMerges(75k, 150k)", build: () => oneRangeMerges(75_000, 150_000), expect: ["refused"], by: "merge moves" },
   { name: "exactRangeMerges(100k, 400k)", build: () => exactRangeMerges(100_000, 400_000), expect: ["refused"], by: "merge moves", freshSeed: true },
-  { name: "mergeBack(150k)", build: () => mergeBack(150_000), expect: ["too big", "refused", "applied"], by: "new structs" },
+  { name: "mergeBack(150k)", build: () => mergeBack(150_000), expect: ["refused", "applied"], by: "new structs" },
   // D-091: the split-offset patch makes these cut orders cheap (27 ms and 10 ms on the M1): the string term admits them.
   { name: "descendingOriginSplits(50k)", build: () => descendingOriginSplits(50_000), expect: ["applied"], by: "the string term, under (D-091)" },
   { name: "bisectingOriginSplits(50k)", build: () => bisectingOriginSplits(50_000), expect: ["applied"], by: "the string term × log2 cuts, under (D-091.2)" },
@@ -460,7 +459,6 @@ async function runRow(row: Row, w: World): Promise<void> {
 
     let outcome: Outcome;
     if (done.closed === null) outcome = "applied";
-    else if (done.closed.code === 1009) outcome = "too big";
     else if (done.closed.code === 1008) outcome = "malformed";
     // The server's WARN line says which: "was estimated too costly to apply" or "ran past the apply deadline".
     else outcome = w.server.output().slice(logBefore).includes("ran past the apply deadline") ? "killed" : "refused";

@@ -335,7 +335,7 @@ impl Backlog {
 /// is no write timeout without a close: a slow honest download is never cut.
 ///
 /// D-121.4: `M` is what the sink takes: `Outbound` for the real socket, which writes a sync
-/// with zero-copy slices of its shared data; a plain `Message` sink (tests) gets the joined text.
+/// with zero-copy slices of its shared data; a plain `Message` sink (tests) gets the joined bytes.
 pub(super) async fn write_loop<S, M>(
     mut sink: S,
     mut rx: mpsc::UnboundedReceiver<Out>,

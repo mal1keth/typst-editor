@@ -172,7 +172,7 @@ impl Actor {
                 self.close(i, CLOSE_POLICY, proto::MALFORMED);
                 self.charge_gate(i, parse_started.elapsed());
             }
-            Some(u) => self.on_update(i, u.data, u.base, Some(u.seq), u.ref_, parse_started.elapsed()),
+            Some(u) => self.on_update(i, u.data, u.base, u.seq, u.ref_, parse_started.elapsed()),
         }
     }
 
@@ -228,7 +228,7 @@ impl Actor {
         i: usize,
         data: &[u8],
         base: Option<&[u8]>,
-        seq: Option<f64>,
+        seq: f64,
         ref_: Option<String>,
         parse: Duration,
     ) {
@@ -326,7 +326,7 @@ impl Actor {
         i: usize,
         data: &[u8],
         restore: bool,
-        seq: Option<f64>,
+        seq: f64,
         ref_: Option<String>,
         measured: &mut Measured,
     ) {
@@ -491,7 +491,7 @@ impl Actor {
         restore: bool,
         before: String,
         integrated: Option<Vec<u8>>,
-        seq: Option<f64>,
+        seq: f64,
         ref_: Option<String>,
     ) {
         let after = if restore { self.current_text() } else { String::new() };
@@ -508,23 +508,21 @@ impl Actor {
             // D-203: a writer's frame that changed nothing still arms a save a dirty document lacks.
             self.arm_for_noop();
         }
-        if let Some(n) = seq {
-            let key = self.conns[i].seq_key.clone();
-            // D-203: a no-op update on a clean document leaves no entry; an existing one is raised.
-            let keep = integrated.is_some() || self.dirty || self.disk_behind || self.inflight.is_some();
-            match self.applied_seqs.iter_mut().find(|(k, _)| *k == key) {
-                Some((_, v)) => *v = v.max(n),
-                None if keep => self.applied_seqs.push((key.clone(), 0f64.max(n))),
-                None => {}
-            }
-            // Nothing changed, nothing held back, the disk has the text, no save in flight.
-            if !self.dirty && !self.disk_behind && self.inflight.is_none() {
-                self.lock_saved().record(&self.key, &key, n);
-                let msg = proto::saved_msg(&self.lineage, self.disk_hash.as_deref(), Some(n));
-                self.send_checked(i, Out::Saved(msg.into()));
-            } else {
-                self.send_checked(i, Out::Applied(proto::applied_msg(n).into()));
-            }
+        let key = self.conns[i].seq_key.clone();
+        // D-203: a no-op update on a clean document leaves no entry; an existing one is raised.
+        let keep = integrated.is_some() || self.dirty || self.disk_behind || self.inflight.is_some();
+        match self.applied_seqs.iter_mut().find(|(k, _)| *k == key) {
+            Some((_, v)) => *v = v.max(seq),
+            None if keep => self.applied_seqs.push((key.clone(), 0f64.max(seq))),
+            None => {}
+        }
+        // Nothing changed, nothing held back, the disk has the text, no save in flight.
+        if !self.dirty && !self.disk_behind && self.inflight.is_none() {
+            self.lock_saved().record(&self.key, &key, seq);
+            let msg = proto::saved_msg(&self.lineage, self.disk_hash.as_deref(), Some(seq));
+            self.send_checked(i, Out::Saved(msg.into()));
+        } else {
+            self.send_checked(i, Out::Applied(proto::applied_msg(seq).into()));
         }
         if let Some(u) = integrated {
             self.broadcast_update(Some(i), &u, restore.then_some(replaced));
@@ -591,10 +589,11 @@ impl Actor {
 
     /// One integrated update to every socket of the file but `from`, as one shared frame.
     pub(super) fn broadcast_update(&mut self, from: Option<usize>, update: &[u8], restore: Option<bool>) {
-        let frame = bytes::Bytes::from(wire::relay_frame(update, restore));
+        let mut frame: Option<bytes::Bytes> = None;
         for j in 0..self.conns.len() {
             if Some(j) != from && !self.conns[j].closed {
-                self.send_checked(j, Out::Binary(frame.clone()));
+                let frame = frame.get_or_insert_with(|| wire::relay_frame(update, restore).into()).clone();
+                self.send_checked(j, Out::Binary(frame));
             }
         }
     }

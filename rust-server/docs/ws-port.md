@@ -91,13 +91,13 @@ Numbers are constants in the named files unless ws-limits.md lists an environmen
     waiting counts toward its own 120 s (D-121.2). Control-frame bytes count toward the stall rule (a pinging
     socket can keep a fragment alive only up to the 120 s lifetime).
 12. **Fragmented zero-copy writes and the write-stall rule** (D-102, `sink.rs`): a message over 32 KiB goes out as
-    Text plus Continue frames split on character boundaries, each a `Bytes` slice of the shared message (never a
+    a Binary frame and Continue frames (a text is split on character boundaries), each a `Bytes` slice of the shared message (never a
     copy). A socket holds at most one fragment beyond the shared message. While output is pending, at least 16 KiB
     per 30 s must be written, or the connection is dropped. D-087's exempt connect backlog is bounded by this.
     Each socket is charged 48 KiB in the ledger.
 13. **Shared sync payload** (D-121.4, replacing D-103; `Out::Sync { head, shared, tail }`): the connect sync is a
-    per-socket head (the JSON fields before `data`), the document's cached `data` as one shared `Arc<str>`, and a
-    static tail. The sink slices the shared part into fragments zero-copy; the shared part is counted once in the
+    per-socket head (the frame's header), the document's cached update as one shared `Bytes`, and a tail (the
+    state vector). The sink slices the shared part into fragments zero-copy; the shared part is counted once in the
     document's estimate, and per socket only the head, tail and one in-flight fragment are queued.
 14. **Socket caps** (D-104, D-121.6, `caps.rs`, checked after `prepare`, held for the socket's life, refused
     1013): 256 per client IP, 64 per identity (shared link identities exempt), and 1,000 per project, which
@@ -291,11 +291,11 @@ What this shows:
   in 183 ms instead of the 1009 size cap. v3 refusals are as fast or faster (no JSON to parse). The typist on another document had p99 8.0 ms (max 63.1, 578
   keystrokes). The empty-frame flood was closed after 110,000 frames in 655 ms, with no RSS growth. The I12a
   replace-all reached saved in 294 ms. In the I12a V2_MAX whole-state typing, the 265 keystrokes had p99 426.6 ms (max
-  511.2) and the tab was never closed (no p99 bound; see section 6).
+  511.2) and the tab was never closed (no p99 bound; such frames went with protocol v2).
 - **Memory row (D-092): met.** Budget 45 MiB. At the refusal RSS was 36.8 + 28.9 = 65.7 MiB, against a limit of 84.3
   (idle 12.3).
 - **In-flight rows: met.** 4 v2 streamers against a 40 MiB budget: peak 85.9 MiB of 204.4, no honest growth refused.
-  32 v2 frames of ~7 MB: all saved, within idle + budget × 1.6 (the row prints no number). **32 v3 binary frames
+  32 frames of ~7 MB of protocol v2 (gone since D-553): all saved, within idle + budget × 1.6 (the row prints no number). **32 v3 binary frames
   (D-216, D-222): peak 1,237.8 MB** at the 1536 MiB budget, against 2,467.4 MB, all 32 saved.
 - **Scan expansion (D-215; run with `MallocSpaceEfficient=1` on macOS, D-231): met.** 16 sockets each sent one
   8.00 MB frame of 2,000,000 structs, with a 512 MiB budget. Peak RSS was 106.5 MB against 831.5 MB, and all 16 were
@@ -316,6 +316,4 @@ The limits a user or operator can meet are in [`docs/operations.md`](../../docs/
 - Many tiny frames can fill the small-frame lane (D-219); each needs a permit and pays the 20 µs floor.
 - The string term under-predicts a walk over non-ASCII text (about 0.8 ns per byte): a 6 MB block of 2-byte characters
   cut 150,000 times takes about 45 ms, well inside the deadline.
-- Whole-state v2 typing on the largest document had p99 426.6 ms in the last run and 82.7 ms in the one before. The tab
-  was never closed, and only v2 tabs send whole-state frames.
 - macOS keeps freed large blocks, so the memory row for scans runs there with `MallocSpaceEfficient=1` (D-231).

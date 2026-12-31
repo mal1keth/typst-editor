@@ -156,8 +156,8 @@ limits! { config:
     // Ceilings (ws-limits.md, C3-C5).
     /// B_STRUCT: yrs heap per struct minus text, worst of 200k, 500k and 1M structs (190.5 B).
     bytes_per_struct: u64 = 191,
-    /// SOFT and HARD: 3 × and 5 × V2_MAX = 200,221 structs, the largest whole-state frame within
-    /// 8 MiB of JSON.
+    /// SOFT and HARD: 3 × and 5 × V2_MAX = 200,221 structs, the largest document that protocol v2
+    /// (gone, D-553) could send whole within 8 MiB of JSON.
     soft_structs: u64 = 600_663,
     hard_structs: u64 = 1_001_105,
     memory_budget_bytes: u64 = config.yjs_memory_budget_mb.saturating_mul(1024 * 1024),

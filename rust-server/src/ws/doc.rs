@@ -197,7 +197,6 @@ struct Conn {
     revoke: tokio_util::sync::CancellationToken,
     /// D-202: a recovery get/discard of this socket is running off the actor thread.
     recovery_busy: bool,
-    /// D-211: the protocol the socket speaks.
     /// D-211: a resume request, used by the socket's first sync only.
     resume: Option<super::wire::Resume>,
     /// D-502: its last relayed awareness message, for sockets that attach later.

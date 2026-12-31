@@ -560,8 +560,8 @@ Not done yet. On the VPS, with the release build and nothing else running:
 2. Compare the slowdown against this machine. If any k is more than 4× this file's value, the 4×
    assumption is wrong: recompute L = 125 ms / k for `max_covered` and `max_integration_steps`.
 3. Check the count caps' time (150k structs, 250k ranges) against the apply deadline (2 s, D-068).
-4. Check the C6 keystroke p99 against the session and identity buckets (since D-068.3, its reduce,
-   estimate and apply part), and its whole time against the process bucket.
+4. Check the C6 keystroke p99 against the session and identity buckets (its own
+   full time), and that plus what it waited against the process bucket.
 5. Check `bytes_per_struct` and RSS / heap under glibc (macOS's allocator differs), and set
    `YJS_MEMORY_BUDGET_MB` from the host's free memory and C5's per-document estimates.
 6. Measure the reload of a HARD mirror against `load_deadline`.
@@ -582,7 +582,7 @@ the idle server + the budget × 1.6, so it was not re-measured.
 
 **D-093.1: a frame is charged its own apply.** The apply process measures each job from its read to the
 commit and returns it in APPLIED (`own µs`). The actor's frame time minus (the prove call − the worker's
-own time) is what the session and identity are charged (with D-068.3's split) and what the identity's
+own time) is what the session and identity are charged and what the identity's
 spend record counts; the wait for the apply slot and the pipe (`FrameParts::wait_ms`) is charged to the
 process bucket only.
 

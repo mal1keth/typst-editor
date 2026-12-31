@@ -217,7 +217,7 @@ describe("D-121.1/D-121.2: partial frames under ping and budget attacks", () => 
     const after = reader.messages.length;
     const start = Date.now();
     for (let seq = 1; seq <= 2; seq++) {
-      insertAndSend(writer, doc, 0, "y".repeat(330_000), { seq });
+      insertAndSend(writer, doc, 0, "y".repeat(1_200_000), { seq });
     }
     const first = await reader.next("update", { after, ms: 10_000 });
     await reader.next("update", { after: reader.messages.indexOf(first) + 1, ms: Math.max(1, 10_000 - (Date.now() - start)) });
@@ -640,7 +640,7 @@ describe.skipIf(process.env.PARITY_FINAL_RUN !== "1")(
   "D-127 (final run, release): an idle writer socket does not keep its largest frame's buffer",
   () => {
     const N = 10;
-    const CHARS = 2_000_000;
+    const CHARS = 8_000_000;
     const PARTS = 128;
 
     afterAll(stopAll);
