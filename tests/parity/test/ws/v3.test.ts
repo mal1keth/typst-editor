@@ -430,5 +430,26 @@ describe("protocol v3", () => {
       const a3 = (await o3.next("awareness")) as Extract<V3Msg, { kind: "text" }>;
       expect(a3.msg).toMatchObject(aware);
     });
+
+    it("the cursor of a connection that answers no ping goes, and it is closed; one that answers stays (D-551)", async () => {
+      const own = await startServer({ env: { ...ENV, YJS_TEST_LIMITS: "cursor_ping_every=300" } });
+      const ownDb = openDb(own);
+      const user = createUser(ownDb);
+      const p = createProject(own, ownDb, user, { [FILE]: INITIAL });
+      ownDb.close();
+      const cookie = await authCookie(user);
+      const open = (session: string, autoPong: boolean) => connectV3(own, p, FILE, { cookie, session, autoPong });
+      const stays = open("stays-session", true);
+      await stays.next("sync");
+      const lost = open("lost-session", false);
+      await lost.next("sync");
+      for (const c of [stays, lost]) c.sendText(JSON.stringify({ type: "awareness", selection: null }));
+      const cursor = (await stays.next("awareness")) as Extract<V3Msg, { kind: "text" }>;
+      expect(await lost.closed).toEqual({ code: 1013, reason: "Connection lost; reconnect" });
+      expect(stays.messages).toContainEqual({ kind: "text", msg: { type: "peers", others: true, left: cursor.msg.from } });
+      await sleep(1500);
+      expect(await Promise.race([stays.closed, sleep(0).then(() => "open")])).toBe("open");
+      await own.stop();
+    });
   });
 });

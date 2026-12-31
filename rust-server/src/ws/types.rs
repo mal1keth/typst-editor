@@ -1,6 +1,6 @@
 //! Messages between sockets, the registry and document actors.
 
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::sync::Arc;
 
 use tokio::sync::{mpsc, oneshot};
@@ -12,6 +12,8 @@ use super::persist::PersistResult;
 pub enum Out {
     Text(Arc<str>),
     Close(u16, String),
+    /// Asks the client for a sign of life (D-551).
+    Ping,
     /// The `saved` ack, written as a text. D-096: at most one waits in a socket's writer; a
     /// newer one replaces it (the latest seq wins), so a writer that never reads cannot pile them up.
     Saved(Arc<str>),
@@ -33,7 +35,7 @@ impl Out {
             Out::Text(t) | Out::Saved(t) | Out::Applied(t) => t.len(),
             Out::Binary(b) => b.len(),
             Out::Sync { head, shared, tail, fragment } => head.len() + tail.len() + shared.len().min(*fragment),
-            Out::Close(..) => 0,
+            Out::Close(..) | Out::Ping => 0,
         }
     }
 }
@@ -62,6 +64,8 @@ pub struct ConnInit {
     pub out: mpsc::UnboundedSender<Out>,
     /// Bytes handed to the writer and not yet written.
     pub queued: Arc<AtomicUsize>,
+    /// Set by the reader at every message, a pong too; cleared at every ping (D-551).
+    pub heard: Arc<AtomicBool>,
     pub permission: Permission,
     pub user: Option<WsUser>,
     /// Budget identity (D-086, `authorize::WsAuth::identity`).
@@ -100,6 +104,7 @@ pub enum DocCmd {
     Detach { conn_id: u64 },
     SaveTimer,
     GcTimer,
+    PingTimer,
     QuietTimer,
     PersistDone { job: u64, result: PersistResult },
     /// D-202: a recovery get/discard finished off the actor thread; `text` is the reply.

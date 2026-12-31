@@ -375,7 +375,7 @@ describe('switching the branch (D-521)', () => {
   });
 });
 
-describe('truncated trees are refused (D-415.4)', () => {
+describe('cut file lists are refused (D-415.4, D-524)', () => {
   beforeAll(freshOwner);
   it('E1: manual pull and auto-pull write nothing', async () => {
     const repo = fake.addRepo('octo/e1');
@@ -386,15 +386,25 @@ describe('truncated trees are refused (D-415.4)', () => {
     const before1 = diskFiles(projectDir(server, P1));
     const res = await pull(P1);
     expect(res.status).not.toBe(200);
-    expect(JSON.stringify(res.json())).toContain('partial file list');
+    expect(JSON.stringify(res.json())).toContain('GitHub lists only part of this repository');
     expect(diskFiles(projectDir(server, P1))).toEqual(before1);
     expect(lastSync(P1)).toBeNull();
 
     const P2 = linked(O, 'octo/e1', { 'a.typ': 'a\n' }, c1);
     const before2 = diskFiles(projectDir(server, P2));
-    await autoPull(P2);
+    const auto = (await autoPull(P2)).json<{ reason: string; error: string }>();
+    expect(auto.reason).toBe('error');
+    expect(auto.error).toContain('GitHub lists only part of this repository');
     expect(diskFiles(projectDir(server, P2))).toEqual(before2);
     expect(lastSync(P2)).toBe(c1);
+
+    const check = await request(server, 'GET', '/api/github/repos/octo/e1/check', { cookie: oCookie });
+    const imported = await request(server, 'POST', '/api/github/import', { cookie: oCookie, json: { repoFullName: 'octo/e1' } });
+    for (const refused of [check, imported]) {
+      expect(refused.status).toBe(502);
+      expect(refused.json<{ error: string }>().error).toContain('GitHub lists only part of this repository');
+    }
+    expect(db.prepare("SELECT id FROM projects WHERE owner_id = ? AND name = 'e1'").all(O)).toEqual([]);
   });
 });
 

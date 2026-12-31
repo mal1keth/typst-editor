@@ -11,7 +11,7 @@
 
 use std::collections::VecDeque;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -185,6 +185,8 @@ struct Conn {
     inflight_small: Option<[Inflight; 3]>,
     /// Cancelled when the share link that raised this socket's permission is revoked (D-079).
     revoke: CancellationToken,
+    /// `ConnInit::heard`.
+    heard: Arc<AtomicBool>,
     /// The socket's hold on its document for its shed key, released on drop (D-116).
     _slot: super::DocSlot,
 }
@@ -218,10 +220,12 @@ async fn connect(
     let (seq_key, owner_sid) = session_keys(user_id, a.auth.link_id.as_deref(), a.session.as_deref());
     let id = collab.next_conn_id();
     let revoke = CancellationToken::new();
+    let heard = Arc::new(AtomicBool::new(true));
     let init = ConnInit {
         id,
         out: out.clone(),
         queued: queued.clone(),
+        heard: heard.clone(),
         permission: a.auth.permission,
         user: a.auth.user.clone(),
         identity: a.auth.identity.clone(),
@@ -241,7 +245,7 @@ async fn connect(
     };
     let inflight = [socket, (doc.inflight, doc.inflight_cap), collab.ledger().inflight()];
     let frames = Arc::new(Semaphore::new(SOCKET_INFLIGHT_FRAMES));
-    Ok(Conn { id, project_id: a.project_id, permission: a.auth.permission, doc: doc.tx, frames, inflight, inflight_small, revoke, _slot: doc.slot })
+    Ok(Conn { id, project_id: a.project_id, permission: a.auth.permission, doc: doc.tx, frames, inflight, inflight_small, revoke, heard, _slot: doc.slot })
 }
 
 /// D-071.1, D-083: one of the socket's frame permits first, then permits for a frame of `len`
@@ -375,6 +379,7 @@ pub(super) async fn write_loop<S, M>(
             Out::Text(text) | Out::Saved(text) | Out::Applied(text) => M::from(Message::Text(shared_text(text))),
             Out::Binary(b) => M::from(Message::Binary(b)),
             Out::Sync { head, shared, tail, .. } => M::from(SyncFrame::new(head, shared, tail)),
+            Out::Ping => M::from(Message::Ping(Default::default())),
             Out::Close(code, reason) => M::from(Message::Close(Some(CloseFrame { code, reason: reason.into() }))),
         };
         let send = sink.send(msg);
@@ -499,6 +504,7 @@ where
             _ = tokio::time::sleep_until(deadline.unwrap_or_else(Instant::now)), if deadline.is_some() => return false,
             msg = stream.next() => msg,
         };
+        conn.heard.store(true, Ordering::Relaxed);
         let frame = match msg {
             None => return false,
             Some(Err(e)) => {
