@@ -2670,8 +2670,10 @@ Decision (amends D-009 on the manual pull, D-444.1, D-446.6, D-504, D-505, D-507
    holds more, the owner or everybody else with an account, until the history is back at 90 %. So somebody with a write link cannot push out the
    owner's history, and an owner who writes a lot doesn't erase the co-authors'; each side keeps nearly half. Before, accounts went by age alone.
    If the side that holds more has only the new entry left, the others give up nothing for it: the history is over its budget
-   until the next entry. Every prune reads the sizes of the whole history once, a quarter of a second for 150,000 entries.
+   until entries of that side or of visitors can go. The same holds for a visitor's new entry. Every prune reads the sizes of the
+   whole history once.
 Limits: everybody but the owner joins through a link, so co-authors can't be told from visitors with an account: one of those can still push out
-another's entries. A text and what replaced it are kept together or not at all. What somebody types into a file of the folder in the moment between the record and the
+another's entries. A text and what replaced it are kept together or not at all; if only one of the two is UTF-8, that one is kept and the
+panel shows no diff. What somebody types into a file of the folder in the moment between the record and the
 delete is lost, as it was. A pull that merges (D-411) records as before; what it removes is in the repository.
 Why: both removed text for good, and one link was enough to empty a project's history.

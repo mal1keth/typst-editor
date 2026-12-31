@@ -4,7 +4,7 @@
 pub mod diff;
 mod texts;
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex, MutexGuard};
@@ -187,34 +187,36 @@ pub(crate) fn prune_project(
     // 0 for a visitor, 1 for the owner, 2 for everybody else.
     let side = "(CASE WHEN h.user_id IS NULL THEN 0 ELSE 2 - (h.user_id = p.owner_id) END)";
     let from = "FROM edit_history h JOIN projects p ON p.id = h.project_id AND p.id = ?1";
-    // A text counts once for each side that has it.
-    let sums = format!(
-        "SELECT side, SUM(bytes) FROM (\
-           SELECT {side} AS side, {ENTRY_OVERHEAD} + length(CAST(COALESCE(h.summary, '') AS BLOB)) + (\
-             SELECT COALESCE(SUM(length(CAST(file_path AS BLOB)) + length(CAST(COALESCE(unified_diff, '') AS BLOB))), 0) \
-             FROM edit_history_files WHERE history_id = h.id) AS bytes {from} \
-           UNION ALL SELECT side, length(data) FROM (\
-             SELECT {side} AS side, f.before_id AS id {from} JOIN edit_history_files f ON f.history_id = h.id \
-             UNION SELECT {side}, f.after_id {from} JOIN edit_history_files f ON f.history_id = h.id\
-           ) JOIN history_texts USING (id)) GROUP BY side"
+    let newest_first = format!(
+        "SELECT {side}, h.id, {ENTRY_OVERHEAD} + length(CAST(COALESCE(h.summary, '') AS BLOB)) + (\
+           SELECT COALESCE(SUM(length(CAST(file_path AS BLOB)) + length(CAST(COALESCE(unified_diff, '') AS BLOB))), 0) \
+           FROM edit_history_files WHERE history_id = h.id) \
+         {from} ORDER BY h.id = ?2 DESC, h.created_at DESC, h.rowid DESC"
     );
-    let mut held = [0u64; 3];
-    for row in conn.prepare(&sums)?.query_map([project_id], |r| Ok((r.get::<_, u8>(0)?, r.get::<_, i64>(1)?)))? {
-        let (side, bytes) = row?;
-        held[side as usize] = bytes as u64;
-    }
-    let mut entries: [VecDeque<String>; 3] = Default::default();
-    let oldest_first = format!("SELECT {side}, h.id {from} WHERE h.id != ?2 ORDER BY h.created_at, h.rowid");
-    for row in conn.prepare(&oldest_first)?.query_map([project_id, keep_entry_id], |r| Ok((r.get::<_, u8>(0)?, r.get(1)?)))? {
-        let (side, id) = row?;
-        entries[side as usize].push_back(id);
+    let mut texts = conn.prepare(
+        "SELECT t.id, length(t.data) FROM edit_history_files f JOIN history_texts t ON t.id IN (f.before_id, f.after_id) \
+         WHERE f.history_id = ?1",
+    )?;
+    // What each side holds, and what it stops holding with each entry when all its older ones are gone.
+    let (mut held, mut seen) = ([0u64; 3], HashSet::new());
+    let mut entries: [Vec<(String, u64)>; 3] = Default::default();
+    for row in conn.prepare(&newest_first)?.query_map([project_id, keep_entry_id], |r| Ok((r.get::<_, u8>(0)?, r.get(1)?, r.get::<_, i64>(2)?)))? {
+        let (side, id, mut own): (_, String, _) = row?;
+        for text in texts.query_map([&id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))? {
+            let (text, size) = text?;
+            own += if seen.insert((side, text)) { size } else { 0 };
+        }
+        held[side as usize] += own as u64;
+        if id != keep_entry_id {
+            entries[side as usize].push((id, own as u64));
+        }
     }
     let mut deleted = 0;
     while bytes > target {
-        let side = if entries[0].is_empty() { 1 + usize::from(held[2] >= held[1]) } else { 0 };
-        let Some(id) = entries[side].pop_front() else { break };
+        let side = if held[0] > 0 { 0 } else { 1 + usize::from(held[2] >= held[1]) };
+        let Some((id, own)) = entries[side].pop() else { break };
+        held[side] -= own;
         let freed = delete_entry(conn, &id)?;
-        held[side] = held[side].saturating_sub(freed);
         bytes = bytes.saturating_sub(freed);
         cache_update(conn, project_id, |v| v.saturating_sub(freed));
         deleted += 1;
@@ -644,8 +646,10 @@ pub async fn group_files(db: &Db, project_id: String, group_id: String, path: Op
             .into_iter()
             .map(|(mut file, texts, mut diffs)| {
                 if let Some([before, after]) = texts {
+                    // The other text of a file that was replaced could not be kept.
+                    let half = file.diff_type == "modify" && before.is_some() != after.is_some();
                     let in_time = started.elapsed() < GROUP_DIFFS_MAX;
-                    let diff = if in_time { diff_of(&file.path, before.as_deref(), after.as_deref())? } else { None };
+                    let diff = if in_time && !half { diff_of(&file.path, before.as_deref(), after.as_deref())? } else { None };
                     file.too_large |= diff.is_none();
                     diffs.extend(diff);
                 }
@@ -1269,38 +1273,46 @@ mod tests {
             // The one just recorded stays, and doesn't push out others for its size.
             assert_eq!(left("uuv", 1), "1 2");
             assert_eq!(left("uvu", 1), "2");
+            assert_eq!(left("uv--", 1), "0 1 3");
             Ok(())
         })
         .unwrap();
     }
 
-    /// D-511.3: uploading files and deleting their folder makes one entry that holds all their texts.
+    /// D-511.3: what the owner gives up counts for the owner, also when the other's entry holds the same texts.
     #[tokio::test]
-    async fn a_large_entry_of_somebody_else_leaves_the_owner_a_share() {
+    async fn somebody_who_deletes_the_owners_folder_leaves_the_owner_a_share() {
         let (_d, db, _g) = db();
         db.call_blocking(|c| Ok(c.execute("INSERT INTO users (id, auth_provider_id, display_name) VALUES ('v', 'v', 'V')", [])?)).unwrap();
         let text = |n: usize| (0..200).map(|i| texts::hash(&format!("{n} {i}"))).map(|h| format!("{h:?}\n")).collect::<String>();
         let record = |user: &str, files| record_edit(&db, RecordEdit { user_id: Some(user.into()), ..edit(files) }, None);
-        for n in 0..4 {
+        for n in 0..8 {
+            record("u", vec![FileChange { old_content: None, ..modify(&format!("ch/{n}.typ"), "", &text(n)) }]).await.unwrap();
+        }
+        for n in 10..18 {
             record("u", vec![modify("main.typ", &text(n), &text(n + 1))]).await.unwrap();
         }
+        // 17 texts, and 4 more in the entry that deletes the first 8.
         let held = db.call_blocking(|c| Ok(project_history_bytes(c, "p")?)).unwrap();
-        REGULAR_BUDGET.store(held * 8 / 5, Ordering::Relaxed);
-        for _ in 0..4 {
-            let files: Vec<_> = (10..14).map(|n| delete(&format!("x/{n}.typ"), &text(n))).collect();
-            for f in files.clone() {
-                let new = FileChange { diff_type: DiffType::Create, new_content: f.old_content, old_content: None, path: f.path };
-                record("v", vec![new]).await.unwrap();
-            }
-            record("v", files).await.unwrap();
-        }
+        REGULAR_BUDGET.store(held * 20 / 17, Ordering::Relaxed);
+        record("v", (0..8).chain(20..24).map(|n| delete(&format!("ch/{n}.typ"), &text(n))).collect()).await.unwrap();
         REGULAR_BUDGET.store(64 * MIB, Ordering::Relaxed);
         db.call_blocking(|c| {
             let owners = "SELECT COUNT(*) FROM edit_history WHERE user_id = 'u'";
-            assert!(c.query_row(owners, [], |r| r.get::<_, i64>(0))? >= 2);
+            let left = c.query_row(owners, [], |r| r.get::<_, i64>(0))?;
+            assert!((10..16).contains(&left), "{left}");
             Ok(())
         })
         .unwrap();
+    }
+
+    /// The text that a file which isn't text replaced can be put back, but there is no diff to show.
+    #[tokio::test]
+    async fn a_change_with_one_text_missing_is_not_shown_as_emptying_the_file() {
+        let (_d, db, _g) = db();
+        record_edit(&db, edit(vec![FileChange { new_content: None, ..modify("main.typ", "a\n", "") }]), None).await.unwrap();
+        let shown = &diffs(&db).await[0];
+        assert!(shown.too_large && shown.diff.is_none() && shown.before.is_some());
     }
 
     /// D-511.2: one entry takes a bounded part of the budget however many files it has, and says what is missing.
