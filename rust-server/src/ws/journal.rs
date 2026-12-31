@@ -58,6 +58,7 @@ struct Head {
     boot: String,
     /// Each tab's client ids (D-050), oldest claim first.
     owners: Vec<(String, Vec<u64>)>,
+    edited: bool,
 }
 
 /// Who made a change.
@@ -104,6 +105,7 @@ pub struct Replayed {
     pub editors: Vec<Option<String>>,
     /// The text on disk is that save's, or that of a save which was cut short: nobody else wrote it.
     pub disk_known: bool,
+    edited: bool,
 }
 
 impl Journal {
@@ -153,14 +155,13 @@ impl Journal {
             self.remove();
             return None;
         };
-        self.edited = replayed.owners.claims().iter().any(|(_, clients)| !clients.is_empty())
-            || records.iter().any(|r| r.0 == UPDATE);
+        self.edited = replayed.edited || records.iter().any(|r| r.0 == UPDATE);
         Some(replayed)
     }
 
     /// Starts the file again from `state`, whose text must be the text on disk.
     pub fn start(&mut self, lineage: &str, owners: &Owners, state: &[u8]) {
-        let head = Head { lineage: lineage.to_owned(), boot: boot_id(), owners: owners.claims() };
+        let head = Head { lineage: lineage.to_owned(), boot: boot_id(), owners: owners.claims(), edited: self.edited };
         let Ok(head) = serde_json::to_vec(&head) else { return self.remove() };
         let bytes = [record(HEAD, &[&head]), record(STATE, &[state])].concat();
         let written = make_way(&self.root, &self.path)
@@ -308,7 +309,7 @@ fn replay(records: &[Record<'_>], doc: &Doc, text: &TextRef, disk: &str, max_cla
     }
     let mut seen = Vec::new();
     editors.retain(|e| !seen.contains(e) && (seen.push(e.clone()), true).1);
-    Some(Replayed { lineage: head.lineage, owners, recorded_text, editors, disk_known })
+    Some(Replayed { lineage: head.lineage, owners, recorded_text, editors, disk_known, edited: head.edited })
 }
 
 /// A file, a folder or a whole project (None) was deleted.

@@ -139,7 +139,9 @@ impl Actor {
             // The file has the only other copy.
             let (written, wait) = oneshot::channel();
             self.history.then(written);
-            let _ = self.env.handle.block_on(wait);
+            if self.env.handle.block_on(wait).is_err() {
+                return self.end();
+            }
         }
         if self.replace_text(&cur, &disk).is_some() || unrecorded {
             // Before any tab sees it.

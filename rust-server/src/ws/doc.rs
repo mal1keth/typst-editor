@@ -159,10 +159,12 @@ fn run(env: DocEnv, rx: mpsc::UnboundedReceiver<DocCmd>) {
     let (pool, handle) = (env.pool.clone(), env.handle.clone());
     let key = doc_key(&env.project_id, &env.file_path);
     let journal = Journal::new(&env.persist.storage, &env.project_id, &env.file_path);
+    let shutdown = env.persist.shutdown.clone();
     let served = std::panic::catch_unwind(AssertUnwindSafe(move || Actor::serve(env, rx)));
     if served.is_err() {
-        if let Ok(mut journal) = journal {
-            journal.remove(); // its state may be what panicked (D-512)
+        // Its state may be what panicked (D-512), unless the runtime was going away under it.
+        if let Some(mut journal) = journal.ok().filter(|_| !shutdown.is_triggered()) {
+            journal.remove();
         }
         // The mailbox and every socket's sender are dropped with the actor: each socket's reader
         // sees its document closed and closes itself 1011 (D-072). The next open rebuilds.
@@ -437,6 +439,9 @@ impl Actor {
         a.env.ledger.set_sockets(a.env.gen, 1);
         if let Some(kept) = kept {
             a.resume(kept);
+            if a.done {
+                return;
+            }
             a.report_clean();
         } else if !a.disk_behind {
             a.start_journal();

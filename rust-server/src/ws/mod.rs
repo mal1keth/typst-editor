@@ -976,13 +976,16 @@ impl Collab {
         };
         match done {
             Ok(Ok(true)) => tracing::info!("Yjs: settled {path:?} in project {project} after the restart"),
-            Ok(_) => tracing::error!("Yjs: could not settle {path:?} in project {project} after the restart"),
+            Ok(_) => {
+                tracing::error!("Yjs: could not settle {path:?} in project {project} after the restart");
+                journal::unmark_tried(&deps.storage, project, path); // the server lives
+            }
             Err(_) => tracing::error!("Yjs: settling {path:?} in project {project} takes over {SETTLE_TIMEOUT:?}; going on"),
         }
     }
 
     /// Opens the document, saves it and unloads it as a normal stop does; false if it cannot be opened
-    /// or saved. One that a quota refuses to save unloads by itself, as any other.
+    /// or saved, and then unloads by itself, as any other.
     async fn settle_one(self, project_id: String, path: String, guard: Weak<OwnedMutexGuard<()>>) -> bool {
         let conn = ConnInit {
             id: self.next_conn_id(),
@@ -1000,10 +1003,11 @@ impl Collab {
         let conn_id = conn.id;
         let Ok(doc) = self.open(&project_id, &path, conn).await else { return false };
         let _ = doc.tx.send(DocCmd::Detach { conn_id });
-        if let Some(saved) = ask(&doc.tx, |reply| DocCmd::Flush { held: Some(guard), reply }) {
+        if let Some(saved) = ask(&doc.tx, |reply| DocCmd::Flush { held: Some(guard.clone()), reply }) {
             let _ = saved.await;
         }
-        if self.live_text(&project_id, &path).await.is_some() {
+        // Not saved, or so late that somebody may have it open by now.
+        if self.live_text(&project_id, &path).await.is_some() || guard.upgrade().is_none() {
             return false;
         }
         match ask(&doc.tx, |reply| DocCmd::Shutdown { reply }) {
