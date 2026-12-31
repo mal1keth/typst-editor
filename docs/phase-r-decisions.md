@@ -2693,6 +2693,19 @@ figure that takes the line over 40 s stops publishing, and a download then has t
 all, and the preview waits meanwhile; figures that arrived are kept for the next try.
 Why: tens of megabytes of figures made every download on a slow line time out, though the page had them.
 
+## D-520: Lists from GitHub come in pages, and a refused sign-in or a used-up limit says so
+Decision:
+1. `GET /api/github/repos` takes `?page=` and asks GitHub for 100 repositories a page, the most it gives. The web loads a page more when the list is
+   short or scrolled near its end (`PagedList`). A search looks through the loaded names and goes on loading while it leaves the list short, so it finds
+   any repository. The import dialog and the GitHub panel use the same list. Amends D-414.
+2. When GitHub answers 401, or 403 or 429 about its rate limit, every GitHub route gives a sentence that says what to do: as the error of a 502, or
+   where that route puts GitHub's own message. Before, it was "Internal Server Error" or "Cannot access repository". The account settings have a
+   "Reconnect" link, the way back for both kinds of account: an email account that signs in with GitHub instead gets a new, empty account.
+3. Linking a project uses the repository's default branch, not always `main`.
+Why not GitHub's search: it can't be limited to the repositories an account can reach (only to named owners), and has its own limit of 30 a minute.
+Limits: the end is a page that brings nothing new, so every full read costs a call more. A repository updated while the pages are read can be
+missed until the list is opened again. A search for a name that isn't there reads every page, 30 calls for 3,000 repositories, of the 5,000 an hour an account has.
+
 ## D-512: A document's Yjs state is kept over restarts
 Decision:
 1. The state is in `DATA_DIR/live/<projectId>/<path>`, from the moment a document is opened (`rust-server/src/ws/journal.rs`). The file

@@ -239,18 +239,15 @@ describe("GitHubPanel push", () => {
 describe("GitHubPanel link", () => {
   it("links the chosen repository, pulls it, and unlinks it after asking", async () => {
     mocks.status.mockResolvedValueOnce({ linked: false });
-    mocks.repos.mockResolvedValue([{ fullName: "o/r" }, { fullName: "o/s" }]);
+    mocks.repos.mockResolvedValue([{ fullName: "o/r" }, { fullName: "o/s", defaultBranch: "trunk" }]);
     mocks.pullPreview.mockResolvedValue({ remoteSha: "s", localToken: "t", unpushed: [] });
     await mount();
-    const select = container.querySelector("select")!;
-    expect([...select.options].map((o) => o.textContent)).toEqual(["Select a repo…", "o/r", "o/s"]);
-    expect(button("Link & Pull").disabled).toBe(true);
-    await act(async () => {
-      select.value = "o/s";
-      select.dispatchEvent(new window.Event("change", { bubbles: true }));
-    });
+    expect(button("Link & Pull")).toBeUndefined();
+    await click("o/r");
+    await click("Choose another");
+    await click("o/s");
     await click("Link & Pull");
-    expect(mocks.link).toHaveBeenCalledWith("p1", "o/s");
+    expect(mocks.link.mock.calls).toEqual([["p1", "o/s", "trunk"]]);
     expect(mocks.pull).toHaveBeenCalledTimes(1);
     expect(onPullComplete).toHaveBeenCalledTimes(1);
     expect(button("Pull").disabled).toBe(false);

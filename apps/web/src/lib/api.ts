@@ -121,7 +121,8 @@ export const api = {
       downloadUrl(`${BASE}/projects/${projectId}/download/${encodeFilePath(path)}`, path.split("/").pop() || path),
   },
   github: {
-    repos: () => request<GithubRepo[]>("/github/repos"),
+    /** 100 a page, from 1; fewer on the last. */
+    repos: (page: number) => request<GithubRepo[]>(`/github/repos?page=${page}`),
     link: (projectId: string, repoFullName: string, branch?: string) =>
       send<Ok>("POST", githubPath(projectId, "link"), { repoFullName, branch }),
     unlink: (projectId: string) => send<Ok>("POST", githubPath(projectId, "unlink")),

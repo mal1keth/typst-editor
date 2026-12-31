@@ -64,18 +64,10 @@ export function AccountSettings({ user, onClose }: Props) {
           </div>
           <div>
             <span className="text-muted">GitHub: </span>
-            {user.hasGithub ? (
-              <span className="text-success">
-                {user.githubLogin} (connected)
-              </span>
-            ) : (
-              <a
-                href="/api/auth/connect-github"
-                className="text-accent hover:underline"
-              >
-                Connect GitHub
-              </a>
-            )}
+            {user.hasGithub && <span className="text-success">{user.githubLogin} (connected) </span>}
+            <a href="/api/auth/connect-github" className="text-accent hover:underline">
+              {user.hasGithub ? "Reconnect" : "Connect GitHub"}
+            </a>
           </div>
         </div>
 

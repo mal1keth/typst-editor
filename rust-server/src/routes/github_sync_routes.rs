@@ -157,7 +157,7 @@ async fn auto_pull_inner(
     project_id: &str,
     user_id: &str,
 ) -> Result<Value, String> {
-    let gm = |e: GithubError| e.message;
+    let gm = |e: GithubError| app_msg(&e.into());
     let am = |e: AppError| app_msg(&e);
     let repo = r.repo().map_err(gm)?;
     let remote = gh.branch_head(&r.owner, repo, branch).await.map_err(gm)?;
@@ -421,13 +421,7 @@ pub(super) async fn run_import(state: AppState, user_id: String, token: String, 
         let full = opt_str(&body, "repoFullName")?.unwrap_or("").to_string();
         let r = Repo::parse(&full);
         let gh = client(&state, &token);
-        let repo_data = match r.repo() {
-            Ok(repo) => gh.get_repo(&r.owner, repo).await.ok(),
-            Err(_) => None,
-        };
-        let Some(repo_data) = repo_data else {
-            return Err(no_repo_access());
-        };
+        let repo_data = async { gh.get_repo(&r.owner, r.repo()?).await }.await.map_err(no_repo_access)?;
         let repo = r.repo()?;
         let default_branch = str_of(&repo_data, "default_branch").filter(|b| !b.is_empty()).unwrap_or("main");
         let branch = text_or(&body, "branch", default_branch)?;
