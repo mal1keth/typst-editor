@@ -282,13 +282,13 @@ describe('GET /api/github/projects/:id/github/push/preview', () => {
     const start = fake.log.length;
     const res = await ask(P);
     expect(res.status).toBe(200);
-    const files = res.json().files as Array<{ path: string; diffType: string; unifiedDiff: string | null; tooLarge: boolean }>;
+    const { files, skipped } = res.json<{ files: Array<{ path: string; diffType: string; unifiedDiff: string | null; tooLarge: boolean }>; skipped: string[] }>();
     expect([...files].sort(byPath).map((f) => [f.path, f.diffType, f.unifiedDiff?.split('@@\n')[1] ?? null, f.tooLarge])).toEqual([
       ['gone.typ', 'delete', '-bye\n', false],
       ['main.typ', 'modify', '-= One\n+= Two\n', false],
       ['pic.png', 'create', null, false],
     ]);
-    expect(res.json().skipped).toEqual([]);
+    expect(skipped).toEqual([]);
     expect(writes(fake.log.slice(start))).toEqual([]);
     expect(lastSync(P).s).toBe(c);
   });
