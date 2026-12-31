@@ -1,9 +1,10 @@
 export interface FilesAll {
   /** A binary file's `content` is base64; with `?binaries=listed` there is none. */
   files: Array<{ path: string; version?: string } & ({ binary: false; content: string } | { binary: true; content?: string })>;
-  /** Binary files left out because they are larger than maxBinaryBytes. Both are missing from a server before D-506. */
+  /** Binary files left out because they are larger than maxBinaryBytes, or maxFontBytes. */
   tooLarge?: string[];
   maxBinaryBytes?: number;
+  maxFontBytes?: number;
 }
 
 /** The files-all URL for a project, shared project or template. */
