@@ -18,6 +18,9 @@ const filters = [
 ] as const;
 
 interface FormProps {
+  /** Where its text is kept in `texts` while it isn't sent. */
+  name: string;
+  texts: Map<string, string>;
   label: string;
   submit: string;
   initial?: string;
@@ -26,8 +29,12 @@ interface FormProps {
   onCancel: () => void;
 }
 
-function CommentForm({ label, submit, initial = "", onSubmit, onCancel }: FormProps) {
-  const [body, setBody] = useState(initial);
+function CommentForm({ name, texts, label, submit, initial = "", onSubmit, onCancel }: FormProps) {
+  const cancel = () => {
+    texts.delete(name);
+    onCancel();
+  };
+  const [body, setBody] = useState(texts.get(name) ?? initial);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const send = async () => {
@@ -36,6 +43,7 @@ function CommentForm({ label, submit, initial = "", onSubmit, onCancel }: FormPr
     setError(null);
     try {
       await onSubmit(body);
+      texts.delete(name);
     } catch (e) {
       setError((e as Error).message);
       setBusy(false);
@@ -54,7 +62,7 @@ function CommentForm({ label, submit, initial = "", onSubmit, onCancel }: FormPr
           e.stopPropagation();
           e.preventDefault();
           void send();
-        } else if (e.key === "Escape" && body === initial) onCancel();
+        } else if (e.key === "Escape" && body === initial) cancel();
       }}
     >
       <textarea
@@ -64,7 +72,10 @@ function CommentForm({ label, submit, initial = "", onSubmit, onCancel }: FormPr
         rows={3}
         maxLength={MAX_BODY}
         value={body}
-        onChange={(e) => setBody(e.target.value)}
+        onChange={(e) => {
+          setBody(e.target.value);
+          texts.set(name, e.target.value);
+        }}
         className="w-full resize-y rounded-control border border-control bg-surface px-2 py-1.5 text-base text-ink placeholder:text-subtle sm:text-[13px] sm:leading-5"
       />
       {error && <Notice tone="danger">{error}</Notice>}
@@ -72,7 +83,7 @@ function CommentForm({ label, submit, initial = "", onSubmit, onCancel }: FormPr
         <Button type="submit" variant="primary" loading={busy} disabled={!body.trim()}>
           {submit}
         </Button>
-        <Button variant="ghost" onClick={onCancel}>
+        <Button variant="ghost" onClick={cancel}>
           Cancel
         </Button>
       </div>
@@ -106,8 +117,7 @@ interface Props {
 /** The project's comments (D-541): those of the open file first, as they come in its text. */
 export function CommentsPanel({ projectId, shareToken, comments, activeFilePath, paths, placed, selected, onSelect, onShow, draft, onDraftEnd, onClose }: Props) {
   const [filter, setFilter] = useState<"open" | "resolved">("open");
-  /** The forms open under threads: replies (`comment` null) and changes. */
-  const [forms, setForms] = useState<{ thread: number; comment: number | null }[]>([]);
+  const { threads, admin, refresh, write, forms, setForms, texts } = comments;
   const writing = (thread: number, comment: number | null) => forms.some((f) => f.thread === thread && f.comment === comment);
   const openForm = (thread: number, comment: number | null) => setForms((now) => [...now, { thread, comment }]);
   const closeForm = (thread: number, comment: number | null) => {
@@ -116,7 +126,6 @@ export function CommentsPanel({ projectId, shareToken, comments, activeFilePath,
   };
   const [error, setError] = useState<string | null>(null);
   const listRef = useRef<HTMLDivElement>(null);
-  const { threads, admin, refresh, write } = comments;
 
   // The socket of the open file tells of changes; without one, opening the panel reads them.
   useEffect(() => void refresh(null), [refresh]);
@@ -199,6 +208,8 @@ export function CommentsPanel({ projectId, shareToken, comments, activeFilePath,
                 </p>
                 {writing(t.id, c.id) ? (
                   <CommentForm
+                    name={`${c.id}`}
+                    texts={texts}
                     label="Change your comment"
                     submit="Save"
                     initial={c.body}
@@ -237,6 +248,8 @@ export function CommentsPanel({ projectId, shareToken, comments, activeFilePath,
           </ul>
           {writing(t.id, null) ? (
             <CommentForm
+              name={`reply ${t.id}`}
+              texts={texts}
               label="Reply"
               submit="Reply"
               onCancel={() => closeForm(t.id, null)}
@@ -281,6 +294,8 @@ export function CommentsPanel({ projectId, shareToken, comments, activeFilePath,
           <div className="flex flex-col gap-2 rounded-card border border-warning bg-surface p-2.5">
             <Quote>{draft.words[1]}</Quote>
             <CommentForm
+              name="new"
+              texts={texts}
               label="New comment"
               submit="Comment"
               onCancel={() => (onDraftEnd(), focus(selected))}

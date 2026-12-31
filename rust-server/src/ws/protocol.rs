@@ -78,6 +78,7 @@ pub const TOO_COSTLY_RESET: &str = "Update too costly to apply; document reset";
 /// not the document was reset); never counted by the web client's W-1.
 pub const SIZE_LIMIT: &str = "Document too large; reconnect";
 pub const SERVER_BUSY: &str = "Server busy; reconnect";
+pub const LOST: &str = "Connection lost; reconnect";
 
 /// The `type` of a text frame when it is a JSON object whose `type` is a string (v3 uses it to
 /// refuse a text frame of type "update"). Same parse as `parse_client_frame`: a BOM, bad JSON
@@ -632,6 +633,11 @@ pub fn awareness_msg(mut msg: serde_json::Map<String, serde_json::Value>, from: 
 pub fn peers_msg(others: bool, left: Option<u64>) -> String {
     let left = left.map_or(String::new(), |id| format!(r#","left":{id}"#));
     format!(r#"{{"type":"peers","others":{others}{left}}}"#)
+}
+
+/// D-540: `{type: "comments", thread}`: the thread changed, or (null) any of them. The tab asks for it over HTTP.
+pub fn comments_msg(thread: Option<i64>) -> String {
+    serde_json::json!({ "type": "comments", "thread": thread }).to_string()
 }
 
 /// A number printed like JavaScript's `String(n)` (Number::toString, ECMA-262 §6.1.6.1.20).

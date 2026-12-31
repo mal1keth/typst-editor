@@ -73,8 +73,9 @@ pub async fn project_owner_is_guest(db: &Db, project_id: &str) -> Result<bool, A
     Ok(db.query_opt(SQL, [project_id.to_owned()], |r| r.get(0)).await?.unwrap_or(false))
 }
 
-/// The project's edit-history bytes (D-443.3), read through a short-lived read-only connection to the
-/// database in the data directory (callers hold only the storage). No database file: 0.
+/// The bytes of the project's edit history (D-443.3) and comments (D-540), read through a short-lived
+/// read-only connection to the database in the data directory (callers hold only the storage). No
+/// database file: 0.
 fn history_bytes(storage: &Storage, project_id: &str) -> Result<u64, AppError> {
     let path = storage.data_dir().join("db.sqlite");
     if !path.exists() {
@@ -85,7 +86,7 @@ fn history_bytes(storage: &Storage, project_id: &str) -> Result<u64, AppError> {
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
     conn.busy_timeout(std::time::Duration::from_millis(5000))?;
-    Ok(crate::history::project_history_bytes(&conn, project_id)?)
+    Ok(crate::history::project_history_bytes(&conn, project_id)? + crate::routes::comments::project_bytes(&conn, project_id)?)
 }
 
 /// Create a guest account (a real users row) and return its id.

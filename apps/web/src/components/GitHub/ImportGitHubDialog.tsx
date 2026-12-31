@@ -94,7 +94,10 @@ export function ImportGitHubDialog({ onClose, onImported }: Props) {
         {selectedRepo && (
           <div className="space-y-4">
             <button
-              onClick={() => setSelectedRepo(null)}
+              onClick={() => {
+                setSelectedRepo(null);
+                setError(null);
+              }}
               className="text-sm text-muted hover:text-ink"
             >
               &larr; Back to repo list

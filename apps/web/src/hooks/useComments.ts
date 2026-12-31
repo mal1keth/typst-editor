@@ -98,5 +98,11 @@ export function useComments(projectId: string, shareToken: string | undefined, e
     [projectId, shareToken, take],
   );
 
-  return { ...comments, denied, refresh, write, move };
+  // What is being written outlasts the list, which is taken away when it is closed.
+  /** The forms open under threads: replies (`comment` null) and changes. */
+  const [forms, setForms] = useState<{ thread: number; comment: number | null }[]>([]);
+  /** The text of each form that has been typed in, by its name. */
+  const [texts] = useState(() => new Map<string, string>());
+
+  return { ...comments, forms, setForms, texts, denied, refresh, write, move };
 }

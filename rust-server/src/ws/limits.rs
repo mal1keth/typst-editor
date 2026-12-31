@@ -192,6 +192,8 @@ limits! { config:
     reader_pool_pct: u64 = config.yjs_reader_pool_pct,
     /// A socket that does not finish its close handshake within this is dropped.
     close_timeout: Duration = Duration::from_secs(30),
+    /// D-551: how often a socket whose cursor others see is pinged.
+    cursor_ping_every: Duration = Duration::from_secs(15),
     /// How long shutdown waits for the guard.
     shutdown_guard_wait: Duration = Duration::from_secs(1),
 

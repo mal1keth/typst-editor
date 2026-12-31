@@ -27,12 +27,14 @@ let stored: CommentThread[];
 
 let root: Root;
 let host: HTMLElement;
+let closed = false;
 let props: Partial<Parameters<typeof CommentsPanel>[0]>;
 const collab = {} as CollabState;
 const settled = () => new Promise((resolve) => setTimeout(resolve, 5));
 
 function Harness({ shareToken }: { shareToken?: string }) {
   const comments = useComments("p", shareToken, true, collab);
+  if (closed) return null;
   return (
     <CommentsPanel
       projectId="p" shareToken={shareToken} comments={comments} activeFilePath="main.typ" paths={["main.typ", "b.typ"]} placed={[20, 10]}
@@ -161,4 +163,27 @@ it("offers to change and delete only what the server allows, and starts a thread
   expect(start).toHaveBeenCalledWith("p", undefined, { ...(draft("another") as object), body: "look here" });
   expect(props.onDraftEnd).toHaveBeenCalled();
   expect(props.onSelect).toHaveBeenCalledWith(90);
+});
+
+it("keeps what is being written while the list is closed, until it is sent or cancelled", async () => {
+  stored = [thread(10)];
+  props = { draft: { path: "main.typ", anchor: stored[0].anchor, words: ["", "picked", ""] } };
+  await render();
+  await type("a new one");
+  await click("Reply", cards()[0]);
+  const texts = () => [...host.querySelectorAll("textarea")].map((area) => area.value);
+  const area = cards()[0].querySelector("textarea")!;
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(area, "a reply");
+    area.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  closed = true;
+  await render();
+  expect(texts()).toEqual([]);
+  closed = false;
+  await render();
+  expect(texts()).toEqual(["a new one", "a reply"]);
+  await click("Cancel", cards()[0]);
+  await click("Reply", cards()[0]);
+  expect(texts()).toEqual(["a new one", ""]);
 });

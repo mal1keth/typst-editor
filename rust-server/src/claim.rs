@@ -62,6 +62,7 @@ pub async fn claim_guest_projects(
                 "UPDATE edit_history SET user_id = ?1 WHERE user_id = ?2",
                 params![u, g],
             )?;
+            tx.execute("UPDATE comments SET user_id = ?1 WHERE user_id = ?2", params![u, g])?;
             // The guest's share links, which delete_user_rows deletes: revoked below (D-079).
             let links = tx
                 .prepare("SELECT project_id, id FROM share_links WHERE created_by = ?1")?
@@ -333,6 +334,7 @@ mod tests {
                 "p1",
                 conn_id,
                 None,
+                true,
                 out,
                 Arc::new(AtomicUsize::new(0)),
                 Some(link.to_owned()),
