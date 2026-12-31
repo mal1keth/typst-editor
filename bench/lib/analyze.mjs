@@ -85,7 +85,7 @@ export function resourceTotals(resources) {
 
 /** Phases of the load stacked bar, in critical-path order. */
 export const LOAD_PHASES = [
-  "appBoot", "projectAndFile", "toCompileStart", "workerQueue", "compilerInit", "fontsDefault", "fontsBundled",
+  "appBoot", "projectAndFile", "toCompileStart", "workerQueue", "compilerInit", "fontsDefault",
   "filesFetch", "vfsAdd", "reset", "addSource", "compile", "transfer", "typingWait", "rendererInit",
   "pagesInfo", "commitGap", "raf", "renderPage", "other",
 ];
@@ -107,7 +107,6 @@ export function loadBreakdown(entries, attached, { resources = [], workerResourc
   const queue = bySeq("tp:worker:queue");
   const init = first("tp:worker:init");
   const fontsDefault = first("tp:worker:fonts-default");
-  const fontsBundled = first("tp:worker:fonts-bundled");
   const mount = first("tp:worker:mount");
   const filesFetch = first("tp:worker:files-fetch");
   const vfsAdd = first("tp:worker:vfs-add");
@@ -129,7 +128,7 @@ export function loadBreakdown(entries, attached, { resources = [], workerResourc
   const rendererWasm = resources.find((r) => r.kind === "renderer-wasm") ?? null;
 
   const ttfp = attached ? attached.startTime : null;
-  const initOther = init ? Math.max(0, init.duration - (dur(fontsDefault) || 0) - (dur(fontsBundled) || 0)) : null;
+  const initOther = init ? Math.max(0, init.duration - (dur(fontsDefault) || 0)) : null;
 
   // Stacked-bar segments (durations), "other" = whatever the named phases leave unexplained.
   const appBoot = projectLoad ? projectLoad.startTime : null;
@@ -139,7 +138,7 @@ export function loadBreakdown(entries, attached, { resources = [], workerResourc
   const commitGap = commit && raf ? Math.max(0, raf.startTime - commit.startTime) : null;
   const seg = {
     appBoot, projectAndFile, toCompileStart,
-    workerQueue: dur(queue), compilerInit: initOther, fontsDefault: dur(fontsDefault), fontsBundled: dur(fontsBundled),
+    workerQueue: dur(queue), compilerInit: initOther, fontsDefault: dur(fontsDefault),
     filesFetch: dur(filesFetch), vfsAdd: dur(vfsAdd), reset: dur(reset), addSource: dur(addSource), compile: dur(compile),
     transfer: dur(transfer), typingWait: dur(typingWait), rendererInit: dur(rendererInit), pagesInfo: dur(pagesInfo),
     commitGap, raf: dur(raf), renderPage: dur(renderPage),

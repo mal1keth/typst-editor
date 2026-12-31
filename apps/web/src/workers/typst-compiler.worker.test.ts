@@ -6,16 +6,21 @@ vi.mock("@myriaddreamin/typst.ts", async (original) => ({
   createTypstCompiler: () => {
     const files: Record<string, string> = {};
     return {
-      init: (options: { beforeBuild: ((stage: null, ctx: null) => Promise<void>)[] }) => start(options.beforeBuild.at(-1)!),
+      init: () => start(),
       reset: async () => {},
       withIncrementalServer: (run: (server: object) => Promise<void>) => run({ setAttachDebugInfo() {}, reset() {} }),
       addSource: (path: string, text: string) => void (files[path] = text),
       mapShadow: (path: string, bytes: Uint8Array) => void (files[path] = new TextDecoder().decode(bytes)),
-      setFonts: (fonts: { families: string[] }) => void (projectFonts = fonts.families),
+      setFonts: (fonts: { families: string[] }) => void (projectFonts = fonts.families.slice(0, -21)),
       unmapShadow: (path: string) => void delete files[path],
       compile: async () => {
         if ("/crashes.typ" in files) for (const font of usedFonts) font();
         if ("/crashes.typ" in files) throw new WebAssembly.RuntimeError("Unreachable code should not be executed");
+        try {
+          if ("/noto.typ" in files) usedFonts.at(-4)!();
+        } catch {
+          // The compiler takes another font.
+        }
         return "/fails.typ" in files
           ? { diagnostics: [{ path: "/fails.typ", severity: "error", range: "0:7-0:16", message: NO_FILE }] }
           : { result: new TextEncoder().encode(JSON.stringify(files)) };
@@ -24,7 +29,7 @@ vi.mock("@myriaddreamin/typst.ts", async (original) => ({
   },
 }));
 
-/** The families the compiler was last given; a font file here is the head of one without tables, then the name of its family or "damaged". */
+/** The families the compiler was last given, without the app's 21, which come last; a font file here is the head of one without tables, then the name of its family or "damaged". */
 let projectFonts: string[];
 let usedFonts: (() => unknown)[] = [];
 const FONT_HEAD = "\0".repeat(12);
@@ -45,11 +50,12 @@ vi.mock("@typst-editor/typst-ts-web-compiler", () => ({
 }));
 
 const NO_FILE = vi.hoisted(() => "failed to load file (access denied), hints: cannot read file outside of project root");
-/** Starts the compiler; may run the step that adds the Noto Sans faces. */
-let start: (addNoto: (stage: null, ctx: null) => Promise<void>) => Promise<void>;
+/** Starts the compiler. */
+let start: () => Promise<void>;
 const LOAD_FAILED = "Could not load the project's files. Try again.";
-/** Answer the fonts and files-all. */
-let fonts: () => Promise<Response>;
+/** Answers the fonts, asked for ahead or by the compiler. */
+const fontServer = vi.fn<(name: string) => { status: number; response: ArrayBuffer }>();
+/** Answers files-all. */
 let server: (signal: AbortSignal, listed: boolean) => Promise<Response>;
 /** Answers the file route. */
 const fileRoute = vi.fn<(path: string) => Promise<Response>>();
@@ -59,6 +65,10 @@ vi.mock("@/lib/collaboration/registry", () => ({ unsavedTexts: () => unsaved }))
 let makePdf: typeof import("@/hooks/useTypstCompiler").makePdf;
 const onOffline = vi.fn();
 
+const fontName = (url: string | URL) => String(url).split("/").pop()!;
+const offline = () => {
+  throw new TypeError("Failed to fetch");
+};
 const unreachable = async () => Promise.reject(new TypeError("Failed to fetch"));
 const answer = (paths: string[], tooLarge: string[] = []) => async () =>
   Response.json({ files: paths.map((path) => ({ path, content: "loaded", binary: false })), tooLarge, maxBinaryBytes: 5 * 2 ** 20 });
@@ -84,7 +94,7 @@ beforeEach(async () => {
   vi.resetModules();
   onOffline.mockClear();
   start = async () => {};
-  fonts = unreachable;
+  fontServer.mockReset().mockReturnValue({ status: 200, response: new TextEncoder().encode("OTTO").buffer });
   unsaved = [];
   projectFonts = [];
   fileRoute.mockReset();
@@ -94,10 +104,18 @@ beforeEach(async () => {
   vi.stubGlobal("self", Object.assign(page, { location: { origin: "http://localhost" } }));
   const realFetch = fetch;
   vi.stubGlobal("fetch", (url: string, init?: RequestInit) => {
-    if (url.startsWith("data:")) return realFetch(url);
+    if (String(url).startsWith("data:")) return realFetch(url);
     if (init?.signal?.aborted) return unreachable();
-    const [, all, query, file] = /^\/api\/projects\/\w+\/files(?:(-all)(\?binaries=listed)?|\/(.+))$/.exec(url) ?? [];
-    return all ? server(init!.signal!, !!query) : file ? fileRoute(file) : fonts();
+    const [, all, query, file] = /^\/api\/projects\/\w+\/files(?:(-all)(\?binaries=listed)?|\/(.+))$/.exec(String(url)) ?? [];
+    return all ? server(init!.signal!, !!query) : file ? fileRoute(file) : Promise.resolve(url).then((u) => {
+      const { status, response } = fontServer(fontName(u));
+      return new Response(response, { status });
+    });
+  });
+  vi.stubGlobal("XMLHttpRequest", class {
+    url = "";
+    open = (_: string, url: string) => void (this.url = url);
+    send = () => void Object.assign(this, fontServer(fontName(this.url)));
   });
   vi.stubGlobal("Worker", function () {
     return Object.assign(worker, { postMessage: (data: unknown) => page.onmessage?.({ data }) });
@@ -266,10 +284,11 @@ it("works with a server that doesn't say what it left out", async () => {
 
 it.each([
   ["the compiler", "compiler", () => (start = unreachable)],
-  ["a font, for lack of a connection,", "compiler", () => (start = (addNoto) => addNoto(null, null))],
+  ["a font the document uses", "font", () => ((server = answer(["noto.typ"])), fontServer.mockImplementation(offline))],
+  ["a font the document uses, which the server doesn't have,", "font", () => ((server = answer(["noto.typ"])), fontServer.mockReturnValue({ status: 404, response: new ArrayBuffer() }))],
+  ["no font the document uses", undefined, () => fontServer.mockImplementation(offline)],
   ["the project's files", "files", () => (server = unreachable)],
   ["the project's files, after they had been,", "files", async () => (await openProject(), (server = unreachable))],
-  ["no Noto Sans, which the server doesn't have,", undefined, () => ((start = (addNoto) => addNoto(null, null)), (fonts = async () => new Response("", { status: 404 })))],
 ])("says when %s could not be loaded, rather than calling it an error in the document", async (_, notLoaded, fail) => {
   server = online;
   await fail();
@@ -277,4 +296,50 @@ it.each([
   Object.assign(new Worker(""), { onmessage: replies }).postMessage({ type: "compile", projectId: "p", needsMount: true, mainFilePath: "main.typ" });
   await vi.advanceTimersByTimeAsync(5000);
   expect(replies.mock.lastCall![0].data).toMatchObject(notLoaded ? { type: "error", notLoaded } : { success: true });
+});
+
+it("loads the fonts a document uses, and those of plain markup once a page is drawn", async () => {
+  server = answer(["noto.typ"]);
+  const replies = vi.fn();
+  const worker = Object.assign(new Worker(""), { onmessage: replies });
+  const asked: string[] = [];
+  let line = false;
+  fontServer.mockImplementation((name) => {
+    asked.push(name);
+    return line ? { status: 200, response: new TextEncoder().encode("OTTO").buffer } : offline();
+  });
+  /** The reply to a compile of `text`, the fonts asked for before it, and those after it. */
+  const compile = async (text: string) => {
+    asked.length = 0;
+    let before = 0;
+    replies.mockClear().mockImplementation(() => void (before = asked.length));
+    worker.postMessage({ type: "compile", projectId: "p", mainFilePath: "noto.typ", activeFilePath: "noto.typ", activeFileContent: text });
+    await vi.advanceTimersByTimeAsync(100);
+    const { type, notLoaded } = replies.mock.lastCall![0].data;
+    return [notLoaded ?? type, asked.slice(0, before), asked.slice(before)];
+  };
+  const first = ["LibertinusSerif-Regular.otf", "LibertinusSerif-Bold.otf"];
+  const noto = ["NotoSans-Regular.ttf"];
+  expect(await compile("one")).toEqual(["font", [...first, ...noto], []]);
+  // Offline, only another text is compiled again: it may do without the font.
+  expect(await compile("one")).toEqual(["font", noto, []]);
+  expect(await compile("two")).toEqual(["font", [...noto, ...noto], []]);
+  line = true;
+  const markup = [/^LibertinusSerif-Italic/, /^LibertinusSerif-BoldItalic/, /^DejaVuSansMono/, /^DejaVuSansMono-Bold/, /^DejaVuSansMono-Oblique/, /^NewCMMath-Book/];
+  expect(await compile("two")).toEqual(["compiled", noto, markup.map((name) => expect.stringMatching(name))]);
+  expect(await compile("three")).toEqual(["compiled", [], []]);
+});
+
+it("stops giving the compiler its fonts anew after fifty texts without a font", async () => {
+  server = answer(["noto.typ"]);
+  fontServer.mockImplementation(offline);
+  const worker = Object.assign(new Worker(""), { onmessage: () => {} });
+  let given = 0;
+  for (let i = 0; i < 60; i++) {
+    const before = usedFonts;
+    worker.postMessage({ type: "compile", projectId: "p", mainFilePath: "noto.typ", activeFilePath: "noto.typ", activeFileContent: `${i}` });
+    await vi.advanceTimersByTimeAsync(10);
+    if (usedFonts !== before) given++;
+  }
+  expect(given).toBe(51);
 });
