@@ -556,6 +556,7 @@ async fn open_link(state: &AppState, headers: &HeaderMap, token: &str) -> Result
             return Err(removed_from_project());
         }
     }
+    state.collab.settled(&link.project_id).await;
     Ok(link)
 }
 

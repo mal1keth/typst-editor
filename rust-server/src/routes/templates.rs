@@ -42,7 +42,9 @@ async fn template_for(state: &AppState, slug: &str) -> Result<ProjectRow, AppErr
     if !is_valid_template_slug(slug) {
         return Err(gone());
     }
-    find_template(&state.db, slug).await?.ok_or_else(gone)
+    let template = find_template(&state.db, slug).await?.ok_or_else(gone)?;
+    state.collab.settled(&template.id).await;
+    Ok(template)
 }
 
 async fn list(State(state): State<AppState>) -> Result<Json<Value>, AppError> {

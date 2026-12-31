@@ -7,7 +7,7 @@ import { pathToFileURL } from "node:url";
 import WsWebSocket from "ws";
 import * as Y from "yjs";
 import { REPO_ROOT } from "./util.js";
-import { startServer, type TestServer } from "./server.js";
+import { forgetDocuments, startServer, type TestServer } from "./server.js";
 
 /** The parts of yjs-setup.ts these tests use. */
 export interface ClientCollab {
@@ -425,10 +425,11 @@ export function type(collab: ClientCollab, at: number, text: string): void {
 
 /**
  * A crash and restart: SIGKILLs the server and starts a new one on the same port and data dir
- * (its env kept, `env` merged over it). Documents in memory are lost; the files stay.
+ * (its env kept, `env` merged over it). Its documents are lost (forgetDocuments); the files stay.
  */
 export async function restart(server: TestServer, env?: Record<string, string | undefined>): Promise<TestServer> {
   await server.stop("SIGKILL");
+  forgetDocuments(server);
   return startServer({
     dataDir: server.dataDir,
     port: server.port,

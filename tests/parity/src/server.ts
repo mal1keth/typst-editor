@@ -285,6 +285,14 @@ async function startOnce(opts: StartOptions, port: number, retryable: boolean): 
   return server;
 }
 
+/**
+ * Drops the documents' states on disk (D-512), as a power failure does: the next open of a document
+ * that is not in memory builds it from its text, under a new lineage.
+ */
+export function forgetDocuments(server: TestServer): void {
+  rmSync(join(server.dataDir, "live"), { recursive: true, force: true });
+}
+
 const closers = new Set<() => void>();
 /** `close` runs at the next stopAll(), before the servers stop, unless the returned function has been called. */
 export function beforeStop(close: () => void): () => void {
