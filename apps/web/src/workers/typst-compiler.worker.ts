@@ -383,8 +383,9 @@ async function doMount(
   loadedUrl = url;
   const { tooLarge = [], maxBinaryBytes = 0, maxFontBytes = 0 } = data;
   const limit = `${maxBinaryBytes / 2 ** 20} MB`;
-  leftOut = tooLarge.length ? `failed to load file: it doesn't exist, or is one of those over ${limit}, which are left out: ${tooLarge.join(", ")}` : "";
-  const largeFonts = tooLarge.filter(isFontPath).map((path) => `${path} is over ${maxFontBytes / 2 ** 20} MB, the limit for fonts, so it is not used.`);
+  const largeFiles = tooLarge.filter((path) => !isFontPath(path));
+  leftOut = largeFiles.length ? `failed to load file: it doesn't exist, or is one of those over ${limit}, which are left out: ${largeFiles.join(", ")}` : "";
+  const largeFonts = tooLarge.filter(isFontPath).map((path) => `${path} is over ${maxFontBytes / 2 ** 20} MB, the limit for fonts, so it is left out.`);
   await setProjectFonts(c, fontFiles, largeFonts);
   vfsAdd?.end();
   mount?.end(mountStats(data.files));

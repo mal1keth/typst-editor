@@ -138,7 +138,7 @@ it("fails offline when this project's files were never loaded", async () => {
 });
 
 it.each([
-  ["names the files left out as too large", ["big.png", "b.pdf"], "failed to load file: it doesn't exist, or is one of those over 5 MB, which are left out: big.png, b.pdf"],
+  ["names the files left out as too large", ["big.png", "b.pdf", "c.ttf"], "failed to load file: it doesn't exist, or is one of those over 5 MB, which are left out: big.png, b.pdf"],
   ["keeps the compiler's words when none was left out", [], NO_FILE],
 ])("a file that can't be loaded: %s", async (_, tooLarge, message) => {
   server = answer(["fails.typ"], tooLarge);
@@ -227,7 +227,7 @@ it("gives the compiler the project's fonts as they are now, for the preview and 
   server = withFonts({ "c.ttf": "damaged" }, ["b.OTF", "big.png"]);
   expect(await preview()).toEqual({
     families: [],
-    problems: ["b.OTF is over 10 MB, the limit for fonts, so it is not used.", "c.ttf can't be read as a font. Typst takes TTF, OTF and TTC files."],
+    problems: ["b.OTF is over 10 MB, the limit for fonts, so it is left out.", "c.ttf can't be read as a font. Typst takes TTF, OTF and TTC files."],
   });
   expect(projectFonts).toEqual([]);
 });
