@@ -153,12 +153,14 @@ describe("random typing, restarts and outside changes", () => {
     const deleted = new Set<string>();
     const maybe = new Set<string>();
     let n = 0;
+    /** While the tabs have not seen an outside change, they only type: it may have written anew what they would delete. */
+    let unseen = false;
     const act = () => {
       const i = below(tabs.length);
       const { collab } = tabs[i]!;
       const text = collab.ytext.toString();
       const tokens = [...text.matchAll(/<\d+>/g)];
-      if (tokens.length > 3 && random() < 0.25) {
+      if (!unseen && tokens.length > 3 && random() < 0.25) {
         const t = tokens[below(tokens.length)]!;
         edit(collab, t.index, t.index + t[0].length, "");
         live.delete(t[0]);
@@ -190,6 +192,7 @@ describe("random typing, restarts and outside changes", () => {
         const at = below(2) * now.length;
         const added = `[${round}]`;
         write(w, projectId, now.slice(0, at) + added + now.slice(at));
+        unseen = true;
         log.push(`outside: ${added} at ${at} of ${now}`);
         // What the disk did not have may be gone; what a tab deleted meanwhile may be back.
         for (const t of live) if (!now.includes(t)) maybe.add(t);
@@ -197,7 +200,8 @@ describe("random typing, restarts and outside changes", () => {
       }
       await typeFor(below(6));
       await up(w, timers());
-      if (random() < 0.5) await until(() => tabs.every(synced), "back", RECONNECT_WAIT_MS * 2);
+      if (unseen || random() < 0.5) await until(() => tabs.every(synced), "back", RECONNECT_WAIT_MS * 2);
+      unseen = false;
     }
     await settled(w, projectId, tabs).catch((e: unknown) => {
       throw new Error(`${String(e)}\n${log.join("\n")}`);

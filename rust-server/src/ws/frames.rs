@@ -584,6 +584,7 @@ impl Actor {
         // D-204: a session's replacing restores within the window share one History group.
         let group = if replaced { self.env.registry.restore_group(&self.key, seq_key) } else { None };
         self.history.restore(unsaved, restore, group);
+        self.journal.recorded();
     }
 
     /// The document is reset (at most once per `reset_window` per key), or only the sender is

@@ -962,22 +962,28 @@ impl Collab {
         if deps.shutdown.is_triggered() {
             return;
         }
-        if let Err(e) = journal::mark_tried(&deps.storage, project, path) {
-            tracing::warn!("Yjs: cannot settle {path:?} in project {project}: {e}");
+        let (storage, p, f) = (deps.storage.clone(), project.to_owned(), path.to_owned());
+        let marked = tokio::task::spawn_blocking(move || journal::mark_tried(&storage, &p, &f)).await;
+        if !matches!(marked, Ok(Ok(()))) {
+            tracing::warn!("Yjs: cannot settle {path:?} in project {project}: {marked:?}");
             return;
         }
+        // A task of its own: past the timeout it still ends what it began, without the lock.
+        let work = tokio::spawn(self.clone().settle_one(project.to_owned(), path.to_owned(), Arc::downgrade(guard)));
         let done = tokio::select! {
-            done = tokio::time::timeout(SETTLE_TIMEOUT, self.settle_one(project, path, guard)) => done,
+            done = tokio::time::timeout(SETTLE_TIMEOUT, work) => done,
             _ = deps.shutdown.wait() => return journal::unmark_tried(&deps.storage, project, path),
         };
         match done {
-            Ok(()) => tracing::info!("Yjs: settled {path:?} in project {project} after the restart"),
+            Ok(Ok(true)) => tracing::info!("Yjs: settled {path:?} in project {project} after the restart"),
+            Ok(_) => tracing::error!("Yjs: could not settle {path:?} in project {project} after the restart"),
             Err(_) => tracing::error!("Yjs: settling {path:?} in project {project} takes over {SETTLE_TIMEOUT:?}; going on"),
         }
     }
 
-    /// Opens the document, saves it and unloads it as a normal stop does.
-    async fn settle_one(&self, project_id: &str, path: &str, guard: &Arc<OwnedMutexGuard<()>>) {
+    /// Opens the document, saves it and unloads it as a normal stop does; false if it cannot be opened
+    /// or saved. One that a quota refuses to save unloads by itself, as any other.
+    async fn settle_one(self, project_id: String, path: String, guard: Weak<OwnedMutexGuard<()>>) -> bool {
         let conn = ConnInit {
             id: self.next_conn_id(),
             out: mpsc::unbounded_channel().0,
@@ -992,14 +998,17 @@ impl Collab {
             resume: None,
         };
         let conn_id = conn.id;
-        let Ok(doc) = self.open(project_id, path, conn).await else { return };
+        let Ok(doc) = self.open(&project_id, &path, conn).await else { return false };
         let _ = doc.tx.send(DocCmd::Detach { conn_id });
-        let held = Some(Arc::downgrade(guard));
-        if let Some(saved) = ask(&doc.tx, |reply| DocCmd::Flush { held, reply }) {
+        if let Some(saved) = ask(&doc.tx, |reply| DocCmd::Flush { held: Some(guard), reply }) {
             let _ = saved.await;
         }
-        if let Some(gone) = ask(&doc.tx, |reply| DocCmd::Shutdown { reply }) {
-            let _ = gone.await;
+        if self.live_text(&project_id, &path).await.is_some() {
+            return false;
+        }
+        match ask(&doc.tx, |reply| DocCmd::Shutdown { reply }) {
+            Some(gone) => gone.await.is_ok(),
+            None => false,
         }
     }
 }

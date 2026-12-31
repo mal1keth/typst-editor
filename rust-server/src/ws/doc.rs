@@ -158,8 +158,12 @@ fn run(env: DocEnv, rx: mpsc::UnboundedReceiver<DocCmd>) {
     let (registry, ledger, gen) = (env.registry.clone(), env.ledger.clone(), env.gen);
     let (pool, handle) = (env.pool.clone(), env.handle.clone());
     let key = doc_key(&env.project_id, &env.file_path);
+    let journal = Journal::new(&env.persist.storage, &env.project_id, &env.file_path);
     let served = std::panic::catch_unwind(AssertUnwindSafe(move || Actor::serve(env, rx)));
     if served.is_err() {
+        if let Ok(mut journal) = journal {
+            journal.remove(); // its state may be what panicked (D-512)
+        }
         // The mailbox and every socket's sender are dropped with the actor: each socket's reader
         // sees its document closed and closes itself 1011 (D-072). The next open rebuilds.
         tracing::error!("Yjs: the actor of document {key:?} panicked; dropping the document");
@@ -918,21 +922,25 @@ impl Actor {
         self.journal.start(&self.lineage, &self.owners, &self.encode_state());
     }
 
-    /// D-512: with nobody connected, a state that grew very large is not worth keeping, nor is one that
-    /// only the server wrote.
-    fn worth_keeping(&self) -> bool {
-        let clients = self.doc.transact().state_vector().len();
-        clients > 1 && clients <= journal::KEEP_CLIENTS && self.structs <= journal::KEEP_STRUCTS
-    }
-
     /// D-512: what the unload leaves of the document's file.
     fn end_journal(&mut self, why: Ending) {
-        let reset = matches!(why, Ending::Reset | Ending::Compact);
         // Refused by a quota or not writable: the text went to a recovery file, or is given up (D-447).
         let given_up = self.disk_behind || self.save_failures > 0 || self.recovered_version == Some(self.version);
-        if reset || (why == Ending::Gc && !self.worth_keeping()) || (!self.is_clean() || self.disk_behind) && given_up {
+        let saved = self.is_clean() && !self.disk_behind;
+        let keep = match why {
+            Ending::Reset | Ending::Compact => false,
+            _ if !saved => !given_up,
+            Ending::Shutdown => true,
+            // Nobody is connected: a state nobody wrote in, or a very large one, is not worth keeping.
+            Ending::Gc => {
+                self.journal.edited()
+                    && self.structs <= journal::KEEP_STRUCTS
+                    && self.doc.transact().state_vector().len() <= journal::KEEP_CLIENTS
+            }
+        };
+        if !keep {
             self.journal.remove();
-        } else if self.is_clean() {
+        } else if saved {
             self.journal.close();
         }
         // Else the last save did not come about: the file has the changes, for the next open.

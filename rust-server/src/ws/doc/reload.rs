@@ -127,16 +127,21 @@ impl Actor {
         }
         let (cur, disk) = (self.current_text(), self.previous_content.clone());
         if kept.disk_known && cur != disk {
-            self.previous_content = kept.saved_text;
+            self.previous_content = kept.recorded_text;
             self.dirty = true;
             return self.schedule_save();
         }
         let first = self.recent_editors.first().cloned().flatten();
         self.recent_editors.clear();
-        if cur != kept.saved_text {
-            self.history.save(self.edit(first, &kept.saved_text, &cur, None, false));
+        let unrecorded = cur != kept.recorded_text;
+        if unrecorded {
+            self.history.save(self.edit(first, &kept.recorded_text, &cur, None, false));
+            // The file has the only other copy.
+            let (written, wait) = oneshot::channel();
+            self.history.then(written);
+            let _ = self.env.handle.block_on(wait);
         }
-        if self.replace_text(&cur, &disk).is_some() || cur != kept.saved_text {
+        if self.replace_text(&cur, &disk).is_some() || unrecorded {
             // Before any tab sees it.
             self.start_journal();
         }

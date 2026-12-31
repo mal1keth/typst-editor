@@ -2708,8 +2708,8 @@ Decision:
 4. A kill leaves unsaved changes in the file. The next start opens those documents, saves and closes them before it serves (`Collab::settle`), so nothing reads
    an old text. It gives them 20 s, then serves; requests for a project that is not done wait. A document is marked before it
    is tried. If the start dies on it, the next one moves its state to `DATA_DIR/live-aside/`, logs an error and uses the text.
-5. With nobody connected, the state is dropped if only the server ever wrote in the document, or if it has over 100,000 pieces or 2,000 client ids.
-6. A moved file takes its state along, a copy starts afresh, a deleted one loses it. The states count towards the account's storage.
+5. With nobody connected, the state is dropped if nobody ever changed the document, or if it has over 100,000 pieces or 2,000 client ids.
+6. A moved file takes its state along, a copy starts afresh, a deleted one loses it. That of a file a pull removes goes at the next start. The states count towards the account's storage.
 Limits: the seqs of saves are still lost with a restart, so a tab sends again what it has; the server has it and changes nothing. A position in
 the state (a comment's anchor) is good only as long as the state is, so whoever stores one needs the words as well. What two people type while the server is
 down is merged, but only if their document was open or edited when it went.

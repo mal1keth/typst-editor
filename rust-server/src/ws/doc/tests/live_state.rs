@@ -248,6 +248,48 @@ async fn a_save_folds_a_long_run_of_changes() {
     shutdown(&tx).await;
 }
 
+/// The idle clean-up keeps what somebody wrote or deleted, and nothing of a document that was only read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_idle_document_goes_on_later_if_it_was_edited() {
+    for (text, after) in [("", "new"), ("Hello", "ello"), ("Hello", "Hello")] {
+        let w = world_at("p", false, &[("main.typ", text.as_bytes())]);
+        let tx = spawn_doc(&w, 1, 60_000, 50, "");
+        let a = open(&tx, 1, "u", 41).await;
+        match after {
+            "new" => a.edit(&tx, 0, "new", 1),
+            "ello" => {
+                a.t.remove_range(&mut a.d.transact_mut(), 0, 1);
+                a.send_state(&tx, 1);
+            }
+            _ => {}
+        }
+        live_text(&tx).await;
+        tx.send(DocCmd::Detach { conn_id: 1 }).unwrap();
+        until(|| tx.is_closed()).await;
+        assert_eq!(disk(&w).as_deref(), Some(after));
+        let tx = spawn_doc(&w, 1, 60_000, 60_000, "");
+        let b = open(&tx, 2, "u", 42).await;
+        assert_eq!(b.text(), after);
+        assert_eq!(b.sync["lineage"] == a.sync["lineage"], text != after);
+        shutdown(&tx).await;
+    }
+}
+
+/// A restore is in the history at once, before the text is saved.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restore_before_a_kill_is_not_recorded_again() {
+    let w = world();
+    let (tx, a) = unsaved(&w, "A").await;
+    let base = sv(&a.d);
+    a.t.insert(&mut a.d.transact_mut(), 0, "B");
+    send(&tx, &a, frame(&whole(&a.d), Some(2), Some(&base), None));
+    let w = killed(&w, &tx).await;
+    let tx = spawn_doc(&w, 1, 50, 60_000, "");
+    until(|| disk(&w).as_deref() == Some("BAHello")).await;
+    shutdown(&tx).await;
+    assert!(history_rows(&w).await.is_empty(), "the first server recorded it");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_discarded_document_leaves_nothing() {
     let w = world();
@@ -331,6 +373,32 @@ async fn a_file_that_killed_a_start_is_set_aside() {
     assert_eq!(disk(&w).as_deref(), Some("Hello"));
     assert!(!live(&w, "main.typ").exists());
     assert!(w.st.storage.data_dir().join("live-aside/p/main.typ").exists());
+}
+
+/// A start that is stopped while it settles a document does not hold that against the document.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stop_while_settling_is_not_the_files_fault() {
+    let w = world();
+    let (tx, _a) = unsaved(&w, "A").await;
+    let w = killed(&w, &tx).await;
+    // The document's opening waits for the database.
+    let (db, (held, release)) = (w.st.db.clone(), std::sync::mpsc::channel::<()>());
+    let busy = std::thread::spawn(move || db.call_blocking(move |_| Ok(release.recv().is_ok())));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let c = collab(&w);
+    let settling = tokio::spawn(async move { c.settle().await });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!settling.is_finished());
+    w.st.shutdown.trigger();
+    settling.await.unwrap();
+    let left = fs::read(live(&w, "main.typ")).unwrap();
+    held.send(()).unwrap();
+    busy.join().unwrap().unwrap();
+    let next = world();
+    fs::create_dir_all(live(&next, "")).unwrap();
+    fs::write(live(&next, "main.typ"), left).unwrap();
+    collab(&next).settle().await;
+    assert_eq!(disk(&next).as_deref(), Some("AHello"));
 }
 
 /// A project whose documents are not settled yet is not read; the others are.

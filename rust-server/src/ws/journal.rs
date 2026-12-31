@@ -2,10 +2,10 @@
 //! restart with the same lineage and positions.
 //!
 //! The file is written when a document is opened and is a run of records: a head, the state at a moment
-//! when its text was the file's text on disk, then every change since. A change is appended before anyone is told of it, so a killed
-//! server lacks nothing that a tab has seen. `SAVING` and `SAVED` stand around each write of the text.
-//! Without a `CLOSED` at its end the file is trusted only while the machine has not restarted: the
-//! appends are not synced. An unclosed file is settled at the next start (`Collab::settle`).
+//! when its text was the file's text on disk, then every change since. A change is appended before
+//! anyone is told of it, so a killed server lacks nothing that a tab has seen. `SAVING` and `SAVED`
+//! stand around each write of the text. Without a `CLOSED` at its end the file is trusted only while
+//! the machine has not restarted: the changes are not synced. An unclosed file is settled at the next start (`Collab::settle`).
 //!
 //! Deleting the file is always safe: the next open builds the document from the text under a new lineage.
 
@@ -43,6 +43,8 @@ const STATE: u8 = b'S';
 const UPDATE: u8 = b'U';
 const SAVING: u8 = b'<';
 const SAVED: u8 = b'>';
+/// The history has the text as it is now: a restore records itself at once.
+const RECORDED: u8 = b'R';
 const CLOSED: u8 = b'C';
 /// Read by a new document, with the machine's boot id; written before the replay.
 const OPENED: u8 = b'O';
@@ -89,14 +91,16 @@ pub struct Journal {
     file: Option<File>,
     /// Bytes since the state.
     grown: u64,
+    /// Somebody changed the document, not only the server.
+    edited: bool,
 }
 
 /// A document as its file has it.
 pub struct Replayed {
     pub lineage: String,
     pub owners: Owners,
-    /// The text of the last finished save, and who changed it since.
-    pub saved_text: String,
+    /// The text the history has, that of the last save or restore, and who changed it since.
+    pub recorded_text: String,
     pub editors: Vec<Option<String>>,
     /// The text on disk is that save's, or that of a save which was cut short: nobody else wrote it.
     pub disk_known: bool,
@@ -111,6 +115,7 @@ impl Journal {
             path: resolve_project_path(&live, project_id, Some(file_path))?,
             file: None,
             grown: 0,
+            edited: false,
         })
     }
 
@@ -120,6 +125,10 @@ impl Journal {
 
     pub fn grown(&self) -> u64 {
         self.grown
+    }
+
+    pub fn edited(&self) -> bool {
+        self.edited
     }
 
     /// Fills the empty `doc` from the file, `disk` being the file's text now. None: there is no usable
@@ -134,6 +143,8 @@ impl Journal {
         self.file = file.ok();
         self.grown = end.saturating_sub(records.get(1).map_or(0, |r| r.2 as u64));
         self.append(&record(OPENED, &[boot_id().as_bytes()]));
+        // Or a power failure could leave `CLOSED` as the last mark of a file that lacks changes.
+        self.sync();
         let replayed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             replay(&records, doc, text, disk, max_claims)
         }));
@@ -142,6 +153,8 @@ impl Journal {
             self.remove();
             return None;
         };
+        self.edited = replayed.owners.claims().iter().any(|(_, clients)| !clients.is_empty())
+            || records.iter().any(|r| r.0 == UPDATE);
         Some(replayed)
     }
 
@@ -160,6 +173,7 @@ impl Journal {
     }
 
     pub fn change(&mut self, change: &Change, update: &[u8]) {
+        self.edited |= !change.sid.is_empty();
         let head = serde_json::to_vec(change).unwrap_or_default();
         self.append(&record(UPDATE, &[&head, update]));
     }
@@ -172,10 +186,19 @@ impl Journal {
         self.append(&record(SAVED, &[]));
     }
 
+    pub fn recorded(&mut self) {
+        self.append(&record(RECORDED, &[]));
+    }
+
     /// The document unloads with its text on disk.
     pub fn close(&mut self) {
         self.append(&record(CLOSED, &[]));
-        if let Some(Err(e)) = self.file.take().map(|f| f.sync_data()) {
+        self.sync();
+        self.file = None;
+    }
+
+    fn sync(&mut self) {
+        if let Some(Err(e)) = self.file.as_ref().map(File::sync_data) {
             self.give_up(&e.to_string());
         }
     }
@@ -249,11 +272,12 @@ fn replay(records: &[Record<'_>], doc: &Doc, text: &TextRef, disk: &str, max_cla
         owners.commit_claims(sid, clients, max_claims);
     }
     apply(state.first()?)?;
-    let mut saved_text = now();
-    let mut disk_known = saved_text == disk;
-    // Who changed the text since the last finished save, and how many of them its text has.
+    let mut recorded_text = now();
+    let mut disk_known = recorded_text == disk;
+    // Who changed the text since it was recorded.
     let mut editors: Vec<Option<String>> = Vec::new();
-    let mut in_save = (saved_text.clone(), 0);
+    // The save that runs: its text, how many of `editors` it has, and whether the history lacks it.
+    let mut in_save = (recorded_text.clone(), 0, false);
     for (tag, sections, _) in rest {
         match (*tag, &sections[..]) {
             (UPDATE, [change, update]) => {
@@ -263,21 +287,28 @@ fn replay(records: &[Record<'_>], doc: &Doc, text: &TextRef, disk: &str, max_cla
                 editors.push(change.editor);
             }
             (SAVING, _) => {
-                in_save = (now(), editors.len());
+                in_save = (now(), editors.len(), true);
                 disk_known |= in_save.0 == disk;
             }
             (SAVED, _) => {
-                saved_text = in_save.0.clone();
-                editors.drain(..in_save.1.min(editors.len()));
-                in_save.1 = 0;
-                disk_known = saved_text == disk;
+                disk_known = in_save.0 == disk;
+                if in_save.2 {
+                    recorded_text = in_save.0.clone();
+                    editors.drain(..in_save.1);
+                    in_save.2 = false;
+                }
+            }
+            (RECORDED, _) => {
+                recorded_text = now();
+                editors.clear();
+                in_save.2 = false;
             }
             _ => {}
         }
     }
     let mut seen = Vec::new();
     editors.retain(|e| !seen.contains(e) && (seen.push(e.clone()), true).1);
-    Some(Replayed { lineage: head.lineage, owners, saved_text, editors, disk_known })
+    Some(Replayed { lineage: head.lineage, owners, recorded_text, editors, disk_known })
 }
 
 /// A file, a folder or a whole project (None) was deleted.
