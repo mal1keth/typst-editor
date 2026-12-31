@@ -206,6 +206,7 @@ impl Writer<'_> {
     }
 
     pub(super) fn table(&mut self, t: &Table) -> String {
+        self.now.uses.insert("tables");
         let n = t.cols.align.len().max(1);
         // Pictures sized by the line, side by side in a table: equal columns, and widths within them.
         let sized = |i: &Inl| matches!(i, Inl::Image(im) if im.width.as_ref().is_some_and(|w| w.ends_with('%')));

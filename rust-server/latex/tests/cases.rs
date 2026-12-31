@@ -709,6 +709,31 @@ fn lone_captions_in_lists_and_statements() {
         let t = text(&run(&format!("\\newtheorem{{definition}}{{Definition}}{body} \\ref{{x}}"), &[]));
         assert!(t.contains("caption: [Cap],") && t.contains(") <x>") && t.ends_with("@x[]"), "{t}");
     }
+    let list = "\\begin{itemize}\\item Text\n\n\\begin{tabular}{l}A\\end{tabular}\\captionof{table}{Cap}\\label{x}\\end{itemize}";
+    for around in ["quote", "mdframed", "center", "minipage}{4cm"] {
+        let end = around.split('}').next().unwrap();
+        let t = text(&run(&format!("\\begin{{{around}}}{list}\\end{{{end}}} \\ref{{x}}"), &[]));
+        assert!(t.contains("caption: [Cap],") && t.ends_with("@x[]"), "{t}");
+    }
+}
+
+/// The label of a list item stands before its figure, not in it.
+#[test]
+fn a_labelled_item_that_starts_with_a_picture() {
+    let item = "\\begin{enumerate}\\item\\label{i} \\includegraphics{a.png}\\captionof{figure}{Cap}\\end{enumerate}\\ref{i}";
+    let png = "\u{89}PNG";
+    let t = text(&run(item, &[("a.png", png)]));
+    assert_eq!(t, "+ #metadata(none) <i>\n\n  #figure(\n    kind: image,\n    unconverted(\"Image: a.png\"),\n    caption: [Cap],\n  )\n\n#link(<i>)[1]");
+}
+
+/// The table of contents repeats a heading, so no label may stand in it.
+#[test]
+fn numbered_formulas_in_headings() {
+    let title = "{A \\begin{equation}\\label{e} x \\end{equation} B} \\eqref{e}";
+    check(&[
+        (&format!("\\section{title}"), "= A $ x $ B <e>\n\n@e[]"),
+        (&format!("\\section*{title}"), "#heading(numbering: none)[A $ x $ B] <e>\n\n#link(<e>)[A B]"),
+    ]);
 }
 
 /// In a box, `\captionof` is the caption of the figure around it, or else of a figure of its own.

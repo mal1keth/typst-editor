@@ -70,6 +70,16 @@ See @tab:a.
   caption: [Results, in points],
 ) <tab:a>
 
+#figure(
+  placement: auto,
+  table(
+    columns: 7, align: (left, center, center, center, center, center, center), stroke: none,
+    [Method], [Accuracy], [Precision], [Recall], [F1 score], [Time], [Memory],
+    [First], [0.12345], [0.23456], [0.34567], [0.45678], [12.34], [123.45],
+  ),
+  caption: [Wider than the column],
+)
+
 #align(center, table(
   columns: (auto, 3cm), align: left,
   [a], [b],

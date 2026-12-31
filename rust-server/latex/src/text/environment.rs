@@ -67,19 +67,29 @@ fn own_floats(body: Vec<Blk>, targets: &[Target]) -> Vec<Blk> {
 /// Makes a float of each caption in the text, with the picture or table before it.
 pub(super) fn loose_captions(blocks: Vec<Blk>, targets: &[Target]) -> Vec<Blk> {
     let mut out: Vec<Blk> = Vec::new();
+    let inside = |body| loose_captions(body, targets);
     for b in blocks {
         match b {
             // A box in a list or a statement often stands there without a figure around it.
             Blk::List { kind, items } => {
-                let inside = |i: Item| Item { body: loose_captions(i.body, targets), ..i };
-                out.push(Blk::List { kind, items: items.into_iter().map(inside).collect() });
+                out.push(Blk::List { kind, items: items.into_iter().map(|i| Item { body: inside(i.body), ..i }).collect() });
             }
             Blk::Theorem { env, title, body, target } => {
-                out.push(Blk::Theorem { env, title, body: loose_captions(body, targets), target });
+                out.push(Blk::Theorem { env, title, body: inside(body), target });
             }
-            Blk::Proof { title, body } => out.push(Blk::Proof { title, body: loose_captions(body, targets) }),
-            Blk::File(id, body) => out.push(Blk::File(id, loose_captions(body, targets))),
+            Blk::Proof { title, body } => out.push(Blk::Proof { title, body: inside(body) }),
+            Blk::File(id, body) => out.push(Blk::File(id, inside(body))),
+            Blk::Quote(body) => out.push(Blk::Quote(inside(body))),
+            Blk::Boxed { title, body } => out.push(Blk::Boxed { title, body: inside(body) }),
+            Blk::Mini { body, width } => out.push(Blk::Mini { body: inside(body), width }),
             Blk::Caption { .. } => {
+                // The label of a list item stays outside.
+                if let Some(Blk::Par(v)) = out.last_mut().filter(|b| matches!(b, Blk::Par(v) if v.len() > 1)) {
+                    if matches!(v[0], Inl::Anchor(_)) {
+                        let rest = v.split_off(1);
+                        out.push(Blk::Par(rest));
+                    }
+                }
                 let shown = |b: &Blk| match b {
                     Blk::Par(v) => v.iter().all(|i| matches!(i, Inl::Image(_) | Inl::Space(_) | Inl::Break)),
                     b => matches!(b, Blk::Table(_) | Blk::Mini { .. } | Blk::Part { .. } | Blk::Boxed { .. }) && !has_float(b),
@@ -93,6 +103,7 @@ pub(super) fn loose_captions(blocks: Vec<Blk>, targets: &[Target]) -> Vec<Blk> {
                 out.extend(own_floats(part, targets));
             }
             Blk::Aligned(how, body) if count_captions(&body) > 0 => out.push(Blk::Aligned(how, own_floats(body, targets))),
+            Blk::Aligned(how, body) => out.push(Blk::Aligned(how, inside(body))),
             b => out.push(b),
         }
     }
@@ -128,6 +139,14 @@ impl Parser<'_> {
         let eqs = self.display_math(env);
         let mut out = Vec::new();
         for mut e in eqs {
+            // The table of contents repeats a heading, and a label can't be there twice: the heading takes it.
+            if let Some(t) = self.cur.filter(|_| self.in_heading && (e.numbered || !e.labels.is_empty())) {
+                for (l, pos) in std::mem::take(&mut e.labels) {
+                    self.label_for(l.trim(), t, pos);
+                }
+                e.numbered = false;
+                self.x.report.add("changed", "A formula in a heading lost its number".into(), Pos::NONE);
+            }
             if e.numbered || !e.labels.is_empty() {
                 let t = match self.sub_equation.take() {
                     Some(t) => t,
