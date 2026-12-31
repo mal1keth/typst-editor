@@ -2756,6 +2756,9 @@ Decision:
    is tried. If the start dies on it, the next one moves its state to `DATA_DIR/live-aside/`, logs an error and uses the text.
 5. With nobody connected, the state is dropped if nobody ever changed the document, or if it has over 100,000 pieces or 2,000 client ids.
 6. A moved file takes its state along, a copy starts afresh, a deleted one loses it. That of a file a pull removes goes at the next start. The states count towards the account's storage.
+7. The time these writes take is charged to nobody, the process budget included: a slow disk, or somebody else who writes a lot, is not the typist's
+   doing, and a process in debt would close the honest person who spent most. How much gets written is bounded by the checks on the frame before it.
+   A slow write does hold the document up, as nobody is told of a change before it is in the file.
 Limits: the seqs of saves are still lost with a restart, so a tab sends again what it has; the server has it and changes nothing. A position in
 the state (a comment's anchor) is good only as long as the state is, so whoever stores one needs the words as well. What two people type while the server is
 down is merged, but only if their document was open or edited when it went.

@@ -5,6 +5,8 @@ use std::path::PathBuf;
 
 use super::rf_helpers::*;
 use super::*;
+use crate::ws::doc::frames::LAST_PARTS;
+use crate::ws::wire::{encode_frame, Wire};
 use crate::ws::{journal, lock, Collab, CollabDeps};
 
 fn live(w: &World, path: &str) -> PathBuf {
@@ -416,4 +418,44 @@ async fn requests_wait_for_their_projects_documents() {
     lock(&c.inner.settling).remove("p");
     drop(guard);
     waiting.await.unwrap();
+}
+
+/// Whoever types on a slow disk is not told to slow down, in v2 or v3: the writes to the document's
+/// file are on nobody's account.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_slow_disk_is_charged_to_nobody() {
+    const SLOW: Duration = Duration::from_millis(100);
+    const FRAMES: u32 = 3;
+    for (gen, wire, restore) in [(95_101, Wire::V2, false), (95_102, Wire::V3, false), (95_103, Wire::V2, true)] {
+        let w = world();
+        let tx = spawn_doc(&w, gen, 60_000, 60_000, "");
+        let mut sock = attach_wire(&tx, 1, Some("u"), Permission::Write, wire, None).await;
+        let (d, t) = client(&sock.next_of("sync").await.unwrap(), 41);
+        journal::tests_hook::slow_down(w.st.storage.data_dir(), SLOW);
+        let started = Instant::now();
+        for seq in 1..=FRAMES {
+            let base = sv(&d);
+            t.insert(&mut d.transact_mut(), 0, "x");
+            if wire == Wire::V3 {
+                let bytes = encode_frame(2, &[format!(r#"{{"seq":{seq}}}"#).as_bytes(), &whole(&d)]);
+                tx.send(DocCmd::BinaryFrame { conn_id: 1, bytes, permit: Default::default() }).unwrap();
+            } else {
+                send(&tx, &sock, frame(&whole(&d), Some(seq), restore.then_some(&base), None));
+            }
+        }
+        assert_eq!(live_text(&tx).await.as_deref(), Some("xxxHello"));
+        assert!(started.elapsed() >= SLOW * FRAMES, "the disk was not slow");
+        let charged: Vec<f64> = {
+            let parts = LAST_PARTS.lock().unwrap_or_else(|e| e.into_inner());
+            parts.iter().filter(|p| p.0 == gen).map(|p| p.1.full_ms()).collect()
+        };
+        assert_eq!(charged.len(), FRAMES as usize);
+        // The cheapest: any one of them may have waited for a processor.
+        let least = charged.iter().copied().fold(f64::MAX, f64::min);
+        assert!(least < SLOW.as_millis() as f64, "{wire:?}, restore {restore}: charged {charged:?} ms");
+        for seq in 1..=FRAMES {
+            assert_eq!(sock.next_of("applied").await.unwrap()["seq"], seq);
+        }
+        shutdown(&tx).await;
+    }
 }
