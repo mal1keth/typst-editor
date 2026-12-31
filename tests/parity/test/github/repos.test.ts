@@ -1,6 +1,6 @@
 import { beforeAll, describe, expect, it } from 'vitest';
 import { authCookie } from '../../src/auth.js';
-import { createUser, openDb, type Db } from '../../src/db.js';
+import { createProject, createUser, openDb, type Db } from '../../src/db.js';
 import { startGithubMock, type GithubMock } from '../../src/github-mock.js';
 import { request } from '../../src/http.js';
 import { startServer, type TestServer } from '../../src/server.js';
@@ -13,6 +13,7 @@ let mock: GithubMock;
 let fake: FakeGithub;
 let server: TestServer;
 let db: Db;
+let owner: string;
 let ownerCookie: string;
 let noTokenCookie: string;
 
@@ -21,7 +22,7 @@ beforeAll(async () => {
   fake = new FakeGithub(mock);
   server = await startServer({ env: { GITHUB_API_URL: mock.apiUrl } });
   db = openDb(server);
-  const o = createUser(db, 'Owner');
+  const o = (owner = createUser(db, 'Owner'));
   const n = createUser(db, 'NoToken');
   db.prepare('UPDATE users SET github_access_token = ? WHERE id = ?').run(TOKEN, o);
   ownerCookie = await authCookie(o);
@@ -81,7 +82,7 @@ describe('GET /api/github/repos', () => {
     };
     try {
       for (const [status, message, shown] of [
-        [401, 'Bad credentials', /^GitHub no longer accepts your sign-in\./],
+        [401, 'Bad credentials', /^GitHub no longer accepts this connection\./],
         [403, 'API rate limit exceeded for user ID 9.', /^GitHub's limit on requests is used up for now\./],
       ] as const) {
         fake.failOn('GET', /./, status, message);
@@ -89,6 +90,16 @@ describe('GET /api/github/repos', () => {
           expect(await asked(path)).toEqual([502, expect.stringMatching(shown)]);
         fake.clearFailures();
       }
+      // Where GitHub's answer is part of another.
+      fake.addRepo('octo/ended');
+      const P = createProject(server, db, owner, { 'main.typ': 'x' }, { githubRepoFullName: 'octo/ended', githubBranch: 'main', githubLastSyncSha: 'c' });
+      fake.failOn('GET', /./, 401, 'Bad credentials');
+      const ended = expect.stringContaining('Reconnect GitHub in your account settings.');
+      const status = await request(server, 'GET', `/api/github/projects/${P}/github/status`, { cookie: ownerCookie });
+      expect(status.json()).toMatchObject({ linked: true, error: ended });
+      const push = await request(server, 'POST', `/api/github/projects/${P}/github/push`, { cookie: ownerCookie, json: { commitMessage: 'm' } });
+      expect([push.status, push.json()]).toEqual([500, { error: ended }]);
+      fake.clearFailures();
       fake.failOn('GET', /./, 403, 'Resource protected by organization SAML enforcement.');
       expect(await asked('/api/github/repos/octo/paper/check')).toEqual([403, 'Cannot access repository']);
     } finally {

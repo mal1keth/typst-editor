@@ -265,7 +265,7 @@ export function GitHubPanel({ projectId, onClose, onPullComplete, onBeforePush }
         {status && !status.linked ? (
           <div className="space-y-3">
             <p className="text-sm text-muted">Link to a GitHub repository</p>
-            {selectedRepo ? (
+            {selectedRepo && (
               <>
                 <p className="text-sm font-medium break-words text-ink">{selectedRepo.fullName}</p>
                 <Button variant="primary" onClick={() => handleLink(selectedRepo)} disabled={syncing} className="w-full">
@@ -275,11 +275,17 @@ export function GitHubPanel({ projectId, onClose, onPullComplete, onBeforePush }
                   Choose another
                 </Button>
               </>
-            ) : (
-              <div className="flex max-h-96 flex-col">
-                <PagedList what="repositories" load={api.github.repos} name={repoName} note={repoNote} onPick={setSelectedRepo} />
-              </div>
             )}
+            <div className="flex max-h-96 flex-col">
+              <PagedList
+                what="repositories"
+                load={api.github.repos}
+                name={repoName}
+                note={repoNote}
+                onPick={setSelectedRepo}
+                hidden={!!selectedRepo}
+              />
+            </div>
           </div>
         ) : status ? (
           <div className="space-y-3">

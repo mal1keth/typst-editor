@@ -40,7 +40,7 @@ impl GithubError {
     /// What to tell the user when GitHub refuses every request, whatever it was for.
     pub fn refused(&self) -> Option<&'static str> {
         match self.status {
-            Some(401) => Some("GitHub no longer accepts your sign-in. Sign out, then sign in with GitHub again."),
+            Some(401) => Some("GitHub no longer accepts this connection. Reconnect GitHub in your account settings."),
             Some(403 | 429) if self.message.contains("rate limit") => {
                 Some("GitHub's limit on requests is used up for now. Try again later.")
             }

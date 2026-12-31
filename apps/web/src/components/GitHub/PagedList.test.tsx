@@ -41,7 +41,7 @@ afterEach(async () => {
 });
 
 describe("PagedList", () => {
-  it.each([[0, 1], [1, 1], [51, 1], [100, 2]])("shows all of %i in %i pages", async (count, pages) => {
+  it.each([[0, 1], [1, 2], [51, 2], [100, 2], [250, 4]])("shows all of %i after %i requests", async (count, pages) => {
     paged(Array.from({ length: count }, (_, i) => `o/r${i}`));
     await show();
     expect(rows()).toHaveLength(count);
@@ -73,19 +73,40 @@ describe("PagedList", () => {
     await settle();
     expect(rows()).toEqual(["Größe/feature/Übung"]);
     expect(load).toHaveBeenCalledTimes(31);
+    await search("r29");
+    expect(load).toHaveBeenCalledTimes(31);
+    await search("übung");
     await act(async () => host.querySelector("button")!.click());
     expect(onPick).toHaveBeenCalledWith("Größe/feature/Übung");
   });
 
+  it("loads more when the window grows, and nothing while it is hidden", async () => {
+    paged(Array.from({ length: 300 }, (_, i) => `o/r${i}`));
+    const render = (hidden: boolean) =>
+      act(async () => root.render(<PagedList what="things" load={load} name={(s) => s} onPick={onPick} hidden={hidden} />));
+    await render(true);
+    layOut();
+    expect(load).not.toHaveBeenCalled();
+    await render(false);
+    expect(load).toHaveBeenCalledTimes(1);
+    Object.defineProperty(list(), "scrollTop", { value: 3900 });
+    await act(async () => void window.dispatchEvent(new window.Event("resize")));
+    expect(load).toHaveBeenCalledTimes(2);
+  });
+
   it("keeps what it has after a failure, tries again when asked, and shows nothing twice", async () => {
     const page = Array.from({ length: 100 }, (_, i) => `o/r${i}`);
-    load.mockResolvedValueOnce(page).mockRejectedValueOnce(new Error("Limit used up")).mockResolvedValueOnce(["o/r99", "o/last"]);
+    load
+      .mockResolvedValueOnce(page)
+      .mockRejectedValueOnce(new Error("Limit used up"))
+      .mockResolvedValueOnce(["o/r99", "o/last"])
+      .mockResolvedValueOnce([]);
     await show();
     expect(host.textContent).toContain("Limit used up");
     expect(load).toHaveBeenCalledTimes(2);
     await act(async () => [...host.querySelectorAll("button")].at(-1)!.click());
     await settle();
-    expect(load.mock.calls.map((c) => c[0])).toEqual([1, 2, 2]);
+    expect(load.mock.calls.map((c) => c[0])).toEqual([1, 2, 2, 3]);
     expect(rows()).toEqual([...page, "o/last"]);
   });
 });
