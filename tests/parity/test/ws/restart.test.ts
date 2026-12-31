@@ -149,7 +149,7 @@ describe("random typing, restarts and outside changes", () => {
     const tabs = await open(w, projectId, 1 + below(3));
 
     /** Typed and not deleted; `maybe`: an outside change may have removed it, or brought it back. */
-    const live = new Set<string>();
+    const live = new Set<string>(["<0>"]);
     const deleted = new Set<string>();
     const maybe = new Set<string>();
     let n = 0;
@@ -182,6 +182,9 @@ describe("random typing, restarts and outside changes", () => {
       }
     };
 
+    // The state of a document that nobody ever changed is not kept when it is idle.
+    type(tabs[0]!.collab, 0, "<0>");
+    expect(await client.whenSaved(tabs[0]!.collab, 5000)).toBe(true);
     for (let round = 0; round < 3; round++) {
       await typeFor(5 + below(25));
       const signal = SIGNALS[below(2)]!;
