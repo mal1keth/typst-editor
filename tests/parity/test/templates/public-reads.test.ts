@@ -153,6 +153,7 @@ describe("public template reads", () => {
       path: "images/logo.png",
       content: PNG_BYTES.toString("base64"),
       binary: true,
+      version: expect.any(String),
     });
 
     // (c)

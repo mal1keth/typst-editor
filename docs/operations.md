@@ -67,7 +67,7 @@ container won't see it. How the collaboration server protects itself is in
 
 `DATA_DIR/live/<projectId>/<path>` keeps what open tabs need to go on after a restart (D-512). It can stay when an older text or an
 older image is put back: a text that is not the state's own wins. With the server stopped, any of it can be deleted; open tabs then restore
-their text as they did before D-512. An "Yjs: the server died while settling" error at a start names a project and a file whose state killed the
+their text as they did before D-512. The error "Yjs: the server died while settling" at a start names a project and a file whose state killed the
 start before. It is now in `live-aside/`, with the changes of its last seconds, for 30 days; the text on disk is in use.
 
 ## Recovery files (operator)

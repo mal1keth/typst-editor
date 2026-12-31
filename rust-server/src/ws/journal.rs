@@ -1,8 +1,8 @@
 //! D-512: a document's Yjs state on disk, `DATA_DIR/live/<projectId>/<path>`, so that it goes on after a
 //! restart with the same lineage and positions.
 //!
-//! The file is a run of records: a head, the state at a moment when its text was the file's text on
-//! disk, then every change since. A change is appended before anyone is told of it, so a killed
+//! The file is written when a document is opened and is a run of records: a head, the state at a moment
+//! when its text was the file's text on disk, then every change since. A change is appended before anyone is told of it, so a killed
 //! server lacks nothing that a tab has seen. `SAVING` and `SAVED` stand around each write of the text.
 //! Without a `CLOSED` at its end the file is trusted only while the machine has not restarted: the
 //! appends are not synced. An unclosed file is settled at the next start (`Collab::settle`).
