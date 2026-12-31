@@ -225,6 +225,7 @@ async fn move_path(
     .await?;
     state.thumbnails.notify_project_changed(&id);
     // The tab that moved it opens the new path; the old path's documents close.
+    state.collab.moved(&id, &from, &to).await;
     state.collab.discard(&id, Some(&from)).await;
     state.collab.reload_locked(&guard, &id, Some(&to)).await;
 

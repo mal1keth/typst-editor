@@ -31,7 +31,7 @@ import { beforeAll, describe, expect, it } from "vitest";
 import * as Y from "yjs";
 import { authCookie } from "../../src/auth.js";
 import { addCollaborator, createProject, createShareLink, createUser, openDb, type Db } from "../../src/db.js";
-import { startServer, type TestServer } from "../../src/server.js";
+import { forgetDocuments, startServer, type TestServer } from "../../src/server.js";
 import { connectV3, savedUpTo3, updateV3 } from "../../src/ws3.js";
 import type { TypistMessage } from "../../src/typist.js";
 import { type CloseInfo, connect, docText, grouped, restoreOf, savedUpTo, type ServerMsg, syncDoc, until, updateFrame, type WsConn, insertAndSend } from "../../src/ws.js";
@@ -968,7 +968,8 @@ describe("the memory budget (§3.4): relief in order, RSS bounded", () => {
     // B was never refused or reset: open, same lineage.
     expect(isOpen(b.c)).toBe(true);
     expect((await peek(w, projectId, cookie, "b.typ")).lineage).toBe(b.lineage);
-    // A's next open loads it again: a new lineage.
+    // A is not in memory: without its state on disk (D-512), its next open is a new lineage.
+    forgetDocuments(w.server);
     expect((await peek(w, projectId, cookie, "a.typ")).lineage).not.toBe(a.lineage);
 
     const limit = idle.server + idle.workers + BUDGET_MB * (1 + MARGIN);

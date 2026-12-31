@@ -14,7 +14,7 @@ container won't see it. How the collaboration server protects itself is in
   rollback is that image on the same volume. That only works while the older version can read the newer database: a
   migration it can't read must be named in its pull request, so check that first. The data path stays `/app/apps/server/data`.
 - **For a consistent backup** of `db.sqlite`, run `sqlite3 db.sqlite ".backup ..."` on the live file. Copy `projects/`,
-  `thumbnails/`, `pdf/` (the PDFs behind public links), `recovery/` and `.env` (its `JWT_SECRET` keeps people signed in) with it; leave out `.write-tmp/`.
+  `thumbnails/`, `pdf/` (the PDFs behind public links), `recovery/` and `.env` (its `JWT_SECRET` keeps people signed in) with it; leave out `.write-tmp/`, `live/` and `live-aside/`.
 
 ## Settings to choose for the machine
 
@@ -62,6 +62,13 @@ container won't see it. How the collaboration server protects itself is in
 - **Latency under a sustained attack** passes its target at `YJS_PROCESS_BUDGET_CORES=2` and misses it by a little at 4,
   on a slowed-down laptop (D-128, `ws-port.md` §5). It has not been measured on the VPS. That run comes before turning on
   `YJS_SHED_LAG_MS`.
+
+## The documents' live states
+
+`DATA_DIR/live/<projectId>/<path>` keeps what open tabs need to go on after a restart (D-512). It can stay when an older text or an
+older image is put back: a text that is not the state's own wins. With the server stopped, any of it can be deleted; open tabs then restore
+their text as they did before D-512. An "Yjs: the server died while settling" error at a start names a project and a file whose state killed the
+start before. It is now in `live-aside/`, with the changes of its last seconds, for 30 days; the text on disk is in use.
 
 ## Recovery files (operator)
 

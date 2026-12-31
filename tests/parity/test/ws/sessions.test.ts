@@ -14,7 +14,7 @@ import {
   projectDir,
   type Db,
 } from "../../src/db.js";
-import { startServer, type TestServer } from "../../src/server.js";
+import { forgetDocuments, startServer, type TestServer } from "../../src/server.js";
 import { restart } from "../../src/web-client.js";
 import { connect, docText, settle, syncDoc, textHash, until, updateFrame, type ConnectOptions, type WsConn, insertAndSend } from "../../src/ws.js";
 import { sleep } from "../../src/util.js";
@@ -130,8 +130,9 @@ describe("sessions (ws-reconnect.test.ts)", () => {
     const first = open(srv, projectId, { session: "tab-probe-012345" });
     const lineage = (await first.next("sync")).lineage;
     first.terminate();
-    // Dropped 300 ms after the last close: a new socket gets a new lineage.
+    // Dropped 300 ms after the last close: without its state on disk (D-512), it gets a new lineage.
     await sleep(1500);
+    forgetDocuments(srv);
     const probe = open(srv, projectId, { session: "tab-probe-012345" });
     expect((await probe.next("sync")).lineage).not.toBe(lineage);
     probe.terminate();

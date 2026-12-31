@@ -34,6 +34,7 @@ use yrs::{ClientID, Doc, GetString, OffsetKind, Options, ReadTxn, StateVector, T
 
 use super::budget::Budgets;
 use super::ceilings::MemoryLedger;
+use super::journal::{self, Journal};
 use super::limits::Limits;
 use super::mirror::Mirror;
 use super::persist::{self, Eol, HistoryQueue, LockMode, PersistDeps};
@@ -260,6 +261,7 @@ pub(super) struct Actor {
     /// D-217: own commands (timers, saves, recovery) pulled from `own_rx`, run first.
     own_ctrl: VecDeque<DocCmd>,
     history: HistoryQueue,
+    journal: Journal,
     client_id: u64,
     doc: Doc,
     text: TextRef,
@@ -339,8 +341,11 @@ impl Actor {
     /// Load the document, then serve the mailbox until the document ends.
     fn serve(env: DocEnv, mut rx: mpsc::UnboundedReceiver<DocCmd>) {
         let key = doc_key(&env.project_id, &env.file_path);
-        let raw = match env.persist.storage.read_text(&env.project_id, &env.file_path) {
-            Ok(raw) => raw,
+        let storage = &env.persist.storage;
+        let raw = storage.read_text(&env.project_id, &env.file_path);
+        let journal = Journal::new(storage, &env.project_id, &env.file_path);
+        let (raw, mut journal) = match raw.and_then(|raw| Ok((raw, journal?))) {
+            Ok(both) => both,
             Err(e) => {
                 tracing::error!(
                     "Yjs: cannot open {:?} in project {} ({e}); refusing the socket",
@@ -354,9 +359,13 @@ impl Actor {
         let content = raw.map(|r| persist::normalize_eol(&r));
         // Yjs's client ids are random uint32s (yrs's default range is 53 bits).
         let client_id = u64::from(rand::random::<u32>());
-        let (doc, text) = new_doc(client_id);
-        if let Some(c) = content.as_deref().filter(|c| !c.is_empty()) {
-            text.insert(&mut doc.transact_mut(), 0, c);
+        let (mut doc, mut text) = new_doc(client_id);
+        let kept = content.as_deref().and_then(|c| journal.replay(&doc, &text, c, env.limits.max_claims_per_session));
+        if kept.is_none() {
+            (doc, text) = new_doc(client_id);
+            if let Some(c) = content.as_deref().filter(|c| !c.is_empty()) {
+                text.insert(&mut doc.transact_mut(), 0, c);
+            }
         }
         let owner_is_guest =
             env.handle.block_on(persist::owner_is_guest_or_unknown(&env.persist.db, &env.project_id));
@@ -380,6 +389,7 @@ impl Actor {
             pending_ctrl: None,
             own_ctrl: VecDeque::new(),
             history,
+            journal,
             client_id,
             doc,
             text,
@@ -421,6 +431,12 @@ impl Actor {
         };
         // The opener's Attach follows: until it lands, memory relief must not unload this document.
         a.env.ledger.set_sockets(a.env.gen, 1);
+        if let Some(kept) = kept {
+            a.resume(kept);
+            a.report_clean();
+        } else if !a.disk_behind {
+            a.start_journal();
+        }
         a.reload_mirror();
         a.after_commit();
         while !a.done {
@@ -893,6 +909,35 @@ impl Actor {
         self.env.saved_seqs.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    fn encode_state(&self) -> Vec<u8> {
+        self.doc.transact().encode_state_as_update_v1(&StateVector::default())
+    }
+
+    /// D-512: the state goes to disk; its text must be the text on disk.
+    fn start_journal(&mut self) {
+        self.journal.start(&self.lineage, &self.owners, &self.encode_state());
+    }
+
+    /// D-512: with nobody connected, a state that grew very large is not worth keeping, nor is one that
+    /// only the server wrote.
+    fn worth_keeping(&self) -> bool {
+        let clients = self.doc.transact().state_vector().len();
+        clients > 1 && clients <= journal::KEEP_CLIENTS && self.structs <= journal::KEEP_STRUCTS
+    }
+
+    /// D-512: what the unload leaves of the document's file.
+    fn end_journal(&mut self, why: Ending) {
+        let reset = matches!(why, Ending::Reset | Ending::Compact);
+        // Refused by a quota or not writable: the text went to a recovery file, or is given up (D-447).
+        let given_up = self.disk_behind || self.save_failures > 0 || self.recovered_version == Some(self.version);
+        if reset || (why == Ending::Gc && !self.worth_keeping()) || (!self.is_clean() || self.disk_behind) && given_up {
+            self.journal.remove();
+        } else if self.is_clean() {
+            self.journal.close();
+        }
+        // Else the last save did not come about: the file has the changes, for the next open.
+    }
+
     fn current_text(&self) -> String {
         self.text.get_string(&self.doc.transact())
     }
@@ -1116,6 +1161,7 @@ impl Actor {
 
     /// The final save is done (even if it failed): close, release, end.
     fn finish(&mut self, why: Ending) {
+        self.end_journal(why);
         match why {
             Ending::Gc => {}
             Ending::Reset => self.close_all(CLOSE_TRY_AGAIN, proto::DOC_RESET),
@@ -1130,6 +1176,7 @@ impl Actor {
         self.abandon_save();
         self.cancel_timers();
         self.dirty = false;
+        self.journal.remove();
         self.close_all(proto::CLOSE_POLICY, proto::FILE_DELETED);
         self.end();
         let _ = reply.send(());

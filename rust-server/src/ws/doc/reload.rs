@@ -13,7 +13,9 @@ use std::time::Instant;
 use tokio::sync::{oneshot, OwnedMutexGuard};
 use yrs::{Text, Transact};
 
+use super::super::journal::{Change, Replayed};
 use super::super::persist;
+use super::super::scan::scan_update_v1;
 use super::frames::sv_map;
 use super::{stop_timer, Actor};
 
@@ -48,26 +50,13 @@ impl Actor {
         self.eol = persist::detect_eol(&raw);
         let new = persist::normalize_eol(&raw);
         let cur = self.current_text();
-        if let Some((start, remove, insert)) = utf16_replace(&cur, &new) {
-            let (update, ranges) = {
-                let text = self.text.clone();
-                let mut txn = self.doc.transact_mut();
-                if remove > 0 {
-                    text.remove_range(&mut txn, start, remove);
-                }
-                if !insert.is_empty() {
-                    text.insert(&mut txn, start, &insert);
-                }
-                let update = txn.encode_update_v1();
-                let ranges: Vec<(u64, u32, u32)> = txn
-                    .delete_set()
-                    .iter()
-                    .flat_map(|(c, rs)| rs.iter().map(|r| (c.get(), r.start, r.end - r.start)).collect::<Vec<_>>())
-                    .collect();
-                (update, ranges)
-            };
-            // As `update_path` records an integrated client update.
-            self.known.add_clamped(&ranges, &sv_map(&self.doc.transact()));
+        let update = self.replace_text(&cur, &new);
+        if let Some(update) = &update {
+            self.journal.change(&Change { sid: String::new(), claims: Vec::new(), editor: None }, update);
+        }
+        self.journal.saving();
+        self.journal.saved();
+        if let Some(update) = update {
             // The mirror reloads from main (as the `Proof::Error` path in frames.rs).
             self.mirror.drop_mirror();
             self.reload_mirror();
@@ -100,6 +89,57 @@ impl Actor {
         self.next_persist();
         // Step 4.
         self.history.then(reply);
+    }
+
+    /// Makes the text `new` in one transaction, by the server's own client: the update, if they differ.
+    fn replace_text(&mut self, cur: &str, new: &str) -> Option<Vec<u8>> {
+        let (start, remove, insert) = utf16_replace(cur, new)?;
+        let (update, ranges) = {
+            let text = self.text.clone();
+            let mut txn = self.doc.transact_mut();
+            if remove > 0 {
+                text.remove_range(&mut txn, start, remove);
+            }
+            if !insert.is_empty() {
+                text.insert(&mut txn, start, &insert);
+            }
+            let update = txn.encode_update_v1();
+            let ranges: Vec<(u64, u32, u32)> = txn
+                .delete_set()
+                .iter()
+                .flat_map(|(c, rs)| rs.iter().map(|r| (c.get(), r.start, r.end - r.start)).collect::<Vec<_>>())
+                .collect();
+            (update, ranges)
+        };
+        // As `update_path` records an integrated client update.
+        self.known.add_clamped(&ranges, &sv_map(&self.doc.transact()));
+        Some(update)
+    }
+
+    /// D-512: goes on from the document's kept state, which `self.doc` holds. The text on disk wins
+    /// over it, unless the server was killed before it could save the last changes: those are saved now.
+    pub(super) fn resume(&mut self, kept: Replayed) {
+        self.lineage = kept.lineage;
+        self.owners = kept.owners;
+        self.recent_editors = kept.editors;
+        if let Ok(state) = scan_update_v1(&self.encode_state()) {
+            self.known.add_clamped(&state.ds, &sv_map(&self.doc.transact()));
+        }
+        let (cur, disk) = (self.current_text(), self.previous_content.clone());
+        if kept.disk_known && cur != disk {
+            self.previous_content = kept.saved_text;
+            self.dirty = true;
+            return self.schedule_save();
+        }
+        let first = self.recent_editors.first().cloned().flatten();
+        self.recent_editors.clear();
+        if cur != kept.saved_text {
+            self.history.save(self.edit(first, &kept.saved_text, &cur, None, false));
+        }
+        if self.replace_text(&cur, &disk).is_some() || cur != kept.saved_text {
+            // Before any tab sees it.
+            self.start_journal();
+        }
     }
 
     /// D-319: the caller's disk change failed half-way; the live text is written back now, under

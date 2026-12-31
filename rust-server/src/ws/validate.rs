@@ -35,6 +35,11 @@ impl Owners {
         self.by_client.get(&c).map(String::as_str)
     }
 
+    /// Every session's clients, oldest claim first.
+    pub fn claims(&self) -> Vec<(String, Vec<u64>)> {
+        self.by_session.iter().map(|(sid, clients)| (sid.clone(), clients.iter().copied().collect())).collect()
+    }
+
     /// True when client `c` was evicted from session `sid` by the claim cap.
     pub fn evicted_from(&self, c: u64, sid: &str) -> bool {
         self.evicted.get(&c).is_some_and(|s| s == sid)

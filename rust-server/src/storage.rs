@@ -118,7 +118,7 @@ impl Storage {
 
     /// D-108.4: temp file in `<data_dir>/.write-tmp/` (same filesystem), old mode copied, fsync, rename,
     /// fsync the directory. The temp file is removed on any error.
-    fn write_atomic(&self, full: &Path, content: &[u8]) -> std::io::Result<()> {
+    pub(crate) fn write_atomic(&self, full: &Path, content: &[u8]) -> std::io::Result<()> {
         use std::io::Write;
         use std::sync::atomic::{AtomicU64, Ordering};
         static COUNTER: AtomicU64 = AtomicU64::new(0);
