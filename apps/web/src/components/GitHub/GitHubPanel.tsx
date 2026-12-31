@@ -50,11 +50,11 @@ export function GitHubPanel({ projectId, onClose, onPullComplete, onBeforePush }
   const syncing = pulling || pushing;
 
   useEffect(() => {
+    setLoading(true);
     loadStatus();
   }, [projectId]);
 
   async function loadStatus() {
-    setLoading(true);
     try {
       setStatus(await api.github.status(projectId));
     } catch (e) {
@@ -71,11 +71,9 @@ export function GitHubPanel({ projectId, onClose, onPullComplete, onBeforePush }
     try {
       await action();
     } catch (e) {
-      // Switched to another branch or repository meanwhile, in another tab.
-      if (httpStatus(e) === 412) {
-        setPushPreview(null);
-        await loadStatus();
-      }
+      // It may have been switched in another tab, or the answer got lost.
+      await loadStatus();
+      if (httpStatus(e) === 412) setPushPreview(null);
       setError((e as Error).message);
     } finally {
       setBusy(false);
@@ -112,6 +110,7 @@ export function GitHubPanel({ projectId, onClose, onPullComplete, onBeforePush }
       setPullConfirm(null);
       setBranchForm(null);
       setPushResult(null);
+      setPushPreview(null);
       // Save pending editor text first so the preview lists it
       await onBeforePush?.();
       const preview = await api.github.pullPreview(projectId, branch);
@@ -122,7 +121,7 @@ export function GitHubPanel({ projectId, onClose, onPullComplete, onBeforePush }
   /** Saves the editor's text, so that the server pushes what is on screen, pushes, and clears the message. */
   async function push(options?: { newBranch: string; openPullRequest: boolean }) {
     await onBeforePush?.();
-    const result = await api.github.push(projectId, commitMsg.trim(), options);
+    const result = await api.github.push(projectId, status!.branch!, commitMsg.trim(), options);
     setCommitMsg("");
     return result;
   }
@@ -130,6 +129,7 @@ export function GitHubPanel({ projectId, onClose, onPullComplete, onBeforePush }
   const reviewPush = () =>
     sync(setPushing, async () => {
       setPushResult(null);
+      setBranchForm(null);
       setPushPreview(null);
       await onBeforePush?.();
       setPushPreview(await api.github.pushPreview(projectId));
@@ -195,7 +195,7 @@ export function GitHubPanel({ projectId, onClose, onPullComplete, onBeforePush }
         {pullConfirm && (
           <div className="space-y-2">
             <Notice tone="warning">
-              {pullConfirm.preview.unpushed.length} file
+              {pullConfirm.preview.unpushed.length || "No"} file
               {pullConfirm.preview.unpushed.length === 1 ? " has" : "s have"} changes that are not on GitHub.{" "}
               {pullConfirm.branch
                 ? `Switching to ${pullConfirm.branch} replaces them with that branch’s version.`
@@ -346,16 +346,23 @@ export function GitHubPanel({ projectId, onClose, onPullComplete, onBeforePush }
                     {pulling ? "Pulling…" : "Pull"}
                   </Button>
 
-                  <Button variant="primary" onClick={reviewPush} disabled={syncing} className="w-full">
-                    {pushing ? "Pushing…" : "Push…"}
+                  <Button variant="primary" onClick={reviewPush} loading={pushing} disabled={pulling} className="w-full">
+                    Push…
                   </Button>
-                  {pushPreview?.files.length === 0 && <Notice>Nothing to push: every file is as it was at the last sync.</Notice>}
+                  {pushPreview?.files.length === 0 && (
+                    <Notice>
+                      {pushPreview.skipped.length > 0
+                        ? `Nothing to push. Too large for GitHub: ${pushPreview.skipped.join(", ")}`
+                        : "Nothing to push: every file is as it was at the last sync."}
+                    </Notice>
+                  )}
                 </div>
               </>
             )}
 
             <button
               onClick={handleUnlink}
+              disabled={syncing}
               className="w-full text-xs text-muted hover:text-danger"
             >
               Unlink from GitHub

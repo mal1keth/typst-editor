@@ -22,11 +22,15 @@ interface Props {
 export function PushDialog({ preview, branch, message, onMessage, error, pushing, onPush, onClose }: Props) {
   const ref = useRef<HTMLDialogElement>(null);
   const [path, setPath] = useState(preview.files[0].path);
-  useEffect(() => ref.current?.showModal(), []);
+  useEffect(() => {
+    ref.current!.showModal();
+    ref.current!.querySelector("input")!.focus();
+  }, []);
 
   const { files, skipped } = preview;
   const shown = files.find((f) => f.path === path)!;
   const compared = !!shown.unifiedDiff || shown.tooLarge;
+  const onlyEndings = shown.diffType === "modify" && !!shown.unifiedDiff && !shown.unifiedDiff.includes("@@");
   const count = `${files.length} file${files.length === 1 ? "" : "s"}`;
   const submit = (e: FormEvent) => {
     e.preventDefault();
@@ -38,6 +42,7 @@ export function PushDialog({ preview, branch, message, onMessage, error, pushing
       ref={ref}
       aria-label={`Push to ${branch}`}
       onClose={onClose}
+      onCancel={(e) => pushing && e.preventDefault()}
       className="m-auto h-[85dvh] w-full max-w-5xl rounded-card border border-raised-edge bg-raised p-4 text-ink shadow-raised backdrop:bg-black/50"
     >
       <form noValidate onSubmit={submit} className="flex h-full flex-col gap-3">
@@ -76,6 +81,7 @@ export function PushDialog({ preview, branch, message, onMessage, error, pushing
             />
           </div>
         </div>
+        {onlyEndings && <p className="text-[13px] text-muted">Only the line endings of this file change.</p>}
         {files.length > 100 && <p className="text-[13px] text-muted">Only the first 100 files are compared here. All are pushed.</p>}
         {skipped.length > 0 && (
           <p className="text-[13px] text-warning [overflow-wrap:anywhere]">Too large for GitHub, not pushed: {skipped.join(", ")}</p>
@@ -88,7 +94,7 @@ export function PushDialog({ preview, branch, message, onMessage, error, pushing
           onChange={(e) => onMessage(e.target.value)}
         />
         <div className="flex justify-end gap-2">
-          <Button variant="ghost" onClick={onClose}>
+          <Button variant="ghost" onClick={onClose} disabled={pushing}>
             Cancel
           </Button>
           <Button variant="primary" type="submit" loading={pushing} disabled={!message.trim()}>

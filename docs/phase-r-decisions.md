@@ -2681,11 +2681,15 @@ Decision:
 3. Files that are as they were at the last sync are on GitHub and are replaced without a question. Not when the branch they were pushed to is gone from
    GitHub: then every file that would be lost is listed.
 4. Push, pull and auto-pull read the link again once they hold the project's lock (`lock_linked`). When it is another repository or branch by
-   then, they do nothing: 412, and the panel shows the new state. Before, a push that waited for a switch would have found the old branch
+   then, they do nothing: 412 (an auto-pull reports it as its error), and the panel shows the new state. Before, a push that waited for a switch would have found the old branch
    unmoved and replaced its files with the new branch's. Linking takes the lock too. An auto-pull also stops when somebody else synced meanwhile.
 5. A pull clears the last sync after its download and before it touches a file. If the server stops in between, or a file can't be written, the
    project counts as never pulled (D-411.4, D-415.3) until it is pulled again. This narrows the gap of D-415.7.
 6. The web no longer has its answer for a server without the preview route (D-410.4); every version since has the route.
+7. A pull saves the open documents and looks at the files a second time after its download, before it replaces any: 409 when one changed, and the
+   panel asks again. An auto-pull does the same and counts a changed file as a conflict. Before, text typed during the download was replaced (D-301),
+   and lost when its file isn't on the other branch.
+8. Only the owner switches the branch, as only the owner links. A push names the branch the panel shows, and is refused with 412 when the project is on another.
 Limits: a branch that was force-pushed since the last sync is not noticed; its old files count as pushed, as in a plain pull.
 
 ## D-522: A push shows its changes first
@@ -2694,7 +2698,8 @@ Decision:
    "tooLarge"}], "skipped"}`. It compares with the last sync, which both kinds of push are based on (the branch's head when the project was never
    pulled), leaves out what differs only in its line endings (D-905), and has the limits and checks of a pull preview (D-437).
 2. "Push…" in the panel opens a dialog (`PushDialog`) with the files, the history's diff view, the commit message and "Push".
-3. The diffs come in the same answer: the first 100 files, up to 256 KiB each, in the history's slots and time (`text_diffs`). A diff needs the
+3. The diffs come in the same answer: the first 100 files, up to 256 KiB each and 8 MiB together, in the history's slots and time (`text_diffs`). A diff needs the
    old text, which is a request to GitHub per changed or deleted file, and most of these the push itself makes for the line endings (D-905). A file that
-   isn't text, is larger or comes later is listed without a diff.
-Limits: a push sends the files as they are when "Push" is clicked, so what somebody else typed while the dialog was open goes with it.
+   isn't text, is larger, comes later or couldn't be read from GitHub is listed without a diff, so that this never stands in the way of a push.
+Limits: a push sends the files as they are when "Push" is clicked, so what somebody else typed, uploaded or deleted while the dialog was open goes
+with it. The base can move as well when a project that was never pulled is pushed to a new branch: it is the head at that moment.
