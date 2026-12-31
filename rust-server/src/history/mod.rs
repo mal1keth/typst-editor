@@ -17,8 +17,8 @@ use tokio::sync::Semaphore;
 
 use crate::db::Db;
 use crate::error::AppError;
-use crate::github::push_line_endings::is_text_path;
 use crate::line_endings::normalize_eol;
+use crate::routes::project_read::is_binary_path;
 use crate::storage::Storage;
 
 const MIB: u64 = 1024 * 1024;
@@ -65,9 +65,6 @@ type ColdHook = Box<dyn Fn(&rusqlite::Connection) + Send>;
 /// Test seam: runs between a cold computation and the store of its result.
 #[cfg(test)]
 static COLD_HOOK: Mutex<Option<ColdHook>> = Mutex::new(None);
-/// Test counter: candidate queries issued by the prune.
-#[cfg(test)]
-static CANDIDATE_QUERIES: AtomicU64 = AtomicU64::new(0);
 
 /// The bytes of one project's edit history (D-444.2, D-446.6): per entry 256 + summary + for each file
 /// its path and diff, and the stored texts. Computed once per project per process, then kept exact by `record_edit` and the
@@ -169,8 +166,8 @@ fn delete_entry(conn: &Connection, id: &str) -> rusqlite::Result<u64> {
 
 /// Delete the oldest history entries of a project once its history bytes exceed its budget, until they
 /// are at most 90 % of it (D-446.6); the entry `keep_entry_id` stays (D-444.1). First go those of visitors without an
-/// account, then each time the oldest of whoever holds more, the owner or everybody else (D-511.3). Candidates come
-/// 64 at a time, in the order of the index and each batch after the last. Returns how many entries were deleted.
+/// account, then each time the oldest of whoever holds more, the owner or everybody else (D-511.3): it ends early
+/// when that is the entry that stays. Returns how many entries were deleted.
 pub(crate) fn prune_project(
     conn: &rusqlite::Connection,
     project_id: &str,
@@ -187,47 +184,37 @@ pub(crate) fn prune_project(
         return Ok(0);
     }
     let target = budget.saturating_mul(9) / 10;
-    /// 0 for a visitor, 1 for the owner, 2 for everybody else.
-    const SIDE: &str = "(CASE WHEN h.user_id IS NULL THEN 0 ELSE 2 - (h.user_id = p.owner_id) END)";
-    // A text counts for every entry that has it: what a side holds is only compared with the other side.
-    let size = format!(
-        "{ENTRY_OVERHEAD} + (SELECT COALESCE(SUM(length(CAST(f.file_path AS BLOB)) + length(CAST(COALESCE(f.unified_diff, '') AS BLOB)) \
-         + COALESCE((SELECT length(data) FROM history_texts WHERE id = f.before_id), 0) \
-         + COALESCE((SELECT length(data) FROM history_texts WHERE id = f.after_id), 0)), 0) \
-         FROM edit_history_files f WHERE f.history_id = h.id)"
+    // 0 for a visitor, 1 for the owner, 2 for everybody else.
+    let side = "(CASE WHEN h.user_id IS NULL THEN 0 ELSE 2 - (h.user_id = p.owner_id) END)";
+    let from = "FROM edit_history h JOIN projects p ON p.id = h.project_id AND p.id = ?1";
+    // A text counts once for each side that has it.
+    let sums = format!(
+        "SELECT side, SUM(bytes) FROM (\
+           SELECT {side} AS side, {ENTRY_OVERHEAD} + length(CAST(COALESCE(h.summary, '') AS BLOB)) + (\
+             SELECT COALESCE(SUM(length(CAST(file_path AS BLOB)) + length(CAST(COALESCE(unified_diff, '') AS BLOB))), 0) \
+             FROM edit_history_files WHERE history_id = h.id) AS bytes {from} \
+           UNION ALL SELECT side, length(data) FROM (\
+             SELECT {side} AS side, f.before_id AS id {from} JOIN edit_history_files f ON f.history_id = h.id \
+             UNION SELECT {side}, f.after_id {from} JOIN edit_history_files f ON f.history_id = h.id\
+           ) JOIN history_texts USING (id)) GROUP BY side"
     );
-    let from = "FROM edit_history h JOIN projects p ON p.id = h.project_id WHERE h.project_id = ?1";
-    let mut held = [i64::MAX, 0, 0];
-    let mut sums = conn.prepare(&format!("SELECT {SIDE}, SUM({size}) {from} AND h.user_id IS NOT NULL GROUP BY 1"))?;
-    for row in sums.query_map([project_id], |r| Ok((r.get::<_, u8>(0)?, r.get(1)?)))? {
-        let (side, size) = row?;
-        held[side as usize] = size;
+    let mut held = [0u64; 3];
+    for row in conn.prepare(&sums)?.query_map([project_id], |r| Ok((r.get::<_, u8>(0)?, r.get::<_, i64>(1)?)))? {
+        let (side, bytes) = row?;
+        held[side as usize] = bytes as u64;
     }
-    let mut candidates = conn.prepare(&format!(
-        "SELECT h.id, {size}, h.created_at, h.rowid {from} AND h.id != ?2 AND {SIDE} = ?3 \
-         AND (h.created_at, h.rowid) > (?4, ?5) ORDER BY h.created_at, h.rowid LIMIT 64"
-    ))?;
-    let mut batches: [VecDeque<(String, i64)>; 3] = Default::default();
-    let mut last: [(String, i64); 3] = Default::default();
-    let mut left = vec![0, 1, 2];
+    let mut entries: [VecDeque<String>; 3] = Default::default();
+    let oldest_first = format!("SELECT {side}, h.id {from} WHERE h.id != ?2 ORDER BY h.created_at, h.rowid");
+    for row in conn.prepare(&oldest_first)?.query_map([project_id, keep_entry_id], |r| Ok((r.get::<_, u8>(0)?, r.get(1)?)))? {
+        let (side, id) = row?;
+        entries[side as usize].push_back(id);
+    }
     let mut deleted = 0;
     while bytes > target {
-        let Some(&side) = left.iter().max_by_key(|&&side| held[side]) else { break };
-        if batches[side].is_empty() {
-            #[cfg(test)]
-            CANDIDATE_QUERIES.fetch_add(1, Ordering::Relaxed);
-            let mut rows = candidates.query(params![project_id, keep_entry_id, side as i64, last[side].0, last[side].1])?;
-            while let Some(r) = rows.next()? {
-                batches[side].push_back((r.get(0)?, r.get(1)?));
-                last[side] = (r.get(2)?, r.get(3)?);
-            }
-        }
-        let Some((id, size)) = batches[side].pop_front() else {
-            left.retain(|&s| s != side);
-            continue;
-        };
+        let side = if entries[0].is_empty() { 1 + usize::from(held[2] >= held[1]) } else { 0 };
+        let Some(id) = entries[side].pop_front() else { break };
         let freed = delete_entry(conn, &id)?;
-        held[side] -= size;
+        held[side] = held[side].saturating_sub(freed);
         bytes = bytes.saturating_sub(freed);
         cache_update(conn, project_id, |v| v.saturating_sub(freed));
         deleted += 1;
@@ -332,42 +319,36 @@ pub fn not_kept(summary: Option<String>, bytes: u64) -> Option<String> {
 }
 
 /// What happens to the project's `files` when each is replaced by the file beside it, or removed (None), and the bytes
-/// too many to record (D-511). The files that lose something come first, and the smallest first: what doesn't fit is
-/// then the largest. A file that isn't text has no contents here, and is left out unless it is removed.
-pub fn file_changes(st: &Storage, id: &str, files: Vec<(String, Option<PathBuf>)>) -> Result<(Vec<FileChange>, u64), AppError> {
+/// of text that can't be recorded (D-511): too many, not UTF-8, or not readable. The files that lose something come first,
+/// and the smallest first: what doesn't fit is then the largest.
+pub fn file_changes(st: &Storage, id: &str, files: Vec<(String, Option<PathBuf>)>) -> (Vec<FileChange>, u64) {
     let mut sized = Vec::with_capacity(files.len());
     for (path, new) in files {
         // An error is a file where one of the path's folders will be; that file is in the list itself.
         let old = st.file_size(id, &path).ok().flatten();
-        let size = old.unwrap_or(0) + new.as_ref().map(std::fs::metadata).transpose()?.map_or(0, |m| m.len());
+        let size = old.unwrap_or(0) + new.as_ref().and_then(|f| f.metadata().ok()).map_or(0, |m| m.len());
         sized.push((old.is_none(), size, path, new));
     }
     sized.sort();
-    let (mut left, mut skipped, mut changes) = (ENTRY_TEXT_MAX, 0, Vec::new());
+    let (mut left, mut lost, mut changes) = (ENTRY_TEXT_MAX, 0, Vec::new());
     for (is_new, size, path, new) in sized {
         let diff_type = match (is_new, &new) {
             (true, _) => DiffType::Create,
             (false, Some(_)) => DiffType::Modify,
             (false, None) => DiffType::Delete,
         };
-        let too_large = size > left && is_text_path(&path);
-        let (mut old_content, mut new_content) = (None, None);
-        if size <= left {
-            let text = |bytes: Vec<u8>| match String::from_utf8(bytes) {
-                Ok(text) => Some(text),
-                Err(e) => is_text_path(&path).then(|| String::from_utf8_lossy(e.as_bytes()).into_owned()),
-            };
-            old_content = if is_new { None } else { st.read_bytes(id, &path)?.and_then(text) };
-            new_content = new.map(std::fs::read).transpose()?.and_then(text);
-            left -= [&old_content, &new_content].into_iter().flatten().map(|t| t.len() as u64).sum::<u64>().min(left);
-        } else if too_large {
-            skipped += size;
-        }
-        if diff_type == DiffType::Delete || too_large || old_content.is_some() || new_content.is_some() {
+        let text = |file: PathBuf| String::from_utf8(Some(file).filter(|_| size <= left).and_then(|f| std::fs::read(f).ok())?).ok();
+        let old_content = st.file_path(id, &path).ok().filter(|_| !is_new).and_then(text);
+        let new_content = new.and_then(text);
+        let read = [&old_content, &new_content].into_iter().flatten().map(|t| t.len() as u64).sum::<u64>();
+        left = left.saturating_sub(read);
+        let missing = if is_binary_path(&path) { 0 } else { size.saturating_sub(read) };
+        lost += missing;
+        if diff_type == DiffType::Delete || missing > 0 || old_content.is_some() || new_content.is_some() {
             changes.push(FileChange { path, diff_type, old_content, new_content });
         }
     }
-    Ok((changes, skipped))
+    (changes, lost)
 }
 
 /// history.ts `recordEdit` (N9, D-904): both sides normalised to "\n"; a modify whose sides are
@@ -380,7 +361,7 @@ fn normalize_files(files: Vec<FileChange>) -> Vec<FileChange> {
             new_content: f.new_content.map(|c| normalize_eol(&c)),
             ..f
         })
-        .filter(|f| !(f.diff_type == DiffType::Modify && f.old_content == f.new_content))
+        .filter(|f| !(f.diff_type == DiffType::Modify && f.old_content.is_some() && f.old_content == f.new_content))
         .collect()
 }
 
@@ -1056,7 +1037,7 @@ mod tests {
     }
 
     #[test]
-    fn ten_thousand_entries_prune_without_a_full_scan() {
+    fn ten_thousand_entries_are_pruned_to_the_budget() {
         let (_d, db, _g) = db();
         db.call_blocking(|c| {
             forget_project_history_bytes("p");
@@ -1075,12 +1056,9 @@ mod tests {
             c.execute_batch("COMMIT")?;
             let entry = 256 + 5 + 2;
             assert_eq!(project_history_bytes(c, "p")?, 10_000 * entry);
-            CANDIDATE_QUERIES.store(0, Ordering::Relaxed);
             let budget = 9_000 * entry; // prune to 8100 entries: 1900 deletions
             let n = prune_project(c, "p", budget, 1, "none")?;
             assert_eq!(n, 1900);
-            let queries = CANDIDATE_QUERIES.load(Ordering::Relaxed);
-            assert!((29..=31).contains(&queries), "{queries}");
             assert_eq!(project_history_bytes(c, "p")?, 8100 * entry);
             Ok(())
         })
@@ -1288,8 +1266,38 @@ mod tests {
             assert_eq!(left("vvuuuuuuu", 4), "0 1 7 8");
             // Visitors go first, newer or not.
             assert_eq!(left("uv--uv-u", 5), "0 1 4 5 7");
-            // The one just recorded stays, and nobody is spared when the others' entries are gone.
-            assert_eq!(left("uuv", 1), "2");
+            // The one just recorded stays, and doesn't push out others for its size.
+            assert_eq!(left("uuv", 1), "1 2");
+            assert_eq!(left("uvu", 1), "2");
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    /// D-511.3: uploading files and deleting their folder makes one entry that holds all their texts.
+    #[tokio::test]
+    async fn a_large_entry_of_somebody_else_leaves_the_owner_a_share() {
+        let (_d, db, _g) = db();
+        db.call_blocking(|c| Ok(c.execute("INSERT INTO users (id, auth_provider_id, display_name) VALUES ('v', 'v', 'V')", [])?)).unwrap();
+        let text = |n: usize| (0..200).map(|i| texts::hash(&format!("{n} {i}"))).map(|h| format!("{h:?}\n")).collect::<String>();
+        let record = |user: &str, files| record_edit(&db, RecordEdit { user_id: Some(user.into()), ..edit(files) }, None);
+        for n in 0..4 {
+            record("u", vec![modify("main.typ", &text(n), &text(n + 1))]).await.unwrap();
+        }
+        let held = db.call_blocking(|c| Ok(project_history_bytes(c, "p")?)).unwrap();
+        REGULAR_BUDGET.store(held * 8 / 5, Ordering::Relaxed);
+        for _ in 0..4 {
+            let files: Vec<_> = (10..14).map(|n| delete(&format!("x/{n}.typ"), &text(n))).collect();
+            for f in files.clone() {
+                let new = FileChange { diff_type: DiffType::Create, new_content: f.old_content, old_content: None, path: f.path };
+                record("v", vec![new]).await.unwrap();
+            }
+            record("v", files).await.unwrap();
+        }
+        REGULAR_BUDGET.store(64 * MIB, Ordering::Relaxed);
+        db.call_blocking(|c| {
+            let owners = "SELECT COUNT(*) FROM edit_history WHERE user_id = 'u'";
+            assert!(c.query_row(owners, [], |r| r.get::<_, i64>(0))? >= 2);
             Ok(())
         })
         .unwrap();
@@ -1318,9 +1326,13 @@ mod tests {
             file.set_len(mib * MIB).unwrap();
         }
         let all = ["big.csv", "half.csv", "small.typ"].map(|p| (p.to_owned(), None)).to_vec();
-        let (changes, skipped) = file_changes(&st, "p", all).unwrap();
+        let (changes, skipped) = file_changes(&st, "p", all);
         let kept: Vec<_> = changes.iter().map(|c| (c.path.as_str(), c.old_content.is_some())).collect();
         assert_eq!((kept, skipped), (vec![("small.typ", true), ("half.csv", true), ("big.csv", false)], 40 * MIB));
+        // One that is replaced and doesn't fit is still named.
+        let replaced = vec![("big.csv".to_owned(), st.file_path("p", "big.csv").ok())];
+        let (changes, skipped) = file_changes(&st, "p", replaced);
+        assert_eq!((normalize_files(changes).len(), skipped), (1, 80 * MIB));
     }
 
     /// The edit is planned, something else is recorded, then the plan is written.
@@ -1424,7 +1436,7 @@ mod tests {
     async fn existing_history_survives_the_migration() {
         const PROJECTS: usize = 4;
         const ENTRIES: usize = 1200;
-        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _g = test_lock();
         let dir = tempfile::tempdir().unwrap();
         let conn = Connection::open(dir.path().join("db.sqlite")).unwrap();
         crate::db::schema::run(&conn, &crate::db::schema::MIGRATIONS[..4]).unwrap();

@@ -92,7 +92,7 @@ pub(super) async fn run_pull(
         // written; the reservation is held until the import has finished. A refusal writes nothing.
         let tree = gh.get_tree(&r.owner, repo, &sha, "true").await?;
         let reservation = check_pull_quota(&state, &project_id, &tree).await?;
-        let imported = full_import(&state, &gh, &r.owner, repo, &sha, &project_id, Some((&user_id, "Pulled"))).await;
+        let imported = full_import(&state, &gh, &r.owner, repo, &sha, &project_id, Some((&guard, &user_id, "Pulled"))).await;
         drop(reservation);
         settle_open_documents(&state, &guard, &project_id, imported.is_ok()).await;
         let file_count = imported?;
@@ -185,7 +185,7 @@ async fn auto_pull_inner(
             conflicts = m.conflicts;
             (m.file_count, m.changes)
         }),
-        None => full_import(state, gh, &r.owner, repo, &remote, project_id, Some((user_id, "Auto-pulled")))
+        None => full_import(state, gh, &r.owner, repo, &remote, project_id, Some((&guard, user_id, "Auto-pulled")))
             .await
             .map(|n| (n, Vec::new())),
     };

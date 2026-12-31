@@ -2659,15 +2659,19 @@ nor a `viewBox` was drawn too small and still is, now depending on the zoom; the
 the renderer the install fails until the patch is made again, unless it still fits; `svgFigures.test.ts` says whether it does its job.
 
 ## D-511: What a pull or a deleted folder removes stays in the history, and nobody pushes out the entries of others
-Decision (amends D-009 on the manual pull, D-444.1, D-504, D-505, D-507.4):
+Decision (amends D-009 on the manual pull, D-444.1, D-446.6, D-504, D-505, D-507.4):
 1. Deleting a folder records each of its files as deleted, and a full GitHub pull records what it does: files replaced, removed and
    new, with their texts. Files it leaves as they are are not in the entry; before, every text file was, as created. Both are recorded before
    the files change, so a crash or a full disk halfway loses nothing. A failure to record is logged and stops neither: on a full disk, deleting must work.
-2. One entry stays bounded: it reads at most 64 MiB of text and stores at most a quarter of the budget in texts (D-504.4) and as much
-   again in diffs. Files that lose something come before new ones, and small before large, so what doesn't fit is the largest. The panel says it is missing.
+2. One entry stays bounded: it reads at most 64 MiB of text, and adds at most a quarter of the budget in texts (D-504.4) and as much
+   again in diffs. Files that lose something come before new ones, and small before large, so what doesn't fit is the largest. The
+   panel says how much is missing, text that isn't UTF-8 included.
 3. When the budget is passed, entries of visitors without an account go first, as before. Then it is the oldest entry of whoever
    holds more, the owner or everybody else with an account, until the history is back at 90 %. So somebody with a write link cannot push out the
-   owner's history, and an owner who writes a lot doesn't erase the co-authors'; each side keeps up to half. Before, accounts went by age alone.
+   owner's history, and an owner who writes a lot doesn't erase the co-authors'; each side keeps nearly half. Before, accounts went by age alone.
+   If the side that holds more has only the new entry left, the others give up nothing for it: the history is over its budget
+   until the next entry. Every prune reads the sizes of the whole history once, a quarter of a second for 150,000 entries.
 Limits: everybody but the owner joins through a link, so co-authors can't be told from visitors with an account: one of those can still push out
-another's entries. A pull that merges (D-411) records as before; what it removes is in the repository.
+another's entries. A text and what replaced it are kept together or not at all. What somebody types into a file of the folder in the moment between the record and the
+delete is lost, as it was. A pull that merges (D-411) records as before; what it removes is in the repository.
 Why: both removed text for good, and one link was enough to empty a project's history.

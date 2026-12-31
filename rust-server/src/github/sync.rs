@@ -1,12 +1,14 @@
 //! Import, merging pull and push planning (routes/github.ts:57-259, 463-512).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
 
 use axum::http::StatusCode;
 use rusqlite::params;
 use serde_json::{json, Value};
 use sha2::Sha256;
 use sha1::{Digest, Sha1};
+use tokio::sync::OwnedMutexGuard;
 
 use super::push_line_endings::is_text_path;
 use super::staging::{apply_files, apply_full, download, parent_paths, Staging};
@@ -71,7 +73,7 @@ pub async fn record_pull(state: &AppState, project_id: &str, user_id: &str, file
 }
 
 /// Makes the project what the commit holds. What that replaces or removes goes into the history first (D-511.1), by
-/// the user and with the verb of `record`; None for a new project.
+/// the user and with the verb of `record`, which has the project's guard too; None for a new project.
 pub async fn full_import(
     state: &AppState,
     gh: &GithubClient,
@@ -79,7 +81,7 @@ pub async fn full_import(
     repo: &str,
     commit_sha: &str,
     project_id: &str,
-    record: Option<(&str, &str)>,
+    record: Option<(&Arc<OwnedMutexGuard<()>>, &str, &str)>,
 ) -> Result<usize, AppError> {
     let tree = gh.get_tree(owner, repo, commit_sha, "true").await?;
     let (blobs, dirs) = tree_items(&tree)?;
@@ -93,6 +95,10 @@ pub async fn full_import(
         .collect();
 
     let recorded = record.is_some();
+    if let Some((guard, ..)) = record {
+        // What was typed during the download.
+        state.collab.flush_locked(guard, project_id, None).await;
+    }
     let (staging, paths, unchanged, (changes, skipped)) = on_disk(state, project_id, move |st, pid| {
         let mut unchanged: HashSet<String> = HashSet::new();
         for (path, sha) in &blobs {
@@ -116,11 +122,11 @@ pub async fn full_import(
                 files.push((path.clone(), Some(staging.file_path(path)?)));
             }
         }
-        let changes = file_changes(st, pid, files)?;
+        let changes = file_changes(st, pid, files);
         Ok((staging, paths, unchanged, changes))
     })
     .await?;
-    if let Some((user_id, verb)) = record {
+    if let Some((_, user_id, verb)) = record {
         let summary = format!("{verb} {file_count} changed files from GitHub");
         record_pull(state, project_id, user_id, changes, not_kept(Some(summary), skipped)).await;
     }
@@ -615,11 +621,12 @@ mod tests {
         let _g = crate::history::test_lock();
         let tmp = tempfile::tempdir().unwrap();
         let (st, fake, gh) = fake_state(tmp.path()).await;
-        for (path, bytes) in [("a.typ", &b"mine\n"[..]), ("same.typ", b"same\n"), ("only/here.tex", b"local\n"), ("x.png", b"\xff1")] {
+        for (path, bytes) in [("a.typ", &b"mine\n"[..]), ("same.typ", b"same\n"), ("only/here.tex", b"local\n"), ("latin.tex", b"caf\xe9\n"), ("x.png", b"\xff1")] {
             st.storage.write_file("p1", path, bytes).unwrap();
         }
         let c1 = fake.commit("main", &[("a.typ", b"theirs\n"), ("same.typ", b"same\n"), ("new.typ", b"new\n"), ("x.png", b"\xff2")]);
-        full_import(&st, &gh, "o", "r", &c1, "p1", Some(("u", "Pulled"))).await.unwrap();
+        let guard = Arc::new(st.project_locks.lock("p1").await);
+        full_import(&st, &gh, "o", "r", &c1, "p1", Some((&guard, "u", "Pulled"))).await.unwrap();
         let (rows, texts) = st
             .db
             .call(|c| {
@@ -633,9 +640,9 @@ mod tests {
             .await
             .unwrap();
         let text = |t: &str| Some(t.to_owned());
-        assert_eq!(texts, [(text("local\n"), None), (text("mine\n"), text("theirs\n")), (None, text("new\n"))]);
-        let row = |path: &str, kind: &str| [path, kind, "Pulled 4 changed files from GitHub", "github_pull", "u"].map(String::from).to_vec();
-        assert_eq!(rows, [row("only/here.tex", "delete"), row("a.typ", "modify"), row("new.typ", "create")]);
+        assert_eq!(texts, [(None, None), (text("local\n"), None), (text("mine\n"), text("theirs\n")), (None, text("new\n"))]);
+        let row = |path: &str, kind: &str| [path, kind, "Pulled 4 changed files from GitHub (large change, 1 KiB not kept)", "github_pull", "u"].map(String::from).to_vec();
+        assert_eq!(rows, [row("latin.tex", "delete"), row("only/here.tex", "delete"), row("a.typ", "modify"), row("new.typ", "create")]);
     }
 
     #[test]

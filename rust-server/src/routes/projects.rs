@@ -634,8 +634,12 @@ async fn delete_file(
                 return Ok((false, (vec![change], 0)));
             }
             let below = format!("{}/", canonical_path(path));
-            let files = st.list_files(id)?.into_iter().filter(|f| !f.is_directory && f.path.starts_with(&below));
-            Ok((true, file_changes(st, id, files.map(|f| (f.path, None)).collect())?))
+            let files = st.list_files(id).unwrap_or_else(|e| {
+                tracing::warn!("Could not record the deleted folder of {id}: {e}");
+                Vec::new()
+            });
+            let files = files.into_iter().filter(|f| !f.is_directory && f.path.starts_with(&below));
+            Ok((true, file_changes(st, id, files.map(|f| (f.path, None)).collect())))
         })
         .await?;
     let summary = not_kept(is_dir.then(|| format!("Deleted the folder {file_path}")), skipped);
