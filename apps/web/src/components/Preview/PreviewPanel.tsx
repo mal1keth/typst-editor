@@ -771,6 +771,7 @@ export const PreviewPanel = memo(function PreviewPanel({
     const outX = px < el.scrollLeft + margin || px > el.scrollLeft + el.clientWidth - margin;
     if (outY || outX) el.scrollTop = Math.max(0, py - el.clientHeight * 0.35);
     if (outX) el.scrollLeft = Math.max(0, px - el.clientWidth / 2);
+    keepView(); // before a scrollbar changes the width
     marker.show({ page: reveal.page, x: reveal.x, y: reveal.y }, host);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [reveal, containerWidth]);

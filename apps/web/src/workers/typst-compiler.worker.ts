@@ -20,7 +20,7 @@ let compiler: TypstCompiler | null = null;
 let mounted = false;
 /** The files-all URL whose files are in the compiler. */
 let loadedUrl = "";
-/** Those files, each with its version if the server gave one. */
+/** The files in the compiler, each with its version if the server gave one. */
 let loaded = new Map<string, string | undefined>();
 /** The compiler or the project's files could not be downloaded. */
 class LoadError extends Error {
@@ -303,8 +303,6 @@ async function doMount(
   const pre = forPdf ? null : filesPrefetch.take(url);
   let data: FilesAll | null;
   let refused = false;
-  /** The binary files a PDF needed that weren't loaded, or not as they are now. */
-  const fetched = new Map<string, Uint8Array>();
   if (pre) {
     data = await pre.data;
     if (data) perf?.span("tp:worker:files-fetch", pre.start, pre.end);
@@ -323,10 +321,12 @@ async function doMount(
       data = await fetchFilesAll(`${url}?binaries=listed`, get);
       try {
         for (const { path, content, version } of data?.files ?? []) {
-          if (content !== undefined || (loadedUrl === url && loaded.has(path) && loaded.get(path) === version)) continue;
+          if (content !== undefined || loaded.get(path) === version) continue;
           const res = await get(url.replace(/-all$/, "/") + encodeFilePath(path), { credentials: "include" });
           if (!res.ok) throw new Error(`${path}: HTTP ${res.status}`);
-          fetched.set(path, new Uint8Array(await res.arrayBuffer()));
+          // Kept if a later one fails: the next try goes on from here.
+          c.mapShadow("/" + path, readablePdf(new Uint8Array(await res.arrayBuffer())));
+          loaded.set(path, version);
         }
       } catch (e) {
         console.error("Failed to fetch a project file:", e);
@@ -361,10 +361,9 @@ async function doMount(
     if (!binary) {
       c.addSource("/" + path, content);
       jump.setSource(path, content);
-      continue;
+    } else if (content !== undefined) {
+      c.mapShadow("/" + path, readablePdf(await base64ToBytes(content)));
     }
-    const bytes = content === undefined ? fetched.get(path) : await base64ToBytes(content);
-    if (bytes) c.mapShadow("/" + path, readablePdf(bytes));
   }
   loaded = new Map([...files.values()].map((f) => [f.path, f.version]));
   loadedUrl = url;

@@ -748,7 +748,7 @@ export function EditorLayout({
   );
 
   // The PDF clears what clicks in the preview need; the compile after it brings that back and shows what is in the PDF.
-  // Only with `onOffline` may it be made from the files already loaded; a published PDF never is.
+  // Only with `onOffline` may it be made from old files; a published PDF never is.
   const currentPdf = useCallback(
     (onOffline?: () => void) =>
       makePdf(

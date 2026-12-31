@@ -161,10 +161,13 @@ it("asks only for the binary files that are new or changed", async () => {
   expect(await pdf()).toEqual(made);
   expect(fileRoute.mock.calls).toEqual([["b.png"], ["fig%20s/d.png"]]);
 
-  server = withBinaries({ "a.png": "2" });
-  fileRoute.mockImplementation(unreachable);
-  expect(await pdf(onOffline)).toEqual(made);
+  // One arrives and the next doesn't: a second try asks only for that one.
+  server = withBinaries({ "a.png": "2", "b.png": "3" });
+  fileRoute.mockReset().mockImplementationOnce(async () => new Response("a.png newer")).mockImplementation(unreachable);
+  expect(await pdf(onOffline)).toEqual({ ...made, "/a.png": "a.png newer" });
   expect(onOffline).toHaveBeenCalledTimes(1);
+  expect(await pdf()).toBe(LOAD_FAILED);
+  expect(fileRoute.mock.calls).toEqual([["a.png"], ["b.png"], ["b.png"]]);
 });
 
 it("gives the compiler a PDF 2.0 figure as 1.7", async () => {
