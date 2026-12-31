@@ -42,6 +42,7 @@ vi.mock("@/lib/download", () => ({
 vi.mock("@/hooks/useTypstCompiler", () => ({
   TYPST_VERSION: "0.14",
   makePdf: (...args: any[]) => child.makePdf(...args),
+  resetWorker: () => child.resetWorker(),
   useTypstCompiler: () => ({
     error: null,
     compiling: false,
@@ -50,8 +51,8 @@ vi.mock("@/hooks/useTypstCompiler", () => ({
     pages: [],
     doc: null,
     triggerCompile: () => child.compile(),
-    held: false,
-    compileNow: () => child.compile(),
+    held: child.held,
+    compileNow: () => child.compileNow(),
     jumpFromClick: async () => null,
     locateCursor: async () => [],
     textAt: () => null,
@@ -117,7 +118,7 @@ beforeEach(() => {
   window.alert = vi.fn();
   useProjectStore.setState(useProjectStore.getInitialState(), true);
   Object.assign(collab, { owns: false, saved: true, released: 0 });
-  Object.assign(child, { fonts: { families: [], problems: [] }, notices: [], notePresyncSave: vi.fn(), insertText: vi.fn(), downloadText: vi.fn(), downloadBlob: vi.fn(), makePdf: vi.fn(), compile: vi.fn() });
+  Object.assign(child, { fonts: { families: [], problems: [] }, notices: [], notePresyncSave: vi.fn(), insertText: vi.fn(), downloadText: vi.fn(), downloadBlob: vi.fn(), makePdf: vi.fn(), compile: vi.fn(), compileNow: vi.fn(), resetWorker: vi.fn(), held: false });
   vi.spyOn(api.projects, "get").mockResolvedValue({
     id: "p",
     name: "Doc",
@@ -184,6 +185,18 @@ describe("EditorLayout: Download PDF", () => {
     expect(notice("PDF export failed: offline")).toContain("border-danger");
     expect(child.compile).toHaveBeenCalledTimes(2);
     expect(child.downloadBlob).toHaveBeenCalledTimes(1);
+    expect(child.resetWorker).not.toHaveBeenCalled();
+  });
+
+  it("gets a new compiler after a failure while the preview waits for a click, which only a click ends", async () => {
+    child.held = true;
+    await open();
+    child.makePdf.mockRejectedValue(new Error("crashed"));
+    await act(async () => child.toolbar.onExportPdf());
+    expect(child.resetWorker).toHaveBeenCalledTimes(1);
+    expect(child.compileNow).not.toHaveBeenCalled();
+    child.toolbar.onCompile();
+    expect(child.compileNow).toHaveBeenCalledTimes(1);
   });
 
   it("says when it was made offline; a PDF for the link may not be", async () => {

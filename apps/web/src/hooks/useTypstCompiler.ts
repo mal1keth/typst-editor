@@ -177,7 +177,7 @@ function sendToWorker(msg: Record<string, unknown> & { type: string }, timeoutMs
   });
 }
 
-function resetWorker() {
+export function resetWorker() {
   dropWorker(new Error("Worker reset"));
   workerNextId = 0;
 }
@@ -253,14 +253,14 @@ export function useTypstCompiler(
   }, []);
 
   /** The last compile took the tab with it, so this one waits for a click: there has to be time to mend the document. */
-  const key = markKey({ projectId, shareToken, templateSlug });
-  const [held, setHeld] = useState(() => lostWhileCompiling(key));
+  const [held, setHeld] = useState(() => lostWhileCompiling(markKey({ projectId, shareToken, templateSlug })));
+  /** Until the first result after that: the server may not have the mended text yet. */
+  const mendedRef = useRef(held);
   /** A person's own request, unlike `triggerCompile`. */
   const compileNow = useCallback(() => {
-    if (held) clearCompileMark(key);
     setHeld(false);
     triggerCompile();
-  }, [held, key, triggerCompile]);
+  }, [triggerCompile]);
 
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const needsMountRef = useRef(true);
@@ -407,10 +407,12 @@ export function useTypstCompiler(
           mainFilePath: mainFileRef.current,
           shareToken,
           templateSlug,
+          ...(mendedRef.current && { mended: true, unsaved: unsavedTexts(projectId) }),
           ...(perf && { perf: true, seq }),
         });
 
         lastCompileMsRef.current = performance.now() - t0;
+        mendedRef.current = false;
         const { fonts: found } = result;
         if (found) setFonts((prev) => (JSON.stringify(prev) === JSON.stringify(found) ? prev : found));
 

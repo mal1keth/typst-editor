@@ -277,6 +277,19 @@ it("takes the text of a file left with unsaved changes, and the open file's own"
   expect(await pdf()).toEqual({ "/main.typ": "typed", "/b.typ": "left" });
 });
 
+it.each([[true, { "/main.typ": "typed", "/b.typ": "left" }], [undefined, { "/main.typ": "loaded", "/b.typ": "left" }]])(
+  "takes the open file's text for the first preview after a crash only (%s)",
+  async (mended, files) => {
+    server = online;
+    const worker = new Worker("");
+    let result: Uint8Array | undefined;
+    worker.onmessage = ({ data }) => (result = data.result ?? result);
+    worker.postMessage({ type: "compile", projectId: "p", needsMount: true, mainFilePath: "main.typ", activeFilePath: "main.typ", activeFileContent: "typed", unsaved: [["b.typ", "left"]], mended });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(JSON.parse(new TextDecoder().decode(result))).toEqual(files);
+  },
+);
+
 it("works with a server that doesn't say what it left out", async () => {
   server = async () => Response.json({ files: [{ path: "main.typ", content: "loaded", binary: false }] });
   expect(await pdf()).toEqual({ "/main.typ": "typed" });

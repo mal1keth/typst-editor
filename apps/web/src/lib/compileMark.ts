@@ -9,21 +9,20 @@ export function setCompileMark(key: string) {
   own = key;
   try {
     localStorage.setItem(PREFIX + key, "1");
-    window.addEventListener("pagehide", clearOwn);
+    window.addEventListener("pagehide", clearCompileMark);
   } catch {
     // Without storage everything goes on as if no tab ever crashed.
   }
 }
 
-export function clearCompileMark(key = own) {
-  own = null;
+export function clearCompileMark() {
   try {
-    if (key) localStorage.removeItem(PREFIX + key);
+    if (own) localStorage.removeItem(PREFIX + own);
   } catch {
     // As above.
   }
+  own = null;
 }
-const clearOwn = () => clearCompileMark();
 
 /** Whether an earlier page, not this one, was lost while it compiled `key`. */
 export function lostWhileCompiling(key: string): boolean {

@@ -13,7 +13,7 @@ vi.mock("@/lib/render-doc", () => ({
 
 /** What each worker does with a compile, in the order they are made; the last one is used for all that follow. */
 let workers: ("script fails" | "compiler fails" | "files fail" | "document fails" | "font fails" | "crashes" | "works")[];
-let made: { sent: string[]; mounts: boolean[]; terminated: boolean }[];
+let made: { sent: string[]; mounts: boolean[]; mended: (true | undefined)[]; terminated: boolean }[];
 let hook: ReturnType<typeof import("./useTypstCompiler").useTypstCompiler>;
 let root: Root;
 let files: FileEntry[];
@@ -27,16 +27,18 @@ class FakeWorker {
   sent: string[] = [];
   /** Whether each compile asked for the files. */
   mounts: boolean[] = [];
+  mended: (true | undefined)[] = [];
   terminated = false;
   plan = workers.length > 1 ? workers.shift()! : workers[0];
   constructor() {
     made.push(this);
     if (this.plan === "script fails") setTimeout(() => this.onerror?.("no script"), 5);
   }
-  postMessage({ id, type, needsMount }: { id: number; type: string; needsMount: boolean }) {
+  postMessage({ id, type, needsMount, mended }: { id: number; type: string; needsMount: boolean; mended?: true }) {
     this.sent.push(type);
     if (type !== "compile" || this.plan === "script fails") return;
     this.mounts.push(needsMount);
+    this.mended.push(mended);
     const reply = {
       "compiler fails": { type: "error", error: "Importing a module script failed.", notLoaded: "compiler" },
       "files fail": { type: "error", error: "Could not load", notLoaded: "files" },
@@ -203,6 +205,7 @@ it("compiles nothing by itself after a compile that ended the tab, until it is a
   await act(async () => hook.triggerCompile());
   await wait(5000);
   expect(compiles()).toBe(2);
+  expect(made.at(-1)!.mended).toEqual([true, undefined]);
 });
 
 it.each(["works", "document fails", "font fails", "crashes"] as const)("marks the document while it compiles, and no longer once it %s", async (plan) => {
