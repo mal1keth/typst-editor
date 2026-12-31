@@ -2901,3 +2901,5 @@ Decision:
    without them reads the same but is worse for screen readers; before, there was none at all. PDF/UA-1 and PDF/A-1a, -2a and -3a need tags, so
    there the error says that instead. They also need the whole document (D-560).
 6. The PDF behind a public link (D-501) stays the whole document without a standard.
+First visit: 1.1 kB more of 7.6 MB of scripts and compiler (compiler +1.5, its worker +0.6, page script -1.0), packed.
+Not checked: the files with a PDF/A or PDF/UA validator. That they conform rests on Typst's own checks.
