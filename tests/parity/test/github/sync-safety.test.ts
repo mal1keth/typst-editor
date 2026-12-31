@@ -1,4 +1,4 @@
-import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { join, relative } from 'node:path';
 import { beforeAll, describe, expect, it } from 'vitest';
 import { authCookie } from '../../src/auth.js';
@@ -338,6 +338,40 @@ describe('auto-pull keeps local work (D-411)', () => {
     expect(diskFiles(projectDir(server, P))).toEqual({ x: 'file\n' });
     expect(statSync(join(projectDir(server, P), 'x')).isFile()).toBe(true);
     expect(lastSync(P)).toBe(s2);
+  });
+});
+
+describe('switching the branch (D-521)', () => {
+  beforeAll(freshOwner);
+  it('S1: previews and pulls the other branch, for the owner only', async () => {
+    fake.addRepo('octo/s1');
+    const c1 = fake.commit('octo/s1', 'main', { 'a.typ': 'a\n', 'only-main.typ': 'm\n' });
+    const other = fake.commit('octo/s1', 'größe/v2', { 'a.typ': 'other\n' });
+    const P = linked(O, 'octo/s1', { 'a.typ': 'mine\n', 'only-main.typ': 'm\n' }, c1);
+    const url = `/api/github/projects/${P}/github`;
+    const seen = await request(server, 'GET', `${url}/pull/preview?branch=${encodeURIComponent('größe/v2')}`, { cookie: oCookie });
+    const { remoteSha, localToken, unpushed } = seen.json<{ remoteSha: string; localToken: string; unpushed: unknown }>();
+    expect(remoteSha).toBe(other);
+    expect(unpushed).toEqual([{ path: 'a.typ', action: 'update' }]);
+
+    const W = createUser(db, 'Writer' + ++seq);
+    db.prepare('UPDATE users SET github_access_token = ? WHERE id = ?').run(OWNER_TOKEN, W);
+    addCollaborator(db, P, W, 'write');
+    const body = { branch: 'größe/v2', expectRemoteSha: remoteSha, expectLocal: localToken };
+    expect((await pull(P, body, await authCookie(W))).status).toBe(403);
+    expect(diskFiles(projectDir(server, P))).toEqual({ 'a.typ': 'mine\n', 'only-main.typ': 'm\n' });
+
+    expect((await pull(P, body)).status).toBe(200);
+    expect(diskFiles(projectDir(server, P))).toEqual({ 'a.typ': 'other\n' });
+    const status = await request(server, 'GET', `${url}/status`, { cookie: oCookie });
+    expect(status.json()).toMatchObject({ branch: 'größe/v2', localSha: other, inSync: true });
+
+    // A panel that still shows main must not push to the other branch.
+    writeFileSync(join(projectDir(server, P), 'a.typ'), 'edited\n');
+    const refs = fake.refUpdates.length;
+    expect((await push(P, { commitMessage: 'm', branch: 'main' })).status).toBe(412);
+    expect(fake.refUpdates.length).toBe(refs);
+    expect((await push(P, { commitMessage: 'm', branch: 'größe/v2' })).status).toBe(200);
   });
 });
 

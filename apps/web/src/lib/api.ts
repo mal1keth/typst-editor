@@ -123,25 +123,35 @@ export const api = {
   github: {
     /** 100 a page, from 1; fewer on the last. */
     repos: (page: number) => request<GithubRepo[]>(`/github/repos?page=${page}`),
-    link: (projectId: string, repoFullName: string, branch?: string) =>
+    branches: (repoFullName: string, page: number) =>
+      request<string[]>(`/github/repos/${encodeFilePath(repoFullName)}/branches?page=${page}`),
+    link: (projectId: string, repoFullName: string, branch: string) =>
       send<Ok>("POST", githubPath(projectId, "link"), { repoFullName, branch }),
     unlink: (projectId: string) => send<Ok>("POST", githubPath(projectId, "unlink")),
-    pullPreview: (projectId: string) => request<GithubPullPreview>(githubPath(projectId, "pull/preview")),
-    pull: (projectId: string, expect?: { remoteSha?: string; local?: string }) =>
-      send<Ok & { commitSha: string; fileCount: number }>(
-        "POST",
-        githubPath(projectId, "pull"),
-        expect && (expect.remoteSha || expect.local !== undefined)
-          ? { expectRemoteSha: expect.remoteSha || undefined, expectLocal: expect.local }
-          : undefined,
+    /** `branch`: the one to switch to; without it, the project's own. */
+    pullPreview: (projectId: string, branch?: string) =>
+      request<GithubPullPreview>(
+        githubPath(projectId, "pull/preview") + (branch ? `?branch=${encodeURIComponent(branch)}` : ""),
       ),
-    push: (projectId: string, commitMessage: string, opts?: { newBranch: string; openPullRequest: boolean }) =>
-      send<GithubPushResult>("POST", githubPath(projectId, "push"), { commitMessage, ...opts }),
+    /** Pulls what `seen` showed; the server refuses when either side changed since. */
+    pull: (projectId: string, seen: GithubPullPreview, branch?: string) =>
+      send<Ok & { commitSha: string; fileCount: number }>("POST", githubPath(projectId, "pull"), {
+        expectRemoteSha: seen.remoteSha,
+        expectLocal: seen.localToken,
+        branch,
+      }),
+    /** `branch`: the project's, as shown; the server refuses when it is another by now. */
+    push: (
+      projectId: string,
+      branch: string,
+      commitMessage: string,
+      opts?: { newBranch: string; openPullRequest: boolean },
+    ) => send<GithubPushResult>("POST", githubPath(projectId, "push"), { branch, commitMessage, ...opts }),
     status: (projectId: string) => request<GithubStatus>(githubPath(projectId, "status")),
     autoPull: (projectId: string) => send<GithubAutoPullResult>("POST", githubPath(projectId, "auto-pull")),
-    checkRepo: (owner: string, repo: string) =>
+    checkRepo: (repoFullName: string, branch: string) =>
       request<{ hasTypFiles: boolean; typFiles: string[]; defaultBranch: string; totalFiles: number }>(
-        `/github/repos/${owner}/${repo}/check`,
+        `/github/repos/${encodeFilePath(repoFullName)}/check?branch=${encodeURIComponent(branch)}`,
       ),
     import: (repoFullName: string, branch?: string, projectName?: string) =>
       send<Ok & { projectId: string; projectName: string; fileCount: number; typFileCount: number; mainFile: string }>(
@@ -294,7 +304,7 @@ export interface GithubRepo {
 export interface GithubPullPreview {
   remoteSha: string;
   localSha: string | null;
-  localToken?: string;
+  localToken: string;
   unpushed: { path: string; action: "update" | "delete" }[];
 }
 
