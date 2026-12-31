@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use yrs::updates::decoder::Decode;
@@ -94,6 +94,8 @@ pub struct Journal {
     grown: u64,
     /// Somebody changed the document, not only the server.
     edited: bool,
+    /// How long appending has taken so far.
+    waited: Duration,
 }
 
 /// A document as its file has it.
@@ -118,6 +120,7 @@ impl Journal {
             file: None,
             grown: 0,
             edited: false,
+            waited: Duration::ZERO,
         })
     }
 
@@ -131,6 +134,11 @@ impl Journal {
 
     pub fn edited(&self) -> bool {
         self.edited
+    }
+
+    /// Only ever grows. It depends on the disk and on who else writes to it, so nobody is charged for it.
+    pub fn waited(&self) -> Duration {
+        self.waited
     }
 
     /// Fills the empty `doc` from the file, `disk` being the file's text now. None: there is no usable
@@ -211,17 +219,39 @@ impl Journal {
 
     fn append(&mut self, bytes: &[u8]) {
         let Some(file) = self.file.as_mut() else { return };
+        let started = Instant::now();
+        #[cfg(test)]
+        std::thread::sleep(tests_hook::slow_disk(&self.path));
         self.grown += bytes.len() as u64;
         if self.grown > MAX_BYTES {
             self.give_up("too many changes without a quiet save");
         } else if let Err(e) = file.write_all(bytes) {
             self.give_up(&e.to_string());
         }
+        self.waited += started.elapsed();
     }
 
     fn give_up(&mut self, why: &str) {
         tracing::warn!("Yjs: not keeping the live state {}: {why}", self.path.display());
         self.remove();
+    }
+}
+
+/// Test seam: how long every write to the live states under a folder takes.
+#[cfg(test)]
+pub(crate) mod tests_hook {
+    use super::{Duration, Path, PathBuf};
+    use std::sync::Mutex;
+
+    static SLOW: Mutex<Vec<(PathBuf, Duration)>> = Mutex::new(Vec::new());
+
+    pub fn slow_down(data_dir: &Path, by: Duration) {
+        SLOW.lock().unwrap_or_else(|e| e.into_inner()).push((data_dir.to_owned(), by));
+    }
+
+    pub(super) fn slow_disk(path: &Path) -> Duration {
+        let slow = SLOW.lock().unwrap_or_else(|e| e.into_inner());
+        slow.iter().find(|(dir, _)| path.starts_with(dir)).map_or(Duration::ZERO, |(_, by)| *by)
     }
 }
 
