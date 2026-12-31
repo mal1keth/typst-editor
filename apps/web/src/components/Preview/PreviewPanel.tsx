@@ -1,10 +1,10 @@
-import { useRef, useState, useCallback, useEffect, useMemo, memo, type RefObject } from "react";
+import { useRef, useState, useCallback, useEffect, useLayoutEffect, useMemo, memo, type RefObject } from "react";
 import { flushSync } from "react-dom";
 import type { PageInfo } from "@myriaddreamin/typst.ts/dist/esm/internal.types.mjs";
 import { perf } from "@/lib/perf";
 import type { RenderDoc } from "@/lib/render-doc";
 import { shouldAttach, staleToClear } from "@/lib/page-cache";
-import { clientToPagePoint, pagePointToContent, type PagePoint } from "./previewPoint";
+import { clientToPagePoint, heightOf, pagePointToContent, placeAt, type PagePoint } from "./previewPoint";
 import {
   BASE_PIXEL_PER_PT,
   SETTLE_MS,
@@ -35,6 +35,7 @@ import { centringInset, clampZoom, fitZoom, gestureZoom, pointToKeep, scrollToKe
 const STILL_LOADING = "The preview is still loading. Trying again…";
 
 interface PreviewPanelProps {
+  view: RefObject<PreviewView>;
   error: string | null;
   compiling: boolean;
   /** Something the preview needs could not be loaded; it is tried again by itself. */
@@ -121,7 +122,17 @@ interface SafariGestureEvent extends UIEvent {
   clientY: number;
 }
 
+/** What the preview shows, kept while it moves to a window of its own and back. */
+export interface PreviewView {
+  zoom: number;
+  /** The place at the top of the view, and how far to the right it is, as a part of the width. */
+  at?: { page: number; part: number; left: number };
+  /** The last jump shown. */
+  revealed?: number;
+}
+
 export const PreviewPanel = memo(function PreviewPanel({
+  view: shown,
   error,
   compiling,
   retrying,
@@ -134,13 +145,13 @@ export const PreviewPanel = memo(function PreviewPanel({
 }: PreviewPanelProps) {
   const sectionRef = useRef<HTMLElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
-  const [zoom, setZoom] = useState(1);
+  const [zoom, setZoom] = useState(() => shown.current.zoom);
   // Zoom, scroll and panel resizes unsettle the view; SETTLE_MS after the last
   // one it settles, and visible pages redraw at their scale. `settled.zoom` is
   // the zoom it last settled at.
   const settledRef = useRef(true);
   const settleTimerRef = useRef<ReturnType<typeof setTimeout>>(undefined);
-  const [settled, setSettled] = useState({ zoom: 1, tick: 0 });
+  const [settled, setSettled] = useState({ zoom, tick: 0 });
   const unsettle = useCallback(() => {
     settledRef.current = false;
     clearTimeout(settleTimerRef.current);
@@ -229,6 +240,25 @@ export const PreviewPanel = memo(function PreviewPanel({
     const last = pageLayout[pageLayout.length - 1];
     return last.top + last.height + PADDING;
   }, [pageLayout]);
+
+  const layoutRef = useRef(pageLayout);
+  layoutRef.current = pageLayout;
+  const keepView = useCallback(() => {
+    const el = scrollRef.current;
+    const z = zoomRef.current;
+    if (!el || !layoutRef.current.length || containerWidthRef.current <= 0) return;
+    const place = placeAt(layoutRef.current, el.scrollTop / z + PADDING);
+    Object.assign(shown.current, { zoom: z, at: { ...place, left: el.scrollLeft / (el.scrollWidth || 1) } });
+  }, [shown]);
+  useScrollListener(scrollRef, keepView);
+  // Another width moves every page: the view stays where it was in the document.
+  useLayoutEffect(() => {
+    const el = scrollRef.current;
+    const { at } = shown.current;
+    if (!el || !at || !layoutRef.current.length || containerWidth <= 0) return;
+    el.scrollTop = (heightOf(layoutRef.current, at) - PADDING) * zoomRef.current;
+    el.scrollLeft = at.left * el.scrollWidth;
+  }, [containerWidth, shown]);
 
   // Find active page from scroll position
   // pageLayout values are in unzoomed coordinates; scrollTop is in zoomed
@@ -722,9 +752,8 @@ export const PreviewPanel = memo(function PreviewPanel({
   }, [marker]);
 
   // Reveal: scroll the point into view if needed, then mark it.
-  const revealedSeqRef = useRef<number | null>(null);
   useEffect(() => {
-    if (!reveal || revealedSeqRef.current === reveal.seq) return;
+    if (!reveal || shown.current.revealed === reveal.seq) return;
     const el = scrollRef.current;
     const host = pageRefsMap.current.get(reveal.page);
     if (!el || !host || containerWidth <= 0) return;
@@ -733,7 +762,7 @@ export const PreviewPanel = memo(function PreviewPanel({
       pages, layout: pageLayout, padding: PADDING, containerWidth,
     });
     if (!pt) return;
-    revealedSeqRef.current = reveal.seq;
+    shown.current.revealed = reveal.seq;
     const z = zoomRef.current;
     const px = pt.left * z + centringInset(el.clientWidth, z);
     const py = pt.top * z;
@@ -742,6 +771,7 @@ export const PreviewPanel = memo(function PreviewPanel({
     const outX = px < el.scrollLeft + margin || px > el.scrollLeft + el.clientWidth - margin;
     if (outY || outX) el.scrollTop = Math.max(0, py - el.clientHeight * 0.35);
     if (outX) el.scrollLeft = Math.max(0, px - el.clientWidth / 2);
+    keepView(); // before a scrollbar changes the width
     marker.show({ page: reveal.page, x: reveal.x, y: reveal.y }, host);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [reveal, containerWidth]);
@@ -763,7 +793,7 @@ export const PreviewPanel = memo(function PreviewPanel({
   // Zoom. zoomRef always matches the zoom the DOM shows. zoomTo commits the new
   // zoom synchronously, then scrolls so the content under the anchor (px from
   // the scroll container's visible top-left; default its centre) stays put.
-  const zoomRef = useRef(1);
+  const zoomRef = useRef(zoom);
   // The content point the last zoom kept under its anchor (see pointToKeep: it is
   // reused while one pinch or run of clicks goes the same way, so clamped or
   // rounded scroll doesn't make the zoom drift).
@@ -790,8 +820,9 @@ export const PreviewPanel = memo(function PreviewPanel({
     el.scrollLeft = scrollToKeep(kept.pointX, kept.x, target);
     el.scrollTop = scrollToKeep(kept.pointY, kept.y, target);
     keptRef.current = { ...kept, left: el.scrollLeft - centringInset(el.clientWidth, target), top: el.scrollTop };
+    keepView();
     unsettle();
-  }, [unsettle]);
+  }, [unsettle, keepView]);
 
   // Wheel and pinch zooms are applied at most once per animation frame.
   const pendingZoomRef = useRef<{ zoom: number; x: number; y: number } | null>(null);

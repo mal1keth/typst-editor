@@ -2678,6 +2678,21 @@ panel shows no diff. What somebody types into a file of the folder in the moment
 delete is lost, as it was. A pull that merges (D-411) records as before; what it removes is in the repository.
 Why: both removed text for good, and one link was enough to empty a project's history.
 
+## D-513: Download PDF asks only for the figures it doesn't have
+Decision (amends D-506):
+1. `files-all` gives each binary file a `version` (inode, size and time of the last write). With `?binaries=listed` it leaves their contents out.
+   For a PDF the worker takes that list, keeps the binary files it has in the same version and gets the others from the file
+   route, one after the other, each with the 40 s that all of them had together. Texts still all come with the list, as they can be
+   newer on the server. The preview loads everything at once, as before.
+2. Files that are gone from the list are taken out of the compiler, for the preview too.
+3. A file left with edits the server hasn't saved, because the live connection is down, is compiled as it was left.
+4. A figure whose header says PDF 2.0 is given to the compiler as 1.7. Typst 0.14 refuses it by the header alone; what the figure
+   holds is copied either way. A version in the file's catalog (`/Version/2.0`) is left as it is and still stops the download.
+Limits: the compiler can't say which files a document uses before it has compiled, so the first load of a project still has all of them. A new
+figure that takes the line over 40 s stops publishing, and a download then has the older files, with the note. A download may take five minutes in
+all, and the preview waits meanwhile; figures that arrived are kept for the next try.
+Why: tens of megabytes of figures made every download on a slow line time out, though the page had them.
+
 ## D-520: Lists from GitHub come in pages, and a refused sign-in or a used-up limit says so
 Decision:
 1. `GET /api/github/repos` takes `?page=` and asks GitHub for 100 repositories a page, the most it gives. The web loads a page more when the list is

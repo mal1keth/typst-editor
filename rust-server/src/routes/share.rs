@@ -1,6 +1,6 @@
 //! Share links and anonymous `/api/shared` access (routes/share.ts).
 
-use axum::extract::{OriginalUri, Path, State};
+use axum::extract::{OriginalUri, Path, RawQuery, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
@@ -573,9 +573,10 @@ async fn shared_files_all(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(token): Path<String>,
+    query: RawQuery,
 ) -> Result<Json<Value>, AppError> {
     let link = open_link(&state, &headers, &token).await?;
-    Ok(Json(all_files_body(&state, &link.project_id).await?))
+    Ok(Json(all_files_body(&state, &link.project_id, query).await?))
 }
 
 async fn shared_file(
@@ -1060,6 +1061,35 @@ mod tests {
         assert!(v.get("joinRequired").is_none());
         assert_eq!(call(&state, None, "GET", "/api/shared/tok/project").await.status(), StatusCode::OK);
         assert_eq!(call(&state, None, "GET", "/api/shared/tok/files-all").await.status(), StatusCode::OK);
+    }
+
+    /// D-513: a list without the binary files' contents, whose versions say which of them are others now.
+    #[tokio::test]
+    async fn files_all_can_list_the_binary_files_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        seed(&state, 0, 0).await;
+        let write = |path: &str, text: &str| state.storage.write_file("p1", path, text.as_bytes()).unwrap();
+        write("a.png", "one");
+        write("b.typ", "text");
+        let entry = |uri: &'static str, path: &'static str| {
+            let state = state.clone();
+            async move {
+                let body = body_text(call(&state, None, "GET", uri).await).await;
+                let all: Value = serde_json::from_str(&body).unwrap();
+                all["files"].as_array().unwrap().iter().find(|f| f["path"] == path).unwrap().clone()
+            }
+        };
+        let (all, listed) = ("/api/shared/tok/files-all", "/api/shared/tok/files-all?binaries=listed");
+        let full = entry(all, "a.png").await;
+        assert_eq!(full["content"], "b25l");
+        let version = full["version"].as_str().unwrap();
+        assert_eq!(entry(listed, "a.png").await, json!({ "path": "a.png", "version": version, "binary": true }));
+        assert_eq!(entry(listed, "b.typ").await, json!({ "path": "b.typ", "content": "text", "binary": false }));
+        // As long as before, and another file moved here with its own time.
+        write("other.png", "two");
+        std::fs::rename(state.storage.file_path("p1", "other.png").unwrap(), state.storage.file_path("p1", "a.png").unwrap()).unwrap();
+        assert_ne!(entry(listed, "a.png").await["version"], version);
     }
 
     async fn counts(state: &AppState) -> (i64, i64) {
