@@ -1,8 +1,7 @@
 // Outside writes reach the live document (D-300, D-301). A PUT, a file creation and a GitHub pull
 // (manual or auto) flush the open documents of the path under the project guard, write the disk, then
 // reload those documents from it: every open tab receives an incremental update to the written text, and
-// no document writes its pre-write text back. The raw sockets here speak protocol v2; the web client
-// rows speak v3.
+// no document writes its pre-write text back.
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, beforeAll, describe, expect, it } from "vitest";
@@ -15,7 +14,6 @@ import { type TestServer } from "../../src/server.js";
 import { closeClients, edit, loadWebClient, openClient, shim, type Client } from "../../src/web-client.js";
 import { SLOW, startWorld, timerEnv } from "../../src/world.js";
 import { connect, docText, insertAndSend, serverText, syncDoc, until, type WsConn } from "../../src/ws.js";
-import { connectV3 } from "../../src/ws3.js";
 import { FakeGithub, gitBlobSha } from "../github/fake-github.js";
 
 const FILE_DELETED = { code: 1008, reason: "This file was deleted" };
@@ -146,7 +144,7 @@ describe("creating a file reaches a tab open on the missing path (D-301)", () =>
   });
 });
 
-describe("outside writes reach the web client (protocol v3)", () => {
+describe("outside writes reach the web client", () => {
   beforeAll(async () => {
     await loadWebClient();
   });
@@ -187,22 +185,19 @@ describe("outside writes reach the web client (protocol v3)", () => {
   ];
 
   for (const [n, { name, run }] of outsideWrites.entries()) {
-    it(`${name}: two web clients, a v2 tab and a bare v3 socket get the new text, and typing afterwards keeps tabs, server and disk equal`, async () => {
+    it(`${name}: two web clients and a bare socket get the new text, and typing afterwards keeps tabs, server and disk equal`, async () => {
       const [p, write] = await run(`octo/ow-web-${n}`, "a new text");
       const first = await openWeb(p);
       const second = await openWeb(p);
-      const v2 = await open(p);
-      const v3 = connectV3(server, p, "main.typ", { cookie });
-      await v3.next("sync");
+      const bare = await open(p);
       await write();
-      await v3.next("update"); // connectV3 fails the run when text comes as JSON
       for (const t of [first, second]) await until(() => textOf(t) === "a new text", "the tab shows the new text");
-      await until(() => catchUp(v2) === "a new text", "the v2 tab shows the new text");
+      await until(() => catchUp(bare) === "a new text", "the bare socket gets the new text");
       edit(first.collab, 0, 1, "Quite a");
       await allHold(p, [first, second], "Quite a new text");
       edit(second.collab, 16, 16, "!");
       await allHold(p, [first, second], "Quite a new text!");
-      await until(() => catchUp(v2) === "Quite a new text!", "the v2 tab follows");
+      await until(() => catchUp(bare) === "Quite a new text!", "the bare socket follows");
       expect(first.replaced).toEqual([]);
     });
 

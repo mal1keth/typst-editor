@@ -275,28 +275,15 @@ numbers were measured on. WS-13b applied it (`limits.rs`, `config.rs`, `budget.r
 | `max_bytes_moved` | 3,125,000,000 | **25,000,000,000** | C2 at 2 s: ≥ 2 × honest (2.35 × 10¹⁰), and ≤ 2 s ÷ 30.3 ps/B = 6.6 × 10¹⁰ |
 | `max_merge_moves` | 300,000,000 | **600,000,000** | C2 at 2 s: ≥ 2 × honest (5.5 × 10⁸), and ≤ 2 s ÷ 0.405 ns = 4.9 × 10⁹ |
 | `YJS_MEMORY_BUDGET_MB` default | 1024 | **1536** | C5: 2 documents at HARD plus 8 at V2_MAX need 1,524 MiB |
-| v2 budget charging | the whole frame after the parse | **reduce + estimate + apply** | C6: see below |
 
 Every other limit keeps WS-13's value (`max_covered` and `max_integration_steps` stay sized to 125 ms,
 so they hold with more margin at 2 s; `job_deadline` stays 2 s).
 
-**v2 budget charging (D-068.3).** In v2 every keystroke frame carries the whole document: on a V2_MAX
-document about 27 ms of JSON parse plus about 20 ms of scan (C6), which the copied session budget
-throttled after about 26 s of typing at 1× (about 2 s at 4×). Now the session and identity budgets
-are charged only what follows the scan: reduce, estimate, the mirror's and main's apply and the
-replies (`budget::FrameParts::session_ms`). A frame with **nothing new** after reduction (a repeated
-state) is charged its full time, parse and scan included, so re-sending one state is throttled like
-Phase C's costly stream (1013, then 1008 on the third strike). The process-wide budget (AB:42-43) is
-charged every frame's full time, and so is the identity's recorded spend that picks whom it sheds.
-Node v2 in production today has no budget at all.
-
-v3 frames (D-211) are incremental, so they are charged their own full time (parse, scan and the rest) to session
-and identity; `YJS_V2_CHARGE` governs v2 sockets only. A diff sync for a resuming v3 socket is charged inside the
+**Budget charging.** A frame is charged its own full time (parse, scan and the rest) to session, identity and process
+(`budget::FrameParts`), the process also what it waited. A diff sync for a resuming socket is charged inside the
 connect-sync charge and is capped at `DIFF_SYNC_MAX_BYTES` (32 KiB, D-226); above it the socket gets the shared full sync.
-
-One consequence the unit tests show: a single typist at 4× on a V2_MAX document spends about
-1,100 ms/s of whole frames, more than the process bucket's 700 ms/s refill. With nobody else spending,
-the process bucket sheds that identity after about 25 s. At 1× it is about 275 ms/s and fits.
+Protocol v2, gone since D-553, sent the whole document with every keystroke and was charged less (D-068.3); the numbers for v2 below
+are from that time.
 
 **The trade-off.** An attack frame can now burn up to 2 s of **apply-process** CPU before the kill
 (D-048: the server's main loop and other documents' actors are not blocked). The first kill costs the
@@ -311,14 +298,12 @@ top of them in tests.
 |---|---|---|---|
 | `YJS_APPLY_DEADLINE_MS` | 600 (D-082; 2000 under D-068.1) | all ASCII digits after trimming, in ms; feeds `Limits::apply_deadline` | the default, as every integer variable |
 | `YJS_MEMORY_BUDGET_MB` | 1536 | all ASCII digits after trimming | the default |
-| `DIFF_SYNC_MAX_BYTES` | 32 KiB (32768), a constant in `ws/wire.rs`, not an environment variable | the largest diff a v3 resume may be answered with; it fits the 48 KiB per-socket charge (D-211, D-226) | not tunable |
-| `YJS_V2_CHARGE` | `reduced` | `reduced` (D-068.3) or `full` (session and identity charged the whole frame: parse + scan + reduce + estimate + apply, Phase C's strict posture); trimmed, case-sensitive | the default, with a warning in the log |
+| `DIFF_SYNC_MAX_BYTES` | 32 KiB (32768), a constant in `ws/wire.rs`, not an environment variable | the largest diff a resume may be answered with; it fits the 48 KiB per-socket charge (D-211, D-226) | not tunable |
 | `YJS_PROCESS_BUDGET_CORES` | the machine's `available_parallelism` | an integer ≥ 1 after trimming (D-022); D-070 multiplies the process bucket by it: 2,000 ms capacity (D-093.3; 10,000 before PERF-1) and 700 ms/s refill per core, so 4 cores give 8,000 ms and 2,800 ms/s | the default, with a warning in the log |
 | `YJS_LARGE_FRAME_MS` | 25 (D-093.2) | an integer ≥ 1 after trimming (D-022, D-090), in ms of predicted apply at 1×; feeds `Limits::large_frame_ms` | the default, with a warning in the log |
 
 ### Follow-ups (D-068.4, not in wave B)
 
-- A cheaper v2 frame parse (27 ms per 7.8 MB of JSON today).
 - A yrs patch that batches block-list inserts (honest replace-all is list-term-bound), with D-047 as
   precedent.
 - Warming `KnownDeletes` at load (the first frame after a load re-sends every delete range).
@@ -327,11 +312,8 @@ top of them in tests.
 
 `limits.rs`'s defaults test asserts D-068's values, and a new test checks that the two env variables
 feed `Limits` with `YJS_TEST_LIMITS` on top. `config.rs` tests each variable's default, a valid value
-and bad values. `budget.rs` tests the three charging rules with the injected clock and measured parts,
-and that `full` charges the parse and scan. `tests/parity/test/ws/budget.test.ts` adds three
-Rust-only rows on a 1.2M-character document with the budgets shrunk to a tenth: an honest typist
-sending 40 whole-state keystrokes is never told to slow down, the same typist under
-`YJS_V2_CHARGE=full` is, and a client re-sending one state gets 1013, 1013, then 1008. No parity test
+and bad values. `budget.rs` tests the charging with the injected clock and measured parts,
+and `tests/parity/test/ws/budget.test.ts` that a client re-sending one state gets 1013, 1013, then 1008. No parity test
 relied on the 250 ms default deadline: the ones that need a short deadline already set it with
 `YJS_TEST_LIMITS` (`apply_deadline=…`).
 
@@ -649,7 +631,6 @@ Limits-backed ones are the `Limits` fields; `Config` holds the rest.
 | `YJS_APPLY_WORKERS` | 0 = auto, min(2, cores - 1) | processes | D-058.4 | Small apply-process slots. More run more frames in parallel and use more memory. 0 is valid (auto). |
 | `YJS_APPLY_DEADLINE_MS` | 600 | ms | D-082.1 | A frame's apply is killed past this. Lower tightens the attack bound; raise only if honest large documents are killed. 0 is valid as before L0. |
 | `YJS_LARGE_FRAME_MS` | 25 | ms of predicted apply | D-093.2 | A frame predicted over this is applied in the LARGE process. Lower sends more frames to LARGE. |
-| `YJS_V2_CHARGE` | `reduced` | `reduced` or `full` | D-068.3 | `full` charges session and identity budgets the whole frame (stricter). Anything else warns and keeps `reduced`. |
 | `YJS_RESTORE_WINDOW_MS` | 10000 | ms | D-055 | The window over which restores are counted (5 restores close the socket 1013). 0 is valid. |
 | `YJS_SYNC_BUFFER_BYTES` | 8388608 | bytes | D-055 | Queued bytes past which a socket is closed 1013. Raise for slow clients with large documents. 0 is valid. |
 | `YJS_SAVE_DEBOUNCE_MS` | 5000 | ms | D-055 | Delay between the last edit and the save to disk. |

@@ -1,4 +1,4 @@
-// Socket tests of the validation, ownership and cost protections, over v2 frames: refusals close 1008 (validation, ownership) or 1013
+// Socket tests of the validation, ownership and cost protections: refusals close 1008 (validation, ownership) or 1013
 // (cost: D-051), and the small limits come from the YJS_TEST_LIMITS hook (C8).
 // The server's document is installed over a socket by a "seeder" tab (the file starts empty), since the shapes of
 // crdt-bench/shapes.ts name the server's own client as 1,000,000.

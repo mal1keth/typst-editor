@@ -26,13 +26,12 @@ container won't see it. How the collaboration server protects itself is in
   reaches it can forge `X-Real-IP` (D-121.5).
 - **`YJS_PROCESS_BUDGET_CORES=2`** on the shared 4-core VPS (D-070): the machine runs other services, and a lower value
   sheds attackers sooner.
-- **`YJS_MEMORY_BUDGET_MB`**: the default 1536 holds two documents at the hard limit plus eight at the largest size a v2
-  tab can send. Real memory runs above the estimate, so leave room.
+- **`YJS_MEMORY_BUDGET_MB`**: the default 1536 holds two documents at the hard limit plus eight of 200,000 pieces of
+  text each. Real memory runs above the estimate, so leave room.
 - **`MALLOC_ARENA_MAX=2`** (D-123, the compose default). To check it: memory should fall back towards idle about 30 s
   after a few large documents are closed.
-- **The strict posture** (D-069), for use under attack: `YJS_APPLY_DEADLINE_MS=250` and `YJS_V2_CHARGE=full`. The largest
-  honest change is then killed on a machine about 7 times slower than an M1, and long typing sessions in very large
-  documents are throttled for v2 tabs.
+- **The strict posture** (D-069), for use under attack: `YJS_APPLY_DEADLINE_MS=250`. The largest
+  honest change is then killed on a machine about 7 times slower than an M1.
 - **`YJS_READER_IP_BURST`, `YJS_READER_IP_REFILL_PER_S`, `YJS_PARTIAL_IP_BYTES`**: raise them if a large group sits behind
   one address.
 

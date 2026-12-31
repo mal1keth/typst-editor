@@ -24,7 +24,7 @@ const SLACK_MS = 5_000;
 
 interface RawConn {
   ws: WebSocket;
-  /** Resolves with the first `sync` message (rejects if the socket closes first). */
+  /** Resolves with the sync (rejects if the socket closes first). */
   sync: Promise<unknown>;
   /** Resolves when the socket closes: its code and when. */
   closed: Promise<{ code: number; at: number }>;
@@ -32,17 +32,15 @@ interface RawConn {
 
 /** A /ws/yjs socket from `ip` (X-Real-IP, D-022) with a share link token. */
 function rawConnect(server: TestServer, projectId: string, token: string, ip: string): RawConn {
-  const url = `${server.wsBase}/ws/yjs/${projectId}/${FILE}?v=2&shareToken=${encodeURIComponent(token)}`;
+  const url = `${server.wsBase}/ws/yjs/${projectId}/${FILE}?v=3&shareToken=${encodeURIComponent(token)}`;
   const ws = new WebSocket(url, { headers: { "X-Real-IP": ip } });
   ws.on("error", () => {});
   const closed = new Promise<{ code: number; at: number }>((resolve) => {
     ws.on("close", (code) => resolve({ code, at: Date.now() }));
   });
   const sync = new Promise<unknown>((resolve, reject) => {
-    ws.on("message", (data) => {
-      const msg = JSON.parse(String(data)) as { type?: string };
-      if (msg.type === "sync") resolve(msg);
-    });
+    // The sync is the first binary message.
+    ws.on("message", (data, isBinary) => isBinary && resolve(data));
     ws.on("close", (code) => reject(new Error(`closed ${code} before sync`)));
   });
   sync.catch(() => {});

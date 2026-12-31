@@ -343,7 +343,7 @@ describe("the apply process", () => {
     const back = open(plain, p.projectId, p.owner);
     const sync = await back.next("sync", { ms: 10_000 });
     expect(sync.lineage).not.toBe(first.lineage);
-    back.sendRaw(JSON.stringify(restoreOf(sync, mine, 2)));
+    back.send(restoreOf(sync, mine, 2));
     const restored = await back.next("restored", { ms: 10_000 });
     expect(restored.type).toBe("restored");
     expect(await serverText(plain, p.projectId, "main.typ", { cookie: p.owner })).toBe(mine);

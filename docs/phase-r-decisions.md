@@ -2798,3 +2798,10 @@ Measured in Chromium with an empty cache, with a proxy that lets through 700 kB/
 The text to edit shows at the same time as before, and a later visit is no slower.
 Limits: offline, a document that starts to use a font this browser hasn't loaded keeps its old page until the connection is back: New Computer
 Modern as text, Noto Sans, math in bold text, and signs like ✓, which come from a math font.
+
+## D-553: Protocol v2 is gone
+Decision (ends D-211's support for it): `/ws/yjs` speaks v3 only; `YJS_V2_CHARGE` (D-068.3) goes with v2.
+1. The web client has spoken v3 since 18 December 2026. The server logged each v2 socket (`Yjs: a protocol v2 socket connected`), and v2 goes only
+   once production has shown none.
+2. A tab from before gets 1008 "This page is out of date. Reload it to keep editing.", before anything else is checked, as a v1 tab does.
+3. The image before this one speaks v3 too, so rolling back needs nothing.

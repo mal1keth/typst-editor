@@ -268,16 +268,6 @@ describe("C7: seq", () => {
     expect(await savedSeqFor(keep, projectId, "tab-max-0123456")).toBe(5);
   });
 
-  it("an update without a numeric seq is not acknowledged", async () => {
-    const { projectId } = await owned(keep);
-    const raw = open(keep, projectId, { session: "tab-noseq-01234" });
-    await raw.next("sync");
-    raw.sendRaw(updateFrame(noop()));
-    raw.sendRaw(JSON.stringify({ type: "update", data: Array.from(noop()), seq: "9" }));
-    await expect(raw.next("saved", { ms: 500 })).rejects.toThrow("timeout");
-    raw.terminate();
-  });
-
   it("an edit's seq is acknowledged by the save, not at once", async () => {
     const { projectId } = await owned(timer);
     const raw = open(timer, projectId, { session: "tab-edit-012345" });
