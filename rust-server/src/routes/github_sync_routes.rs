@@ -907,6 +907,7 @@ pub(super) mod tests {
         ] {
             state.storage.write_file("p1", path, bytes).unwrap();
         }
+        state.db.execute("UPDATE projects SET github_last_sync_sha = ?1", [sync.clone()]).await.unwrap();
         let link = || link("main", Some(&sync));
         let preview = run_push_preview(state.clone(), "p1".into(), link(), "tok".into()).await.unwrap();
         let files = preview["files"].as_array().unwrap();
