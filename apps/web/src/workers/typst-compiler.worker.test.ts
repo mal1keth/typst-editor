@@ -14,8 +14,12 @@ vi.mock("@myriaddreamin/typst.ts", async (original) => ({
       setFonts: (fonts: { families: string[] }) => void (projectFonts = fonts.families.slice(0, -21)),
       unmapShadow: (path: string) => void delete files[path],
       compile: async () => made(),
-      compiler: { snapshot: () => ({ page_count: () => 1, get_pdf: (...args: unknown[]) => (pdfAskedWith(...args), made()) }) },
+      compiler: { snapshot: () => ({ page_count: () => 1, get_pdf: (...args: unknown[]) => (pdfAskedWith(...args), made()), free }) },
     };
+    // As in the real one, a crash leaves the object in use.
+    function free() {
+      if ("/crashes.typ" in files) throw new Error("attempted to take ownership of Rust value while it was borrowed");
+    }
     function made() {
         if ("/crashes.typ" in files) for (const font of usedFonts) font();
         if ("/crashes.typ" in files) throw new WebAssembly.RuntimeError("Unreachable code should not be executed");

@@ -45,6 +45,18 @@ const pdf = (text: string, options?: PdfOptions) => new TextDecoder("latin1").de
 const refusal = (text: string, options: PdfOptions) => made(text, options).diagnostics?.[0]?.message;
 const pages = (text: string) => Number(/\/Count (\d+)/.exec(text)?.[1]);
 
+it("frees the compiled document, whether there is a PDF or not", () => {
+  const { compiler: raw } = c as unknown as { compiler: { snapshot(...args: unknown[]): { free(): void } } };
+  const snapshot = vi.spyOn(raw, "snapshot");
+  for (const [text, options] of [[THREE_PAGES], [THREE_PAGES, { pages: "9" }], ["#nothing"], [UNTAGGABLE]] as [string, PdfOptions?][]) {
+    made(text, options);
+    // A freed object can't be used.
+    expect(() => snapshot.mock.results.at(-1)!.value.page_count()).toThrow();
+  }
+  expect(snapshot).toHaveBeenCalledTimes(4);
+  snapshot.mockRestore();
+});
+
 it("takes the pages asked for, all of them with tags", () => {
   const some = pdf(THREE_PAGES, { pages: "1, 3-" });
   expect(pages(some)).toBe(2);

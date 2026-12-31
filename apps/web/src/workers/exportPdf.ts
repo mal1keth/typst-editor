@@ -16,11 +16,10 @@ interface Made {
 }
 
 /** The part of the wasm TypstCompiler that our patch adds for PDFs (D-560). */
-interface RawPdf {
-  snapshot(root: string, mainFilePath: string): {
-    page_count(): number;
-    get_pdf(pages: Uint32Array, standard: string | undefined, tagged: boolean): Made;
-  };
+interface World {
+  page_count(): number;
+  get_pdf(pages: Uint32Array, standard: string | undefined, tagged: boolean): Made;
+  free(): void;
 }
 
 const refused = (message: string): Made => ({ diagnostics: [{ path: "", range: "", severity: "error", message }] });
@@ -28,8 +27,16 @@ const refused = (message: string): Made => ({ diagnostics: [{ path: "", range: "
 /** PDF/UA and the "a" levels of PDF/A. */
 const NEEDS_TAGS = /^(ua-|a-\da)/;
 
-export function exportPdf(c: TypstCompiler, mainFilePath: string, { pages = "", standard }: PdfOptions = {}): Made {
-  const world = (c as unknown as { compiler: RawPdf }).compiler.snapshot("/", mainFilePath);
+export function exportPdf(c: TypstCompiler, mainFilePath: string, options?: PdfOptions): Made {
+  const { compiler } = c as unknown as { compiler: { snapshot(root: string, mainFilePath: string): World } };
+  const world = compiler.snapshot("/", mainFilePath);
+  const made = exportWorld(world, options);
+  // Not in a `finally`: after a crash of the compiler this throws too, and would hide what happened.
+  world.free();
+  return made;
+}
+
+function exportWorld(world: World, { pages = "", standard }: PdfOptions = {}): Made {
   const count = world.page_count();
   const chosen = count ? parsePages(pages, count) : [];
   if (!chosen) return refused(pagesHelp(count));
