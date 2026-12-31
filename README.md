@@ -42,6 +42,7 @@ Sign in with GitHub, import a branch of a repository as a project, or link a pro
 - A manual pull downloads into a staging area first. It replaces your files only after the whole download succeeds and you've confirmed the exact list of unpushed files it would overwrite.
 - Auto-pull merges against the last sync and applies nothing if anything diverged.
 - Switching to another branch is a pull like any other: files that aren't on GitHub are listed before they are replaced.
+- A push lists the new, changed and deleted files first, each with its difference.
 - If the branch moved on GitHub since your last sync, the push goes to a new branch and the editor can open a pull request for you.
 
 ### And the rest

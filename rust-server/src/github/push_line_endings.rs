@@ -40,6 +40,13 @@ fn latin1_encode(s: &str) -> Vec<u8> {
     s.chars().map(|c| c as u32 as u8).collect()
 }
 
+/// Whether the blob `remote_sha` is `local`, a text with LF only, with every line ending in CRLF.
+pub fn is_crlf_of(local: &[u8], remote_sha: &str) -> bool {
+    !local.contains(&b'\r')
+        && local.contains(&b'\n')
+        && git_blob_sha(&latin1_encode(&apply_eol(&latin1_decode(local), Eol::Crlf))) == remote_sha
+}
+
 /// push-line-endings.ts `matchRemoteLineEndings` (D-905). For each file in `files` that is in
 /// `remote_blobs` (path -> remote blob sha), for which `is_text(path)` is true, and whose content
 /// has no 0x0D byte and at least one 0x0A byte: fetch the remote blob. If detect_eol of the remote

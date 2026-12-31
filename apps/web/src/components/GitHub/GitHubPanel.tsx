@@ -2,6 +2,7 @@ import { useState, useEffect } from "react";
 import {
   api,
   type GithubPullPreview,
+  type GithubPushPreview,
   type GithubPushResult,
   type GithubRepo,
   type GithubStatus,
@@ -11,6 +12,7 @@ import { Notice } from "@/components/ui/Notice";
 import { BranchField } from "./BranchField";
 import { repoName, repoNote } from "./ImportGitHubDialog";
 import { PagedList } from "./PagedList";
+import { PushDialog } from "./PushDialog";
 
 interface Props {
   projectId: string;
@@ -42,6 +44,8 @@ export function GitHubPanel({ projectId, onClose, onPullComplete, onBeforePush }
   /** The pull that waits for a yes; `branch` when it switches to that one. */
   const [pullConfirm, setPullConfirm] = useState<{ preview: GithubPullPreview; branch?: string } | null>(null);
   const [branchForm, setBranchForm] = useState<{ name: string; openPr: boolean; warning?: string } | null>(null);
+  /** What the open push dialog shows; `files` is empty when there is nothing to push. */
+  const [pushPreview, setPushPreview] = useState<GithubPushPreview | null>(null);
   const [pushResult, setPushResult] = useState<GithubPushResult | null>(null);
   const syncing = pulling || pushing;
 
@@ -69,6 +73,7 @@ export function GitHubPanel({ projectId, onClose, onPullComplete, onBeforePush }
     } catch (e) {
       // It may have been switched in another tab, or the answer got lost.
       await loadStatus();
+      if (httpStatus(e) === 412) setPushPreview(null);
       setError((e as Error).message);
     } finally {
       setBusy(false);
@@ -105,6 +110,7 @@ export function GitHubPanel({ projectId, onClose, onPullComplete, onBeforePush }
       setPullConfirm(null);
       setBranchForm(null);
       setPushResult(null);
+      setPushPreview(null);
       // Save pending editor text first so the preview lists it
       await onBeforePush?.();
       const preview = await api.github.pullPreview(projectId, branch);
@@ -120,19 +126,27 @@ export function GitHubPanel({ projectId, onClose, onPullComplete, onBeforePush }
     return result;
   }
 
-  async function handlePush() {
-    if (!commitMsg.trim()) return;
-    await sync(setPushing, async () => {
+  const reviewPush = () =>
+    sync(setPushing, async () => {
       setPushResult(null);
+      setBranchForm(null);
+      setPushPreview(null);
+      await onBeforePush?.();
+      setPushPreview(await api.github.pushPreview(projectId));
+    });
+
+  const handlePush = () =>
+    sync(setPushing, async () => {
       try {
         await push();
+        setPushPreview(null);
         await loadStatus();
       } catch (e) {
         if (httpStatus(e) !== 409) throw e;
+        setPushPreview(null);
         setBranchForm({ name: defaultBranchName(), openPr: true, warning: (e as Error).message || undefined });
       }
     });
-  }
 
   async function handleBranchPush() {
     if (!branchForm || !commitMsg.trim()) return;
@@ -205,6 +219,19 @@ export function GitHubPanel({ projectId, onClose, onPullComplete, onBeforePush }
               </Button>
             </div>
           </div>
+        )}
+
+        {!!pushPreview?.files.length && (
+          <PushDialog
+            preview={pushPreview}
+            branch={status!.branch!}
+            message={commitMsg}
+            onMessage={setCommitMsg}
+            error={error}
+            pushing={pushing}
+            onPush={handlePush}
+            onClose={() => setPushPreview(null)}
+          />
         )}
 
         {pushResult && (
@@ -319,30 +346,23 @@ export function GitHubPanel({ projectId, onClose, onPullComplete, onBeforePush }
                     {pulling ? "Pulling…" : "Pull"}
                   </Button>
 
-                  <div className="space-y-2">
-                    <input
-                      type="text"
-                      value={commitMsg}
-                      onChange={(e) => setCommitMsg(e.target.value)}
-                      placeholder="Commit message…"
-                      className="w-full rounded border border-control bg-raised px-2 py-1.5 text-sm text-ink placeholder:text-subtle focus:border-ink"
-                      onKeyDown={(e) => e.key === "Enter" && handlePush()}
-                    />
-                    <Button
-                      variant="primary"
-                      onClick={handlePush}
-                      disabled={syncing || !commitMsg.trim()}
-                      className="w-full"
-                    >
-                      {pushing ? "Pushing…" : "Push"}
-                    </Button>
-                  </div>
+                  <Button variant="primary" onClick={reviewPush} loading={pushing} disabled={pulling} className="w-full">
+                    Push…
+                  </Button>
+                  {pushPreview?.files.length === 0 && (
+                    <Notice>
+                      {pushPreview.skipped.length > 0
+                        ? `Nothing to push. Too large for GitHub: ${pushPreview.skipped.join(", ")}`
+                        : "Nothing to push: every file is as it was at the last sync."}
+                    </Notice>
+                  )}
                 </div>
               </>
             )}
 
             <button
               onClick={handleUnlink}
+              disabled={syncing}
               className="w-full text-xs text-muted hover:text-danger"
             >
               Unlink from GitHub
