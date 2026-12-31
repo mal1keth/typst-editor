@@ -24,6 +24,10 @@ fn repo_path(owner: &str, repo: &str) -> String {
     format!("/repos/{}/{}", enc(owner), enc(repo))
 }
 
+/// D-524: said instead of using a file list that GitHub cut short.
+const CUT_LIST: &str =
+    "GitHub lists only part of this repository, because it has too many files. It can't be imported or synced.";
+
 #[derive(Debug, Clone)]
 pub struct GithubError {
     pub status: Option<u16>,
@@ -44,6 +48,7 @@ impl GithubError {
             Some(403 | 429) if self.message.contains("rate limit") => {
                 Some("GitHub's limit on requests is used up for now. Try again later.")
             }
+            None if self.message == CUT_LIST => Some(CUT_LIST),
             _ => None,
         }
     }
@@ -213,8 +218,15 @@ impl GithubClient {
         ref_sha(&self.get_ref(owner, repo, &format!("heads/{branch}")).await?)
     }
 
+    /// Every file and folder of a commit. A list that GitHub cut short is an error: a file that is missing from it
+    /// would count as deleted.
     pub async fn get_tree(&self, owner: &str, repo: &str, sha: &str, recursive: &str) -> Result<Value, GithubError> {
-        self.get(format!("{}/git/trees/{}?recursive={}", repo_path(owner, repo), enc(sha), enc(recursive))).await
+        let path = format!("{}/git/trees/{}?recursive={}", repo_path(owner, repo), enc(sha), enc(recursive));
+        let tree = self.get(path).await?;
+        match tree.get("truncated") {
+            Some(Value::Bool(true)) => Err(GithubError::local(CUT_LIST)),
+            _ => Ok(tree),
+        }
     }
 
     pub async fn get_blob(&self, owner: &str, repo: &str, sha: &str) -> Result<Value, GithubError> {

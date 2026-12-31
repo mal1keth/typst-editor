@@ -42,7 +42,7 @@ pub(super) async fn start(state: AppState, user_id: String, token: String, body:
     let branch = text_or(&body, "branch", default_branch)?;
     let sha = gh.branch_head(&r.owner, repo, &branch).await?;
     let tree = gh.get_tree(&r.owner, repo, &sha, "true").await?;
-    let (blobs, dirs) = tree_items(&tree)?;
+    let (blobs, dirs) = tree_items(&tree);
     let typ: Vec<&String> = blobs.iter().map(|(p, _)| p).filter(|p| p.ends_with(".typ")).collect();
     let main_file = typ.iter().find(|p| **p == "main.typ").or(typ.first()).map_or("main.typ", |p| p.as_str());
     let import = Import {

@@ -31,6 +31,8 @@ struct Inner {
     /// tree sha and commit sha -> full recursive entry list
     trees: HashMap<String, Vec<Value>>,
     branches: HashMap<String, String>,
+    /// tree and commit shas whose list is cut before its last entry
+    cut: Vec<String>,
     failures: Vec<(String, String, u16, String)>,
     delays: Vec<(String, String, u64)>,
     log: Vec<String>,
@@ -112,6 +114,12 @@ impl FakeGithub {
         g.commits.insert(commit.clone(), (tree, parents));
         g.branches.insert(branch.to_string(), commit.clone());
         commit
+    }
+
+    /// From now on the list of this commit's files lacks the last one and says so.
+    pub fn cut(&self, commit: &str) {
+        let tree = self.tree_of(commit);
+        self.lock().cut.extend([commit.to_string(), tree]);
     }
 
     pub fn tree_of(&self, commit: &str) -> String {
@@ -224,13 +232,15 @@ fn answer(st: Shared, method: Method, uri: Uri, body: Bytes) -> Response {
         }
         if let Some(sha) = rest.strip_prefix("git/trees/") {
             let Some(entries) = g.trees.get(&decode(sha)) else { return not_found() };
+            let cut = g.cut.contains(&decode(sha));
             let recursive = query.as_deref().is_some_and(|q| q.split('&').any(|p| p.split('=').next() == Some("recursive")));
             let list: Vec<Value> = entries
                 .iter()
                 .filter(|e| recursive || !e["path"].as_str().unwrap_or("").contains('/'))
+                .take(entries.len() - usize::from(cut))
                 .cloned()
                 .collect();
-            return reply(200, json!({"sha": decode(sha), "tree": list, "truncated": false}));
+            return reply(200, json!({"sha": decode(sha), "tree": list, "truncated": cut}));
         }
         if let Some(sha) = rest.strip_prefix("git/blobs/") {
             let sha = decode(sha);

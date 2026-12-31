@@ -959,6 +959,41 @@ pub(super) mod tests {
         assert_eq!(fake.log().iter().filter(|l| l.contains("/git/blobs/")).count(), COMPARED_FILES);
     }
 
+    /// D-524: b.typ is missing from the cut list, not from the repository.
+    #[tokio::test]
+    async fn nothing_works_with_a_cut_file_list() {
+        let fake = crate::github::fake::FakeGithub::start().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let state = push_state(&fake, tmp.path()).await;
+        let old = fake.commit("main", &[("a.typ", b"a"), ("b.typ", b"b")]);
+        fake.commit("main", &[("a.typ", b"a2"), ("b.typ", b"b")]);
+        for (path, text) in [("a.typ", b"a"), ("b.typ", b"b")] {
+            state.storage.write_file("p1", path, text).unwrap();
+        }
+        state.db.execute("UPDATE projects SET github_last_sync_sha = ?1", [old.clone()]).await.unwrap();
+        let link = || link("main", Some(&old));
+        let pull_preview = || run_pull_preview(state.clone(), "p1".into(), link(), None, "tok".into());
+        // Only the older of the two lists is cut.
+        fake.cut(&old);
+        let mut answers = vec![auto_pull(&state, link()).await, pull_preview().await];
+        fake.cut(&fake.commit("main", &[("a.typ", b"a3"), ("b.typ", b"b")]));
+        answers.push(auto_pull(&state, link()).await);
+        answers.push(switch(&state, link(), None).await);
+        answers.push(pull_preview().await);
+        answers.push(run_push_preview(state.clone(), "p1".into(), link(), "tok".into()).await);
+        answers.push(run_push(state.clone(), "u1".into(), "p1".into(), link(), req(Some("b"), false)).await);
+        for (i, answer) in answers.iter().enumerate() {
+            let said = match answer {
+                Ok(v) => v.to_string(),
+                Err(e) => app_msg(e),
+            };
+            assert!(said.contains("GitHub lists only part of this repository"), "{i}: {said}");
+        }
+        assert!(fake.log().iter().all(|l| l.starts_with("GET ")), "nothing was sent");
+        assert_eq!(state.storage.read_text("p1", "a.typ").unwrap().as_deref(), Some("a"));
+        assert_eq!(state.storage.read_text("p1", "b.typ").unwrap().as_deref(), Some("b"));
+    }
+
     async fn preview_token(state: &AppState, last_sync: Option<String>) -> String {
         let link = link("main", last_sync.as_deref());
         let v = run_pull_preview(state.clone(), "p1".into(), link, None, "tok".into()).await.unwrap();
