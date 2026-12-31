@@ -337,7 +337,7 @@ pub fn file_changes(st: &Storage, id: &str, files: Vec<(String, Option<PathBuf>)
             (false, Some(_)) => DiffType::Modify,
             (false, None) => DiffType::Delete,
         };
-        let text = |file: PathBuf| String::from_utf8(Some(file).filter(|_| size <= left).and_then(|f| std::fs::read(f).ok())?).ok();
+        let text = |file: PathBuf| if size <= left { String::from_utf8(std::fs::read(file).ok()?).ok() } else { None };
         let old_content = st.file_path(id, &path).ok().filter(|_| !is_new).and_then(text);
         let new_content = new.and_then(text);
         let read = [&old_content, &new_content].into_iter().flatten().map(|t| t.len() as u64).sum::<u64>();
