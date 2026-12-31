@@ -237,24 +237,6 @@ impl Journal {
     }
 }
 
-/// Test seam: how long every write to the live states under a folder takes.
-#[cfg(test)]
-pub(crate) mod tests_hook {
-    use super::{Duration, Path, PathBuf};
-    use std::sync::Mutex;
-
-    static SLOW: Mutex<Vec<(PathBuf, Duration)>> = Mutex::new(Vec::new());
-
-    pub fn slow_down(data_dir: &Path, by: Duration) {
-        SLOW.lock().unwrap_or_else(|e| e.into_inner()).push((data_dir.to_owned(), by));
-    }
-
-    pub(super) fn slow_disk(path: &Path) -> Duration {
-        let slow = SLOW.lock().unwrap_or_else(|e| e.into_inner());
-        slow.iter().find(|(dir, _)| path.starts_with(dir)).map_or(Duration::ZERO, |(_, by)| *by)
-    }
-}
-
 /// Clears what an older tree left in the way of `path` (a file where a folder is needed, or the
 /// reverse) and makes its folder.
 fn make_way(root: &Path, path: &Path) -> std::io::Result<()> {
@@ -451,5 +433,23 @@ fn walk(dir: &Path, file: &mut dyn FnMut(&Path)) {
         } else {
             file(&path);
         }
+    }
+}
+
+/// Test seam: how long every write to the live states under a folder takes.
+#[cfg(test)]
+pub(crate) mod tests_hook {
+    use super::{Duration, Path, PathBuf};
+    use std::sync::Mutex;
+
+    static SLOW: Mutex<Vec<(PathBuf, Duration)>> = Mutex::new(Vec::new());
+
+    pub fn slow_down(data_dir: &Path, by: Duration) {
+        SLOW.lock().unwrap_or_else(|e| e.into_inner()).push((data_dir.to_owned(), by));
+    }
+
+    pub(super) fn slow_disk(path: &Path) -> Duration {
+        let slow = SLOW.lock().unwrap_or_else(|e| e.into_inner());
+        slow.iter().find(|(dir, _)| path.starts_with(dir)).map_or(Duration::ZERO, |(_, by)| *by)
     }
 }

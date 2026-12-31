@@ -430,9 +430,7 @@ async fn a_slow_disk_is_charged_to_nobody() {
         let w = world();
         let tx = spawn_doc(&w, gen, 60_000, 60_000, "");
         let mut sock = attach_wire(&tx, 1, Some("u"), Permission::Write, wire, None).await;
-        // Always the v2 sync: the text is the same.
-        let sync = attach(&tx, 2, Some("v"), Permission::Write).await.next_of("sync").await.unwrap();
-        let (d, t) = client(&sync, 41);
+        let (d, t) = client(&sock.next_of("sync").await.unwrap(), 41);
         journal::tests_hook::slow_down(w.st.storage.data_dir(), SLOW);
         let started = Instant::now();
         for seq in 1..=FRAMES {
@@ -455,7 +453,9 @@ async fn a_slow_disk_is_charged_to_nobody() {
         // The cheapest: any one of them may have waited for a processor.
         let least = charged.iter().copied().fold(f64::MAX, f64::min);
         assert!(least < SLOW.as_millis() as f64, "{wire:?}, restore {restore}: charged {charged:?} ms");
-        assert!(sock.quiet(1).await.is_some(), "it was answered");
+        for seq in 1..=FRAMES {
+            assert_eq!(sock.next_of("applied").await.unwrap()["seq"], seq);
+        }
         shutdown(&tx).await;
     }
 }
