@@ -301,6 +301,6 @@ describe('GET /api/github/projects/:id/github/push/preview', () => {
     const unlinked = createProject(server, db, O, {}, { name: 'Unlinked' });
     expect((await ask(unlinked)).json()).toEqual({ error: 'Project not linked to GitHub' });
     const failed = linked('Look 3', 'octo/nowhere', {}, 'c');
-    expect((await ask(failed)).json()).toEqual({ error: 'Could not list the changes: Not Found - https://docs.github.com/rest' });
+    expect((await ask(failed)).json()).toEqual({ error: 'Could not list the changes: the last synced commit is gone from GitHub. Pull first.' });
   });
 });
