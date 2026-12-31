@@ -2,19 +2,21 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::future::Future;
+use std::sync::Arc;
 
 use axum::http::StatusCode;
 use rusqlite::params;
 use serde_json::{json, Value};
 use sha2::Sha256;
 use sha1::{Digest, Sha1};
+use tokio::sync::OwnedMutexGuard;
 
 use super::push_line_endings::is_text_path;
 use super::staging::{apply_files, apply_full, download, parent_paths, Staging};
 use super::{str_of, tree_blobs, tree_entries, Blob, GithubClient};
 use crate::db::models::FileEntry;
 use crate::error::AppError;
-use crate::history::{DiffType, FileChange};
+use crate::history::{file_changes, not_kept, record_edit, DiffType, EditSource, FileChange, RecordEdit};
 use crate::new_project::{insert_file_rows, FileRow};
 use crate::state::AppState;
 use crate::storage::{blocking, Storage};
@@ -56,6 +58,23 @@ pub async fn on_disk<T: Send + 'static>(
     blocking(move || f(&storage, &project_id)).await
 }
 
+/// The history entry of a pull, if it changed any text; best effort.
+pub async fn record_pull(state: &AppState, project_id: &str, user_id: &str, files: Vec<FileChange>, summary: Option<String>) {
+    let edit = RecordEdit {
+        project_id: project_id.to_string(),
+        user_id: Some(user_id.to_string()),
+        source: EditSource::GithubPull,
+        files,
+        summary,
+        new_group: false,
+    };
+    if let Err(e) = record_edit(&state.db, edit, None).await {
+        tracing::warn!("Could not record the pull of {project_id} in its history: {e}");
+    }
+}
+
+/// Makes the project what the commit holds. What that replaces or removes goes into the history first (D-511.1), by
+/// the user and with the verb of `record`, which has the project's guard too; None for a new project.
 pub async fn full_import(
     state: &AppState,
     gh: &GithubClient,
@@ -63,22 +82,13 @@ pub async fn full_import(
     repo: &str,
     commit_sha: &str,
     project_id: &str,
-    save_open: impl Future<Output = ()>,
-) -> Result<(usize, Vec<FileChange>), AppError> {
+    record: Option<(&Arc<OwnedMutexGuard<()>>, &str, &str)>,
+) -> Result<usize, AppError> {
     let tree = gh.get_tree(owner, repo, commit_sha, "true").await?;
     let (blobs, dirs) = tree_items(&tree)?;
     let before = on_disk(state, project_id, local_shas).await?;
     let staging = Staging::new(&state.storage)?;
     let sizes = download(gh, owner, repo, &blobs, &staging).await?;
-    save_open.await;
-    if on_disk(state, project_id, local_shas).await? != before {
-        let msg = "Your files changed while the ones from GitHub were downloaded. Nothing was replaced.";
-        return Err(AppError::json_body(StatusCode::CONFLICT, json!({ "error": msg, "remoteSha": commit_sha })));
-    }
-    // Until the caller records the new sync, the files may be half of one commit and half of another. If it ends
-    // here, the project counts as never pulled, so that no push or auto-pull takes them for the last sync's.
-    let unsynced = "UPDATE projects SET github_last_sync_sha = NULL WHERE id = ?1";
-    state.db.execute(unsynced, [project_id.to_string()]).await?;
     let file_count = blobs.len();
     let rows: Vec<FileRow> = blobs
         .iter()
@@ -86,7 +96,16 @@ pub async fn full_import(
         .chain(dirs.iter().map(|d| (d.clone(), true, Some(0))))
         .collect();
 
-    let changes = on_disk(state, project_id, move |st, pid| {
+    let recorded = record.is_some();
+    if let Some((guard, ..)) = record {
+        // What was typed during the download.
+        state.collab.flush_locked(guard, project_id, None).await;
+    }
+    if on_disk(state, project_id, local_shas).await? != before {
+        let msg = "Your files changed while the ones from GitHub were downloaded. Nothing was replaced.";
+        return Err(AppError::json_body(StatusCode::CONFLICT, json!({ "error": msg, "remoteSha": commit_sha })));
+    }
+    let (staging, paths, unchanged, (changes, skipped)) = on_disk(state, project_id, move |st, pid| {
         let mut unchanged: HashSet<String> = HashSet::new();
         for (path, sha) in &blobs {
             // D-415.5: any error reading the local path (a file where the remote has a folder)
@@ -100,20 +119,28 @@ pub async fn full_import(
             }
         }
         let paths: Vec<String> = blobs.into_iter().map(|(path, _)| path).collect();
-        let mut changes = Vec::new();
-        for path in paths.iter().filter(|p| is_text_path(p)) {
-            let bytes = std::fs::read(staging.file_path(path)?)?;
-            changes.push(FileChange {
-                path: path.clone(),
-                diff_type: DiffType::Create,
-                old_content: None,
-                new_content: Some(String::from_utf8_lossy(&bytes).into_owned()),
-            });
+        let mut files = Vec::new();
+        if recorded {
+            let incoming: HashSet<&String> = paths.iter().collect();
+            let local = st.list_files(pid)?.into_iter().filter(|f| !f.is_directory).map(|f| f.path);
+            files.extend(local.filter(|p| !incoming.contains(p)).map(|p| (p, None)));
+            for path in paths.iter().filter(|p| !unchanged.contains(*p)) {
+                files.push((path.clone(), Some(staging.file_path(path)?)));
+            }
         }
-        apply_full(st, pid, &staging, &paths, &dirs, &unchanged)?;
-        Ok(changes)
+        let changes = file_changes(st, pid, files);
+        Ok((staging, paths, unchanged, changes))
     })
     .await?;
+    if let Some((_, user_id, verb)) = record {
+        let summary = format!("{verb} {file_count} changed files from GitHub");
+        record_pull(state, project_id, user_id, changes, not_kept(Some(summary), skipped)).await;
+    }
+    // Until the caller records the new sync, the files may be half of one commit and half of another. If it ends
+    // here, the project counts as never pulled, so that no push or auto-pull takes them for the last sync's.
+    let unsynced = "UPDATE projects SET github_last_sync_sha = NULL WHERE id = ?1";
+    state.db.execute(unsynced, [project_id.to_string()]).await?;
+    on_disk(state, project_id, move |st, pid| apply_full(st, pid, &staging, &paths, &dirs, &unchanged)).await?;
 
     let pid = project_id.to_string();
     state
@@ -127,7 +154,7 @@ pub async fn full_import(
         })
         .await?;
 
-    Ok((file_count, changes))
+    Ok(file_count)
 }
 
 pub struct MergePlan {
@@ -527,10 +554,8 @@ mod tests {
         st.storage.write_file(pid, "stale.typ", b"old").unwrap();
         let gh = GithubClient::new(st.http.clone(), &mock().await, "tok");
 
-        let (n, changes) = full_import(&st, &gh, "o", "r", "c1", pid, ready(())).await.unwrap();
+        let n = full_import(&st, &gh, "o", "r", "c1", pid, None).await.unwrap();
         assert_eq!(n, 3);
-        assert_eq!(changes.len(), 3);
-        assert!(changes.iter().all(|c| c.diff_type == DiffType::Create && c.old_content.is_none()));
         assert!(st.storage.read_text(pid, "stale.typ").unwrap().is_none());
         assert_eq!(
             files(&st, pid).await,
@@ -580,13 +605,13 @@ mod tests {
         let (st, fake, gh) = fake_state(tmp.path()).await;
         let pid = "p1";
         let c1 = fake.commit("main", &[("a.typ", b"A"), ("b.typ", b"B")]);
-        full_import(&st, &gh, "o", "r", &c1, pid, ready(())).await.unwrap();
+        full_import(&st, &gh, "o", "r", &c1, pid, None).await.unwrap();
         st.storage.write_file(pid, "a.typ", b"LOCAL").unwrap();
         st.storage.write_file(pid, "mine.typ", b"mine").unwrap();
         let before = files(&st, pid).await;
         let c2 = fake.commit("main", &[("a.typ", b"A2"), ("b.typ", b"B2")]);
         fake.fail("GET", &format!("/git/blobs/{}", git_blob_sha(b"B2")), 404, "Blob gone");
-        assert!(full_import(&st, &gh, "o", "r", &c2, pid, ready(())).await.is_err());
+        assert!(full_import(&st, &gh, "o", "r", &c2, pid, None).await.is_err());
         assert_eq!(st.storage.read_text(pid, "a.typ").unwrap().as_deref(), Some("LOCAL"));
         assert_eq!(st.storage.read_text(pid, "b.typ").unwrap().as_deref(), Some("B"));
         assert_eq!(st.storage.read_text(pid, "mine.typ").unwrap().as_deref(), Some("mine"));
@@ -605,11 +630,49 @@ mod tests {
         st.storage.write_file(pid, "a.typ", b"A").unwrap();
         let path = st.storage.project_dir(pid).unwrap().join("a.typ");
         let ino = std::fs::metadata(&path).unwrap().ino();
-        let (n, changes) = full_import(&st, &gh, "o", "r", &c1, pid, ready(())).await.unwrap();
+        let n = full_import(&st, &gh, "o", "r", &c1, pid, None).await.unwrap();
         assert_eq!(n, 2);
         assert_eq!(std::fs::metadata(&path).unwrap().ino(), ino);
-        assert!(changes.iter().any(|c| c.path == "a.typ" && c.diff_type == DiffType::Create));
-        assert_eq!(changes.len(), 2);
+    }
+
+    /// D-511: what a full pull replaces or removes is in the history; what it leaves alone is not.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_full_pull_records_the_texts_it_replaces_and_removes() {
+        let _g = crate::history::test_lock();
+        let tmp = tempfile::tempdir().unwrap();
+        let (st, fake, gh) = fake_state(tmp.path()).await;
+        st.db
+            .call(|c| {
+                Ok(c.execute_batch(
+                    "INSERT INTO users (id, auth_provider_id, display_name) VALUES ('u', 'u', 'U'); \
+                     INSERT INTO projects (id, name, owner_id) VALUES ('p1', 'P', 'u')",
+                )?)
+            })
+            .await
+            .unwrap();
+        for (path, bytes) in [("a.typ", &b"mine\n"[..]), ("same.typ", b"same\n"), ("only/here.tex", b"local\n"), ("latin.tex", b"caf\xe9\n"), ("x.png", b"\xff1")] {
+            st.storage.write_file("p1", path, bytes).unwrap();
+        }
+        let c1 = fake.commit("main", &[("a.typ", b"theirs\n"), ("same.typ", b"same\n"), ("new.typ", b"new\n"), ("x.png", b"\xff2")]);
+        let guard = Arc::new(st.project_locks.lock("p1").await);
+        full_import(&st, &gh, "o", "r", &c1, "p1", Some((&guard, "u", "Pulled"))).await.unwrap();
+        let (rows, texts) = st
+            .db
+            .call(|c| {
+                let sql = "SELECT f.file_path, f.diff_type, h.summary, h.source, h.user_id FROM edit_history_files f \
+                           JOIN edit_history h ON h.id = f.history_id ORDER BY f.rowid";
+                let mut st = c.prepare(sql)?;
+                let row = |r: &rusqlite::Row<'_>| (0..5).map(|i| r.get(i)).collect::<Result<Vec<String>, _>>();
+                let rows = st.query_map([], row)?.collect::<Result<Vec<_>, _>>()?;
+                Ok((rows, crate::history::kept_texts(c)))
+            })
+            .await
+            .unwrap();
+        let text = |t: &str| Some(t.to_owned());
+        assert_eq!(texts, [(None, None), (text("local\n"), None), (text("mine\n"), text("theirs\n")), (None, text("new\n"))]);
+        let row = |path: &str, kind: &str| [path, kind, "Pulled 4 changed files from GitHub (large change, 1 KiB not kept)", "github_pull", "u"].map(String::from).to_vec();
+        assert_eq!(rows, [row("latin.tex", "delete"), row("only/here.tex", "delete"), row("a.typ", "modify"), row("new.typ", "create")]);
     }
 
     #[test]
@@ -642,7 +705,7 @@ mod tests {
         let (st, fake, gh) = fake_state(tmp.path()).await;
         let pid = "p1";
         let c1 = fake.commit("main", &[("a.typ", b"A"), ("b.typ", b"B"), ("notes.md", b"N")]);
-        full_import(&st, &gh, "o", "r", &c1, pid, ready(())).await.unwrap();
+        full_import(&st, &gh, "o", "r", &c1, pid, None).await.unwrap();
         st.storage.write_file(pid, "notes.md", b"N local").unwrap();
         st.storage.write_file(pid, "scratch.typ", b"s").unwrap();
         let c2 = fake.commit("main", &[("a.typ", b"A2"), ("notes.md", b"N"), ("new.typ", b"NEW")]);
@@ -669,7 +732,7 @@ mod tests {
         let (st, fake, gh) = fake_state(tmp.path()).await;
         let pid = "p1";
         let c1 = fake.commit("main", &[("a.typ", b"A"), ("d.typ", b"D")]);
-        full_import(&st, &gh, "o", "r", &c1, pid, ready(())).await.unwrap();
+        full_import(&st, &gh, "o", "r", &c1, pid, None).await.unwrap();
         st.storage.write_file(pid, "a.typ", b"A mine").unwrap();
         st.storage.write_file(pid, "d.typ", b"D mine").unwrap();
         st.storage.write_file(pid, "dir", b"a file").unwrap();
@@ -688,7 +751,7 @@ mod tests {
         let (st, fake, gh) = fake_state(tmp.path()).await;
         let pid = "p1";
         let c1 = fake.commit("main", &[("a.typ", b"A"), ("b.typ", b"B")]);
-        full_import(&st, &gh, "o", "r", &c1, pid, ready(())).await.unwrap();
+        full_import(&st, &gh, "o", "r", &c1, pid, None).await.unwrap();
         st.storage.write_file(pid, "a.typ", b"A local").unwrap();
         st.storage.write_file(pid, "n.typ", b"new").unwrap();
         let c2 = fake.commit("main", &[("a.typ", b"A"), ("b.typ", b"B2")]);
@@ -728,7 +791,7 @@ mod tests {
         let (st, fake, gh) = fake_state(tmp.path()).await;
         let pid = "p1";
         let c1 = fake.commit("main", &[("a.typ", b"A")]);
-        full_import(&st, &gh, "o", "r", &c1, pid, ready(())).await.unwrap();
+        full_import(&st, &gh, "o", "r", &c1, pid, None).await.unwrap();
         let none = unpushed_before_pull(&st, &gh, "o", "r", Some(&c1), &c1, pid).await.unwrap();
         assert!(none.items.is_empty());
         assert_eq!(none.token, unpushed_token(&[]));
@@ -750,7 +813,7 @@ mod tests {
         let (st, fake, gh) = fake_state(tmp.path()).await;
         let pid = "p1";
         let c1 = fake.commit("main", &[("a.typ", b"A1"), ("b.typ", b"B1")]);
-        full_import(&st, &gh, "o", "r", &c1, pid, ready(())).await.unwrap();
+        full_import(&st, &gh, "o", "r", &c1, pid, None).await.unwrap();
         st.storage.write_file(pid, "b.typ", b"B local").unwrap();
         let c2 = fake.commit("main", &[("a.typ", b"A2"), ("b.typ", b"B2")]);
         let before = blob_gets(&fake);
@@ -769,7 +832,7 @@ mod tests {
         let (st, fake, gh) = fake_state(tmp.path()).await;
         let pid = "p1";
         let c1 = fake.commit("main", &[("x/1.typ", b"ONE")]);
-        full_import(&st, &gh, "o", "r", &c1, pid, ready(())).await.unwrap();
+        full_import(&st, &gh, "o", "r", &c1, pid, None).await.unwrap();
         let c2 = fake.commit("main", &[("x", b"FILE")]);
         let m = merge_pull(&st, &gh, "o", "r", &c1, &c2, pid, ready(())).await.unwrap();
         assert!(m.conflicts.is_empty());
@@ -786,7 +849,7 @@ mod tests {
         let (st, fake, gh) = fake_state(tmp.path()).await;
         let pid = "p1";
         let c1 = fake.commit("main", &[("y", b"FILE")]);
-        full_import(&st, &gh, "o", "r", &c1, pid, ready(())).await.unwrap();
+        full_import(&st, &gh, "o", "r", &c1, pid, None).await.unwrap();
         st.storage.create_dir(pid, "e.typ").unwrap();
         let c2 = fake.commit("main", &[("y/a.typ", b"A"), ("e.typ", b"E")]);
         let m = merge_pull(&st, &gh, "o", "r", &c1, &c2, pid, ready(())).await.unwrap();
@@ -802,7 +865,7 @@ mod tests {
         let (st, fake, gh) = fake_state(tmp.path()).await;
         let pid = "p1";
         let c1 = fake.commit("main", &[("a.typ", b"A1")]);
-        full_import(&st, &gh, "o", "r", &c1, pid, ready(())).await.unwrap();
+        full_import(&st, &gh, "o", "r", &c1, pid, None).await.unwrap();
         st.storage.write_file(pid, "docs/n.typ", b"mine").unwrap();
         let c2 = fake.commit("main", &[("a.typ", b"A2"), ("docs", b"remote file")]);
         let before = blob_gets(&fake);
@@ -821,7 +884,7 @@ mod tests {
         let pid = "p1";
         st.storage.write_file(pid, "appendix", b"local file").unwrap();
         let c1 = fake.commit("main", &[("appendix/a.typ", b"A")]);
-        full_import(&st, &gh, "o", "r", &c1, pid, ready(())).await.unwrap();
+        full_import(&st, &gh, "o", "r", &c1, pid, None).await.unwrap();
         let dir = st.storage.project_dir(pid).unwrap();
         assert_eq!(std::fs::read(dir.join("appendix/a.typ")).unwrap(), b"A");
     }

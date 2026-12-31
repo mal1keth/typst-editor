@@ -17,7 +17,7 @@ use crate::auth::session::{authorize, require_auth};
 use crate::db::models::{get_project, Permission, ProjectRow, PROJECT_COLUMNS};
 use crate::error::AppError;
 use crate::guests::{guest_at_project_limit, guest_limit_error, guest_write_limit_error, project_owner_is_guest};
-use crate::history::{kept_text, record_edit, DiffType, EditSource, FileChange, RecordEdit};
+use crate::history::{file_changes, kept_text, not_kept, record_edit, DiffType, EditSource, FileChange, RecordEdit};
 use crate::http::json::{field, js_trim, opt_str, truthy, JsonBody};
 use crate::line_endings::{apply_eol, detect_eol, normalize_eol};
 use crate::new_project::{create_with_files, NewProject};
@@ -29,6 +29,7 @@ use crate::security::paths::{decode_path_tail, resolve_project_path};
 use crate::state::AppState;
 use crate::storage::{blocking, Storage};
 use crate::time::now_iso;
+use crate::ws::canonical_path;
 use crate::ws::persist::text_hash;
 
 /// Name as a Typst string literal: `\` and `"` escaped, other control characters written as
@@ -623,28 +624,40 @@ async fn delete_file(
     let _guard = state.lock_project(&id).await?;
     // Save unsaved edits first so history gets the final text (§2.6).
     state.collab.flush_locked(&_guard, &id, Some(&file_path)).await;
-    // A folder is removed recursively (D-009 K2-BUG-2); Node answers 500 reading it as text.
-    let (is_dir, old) = state
+    // A folder is removed recursively (D-009 K2-BUG-2). What goes is recorded first (D-511.1).
+    let (is_dir, (files, skipped)) = state
         .storage
         .with_path(&id, &file_path, |st, id, path| {
-            let is_dir = st.file_path(id, path)?.is_dir();
-            let old = if is_dir { None } else { st.read_text(id, path)? };
-            st.delete(id, path)?;
-            Ok((is_dir, old))
+            if !st.file_path(id, path)?.is_dir() {
+                let old_content = st.read_text(id, path)?;
+                let change = FileChange { path: path.to_owned(), diff_type: DiffType::Delete, old_content, new_content: None };
+                return Ok((false, (vec![change], 0)));
+            }
+            let below = format!("{}/", canonical_path(path));
+            let files = st.list_files(id).unwrap_or_else(|e| {
+                tracing::warn!("Could not record the deleted folder of {id}: {e}");
+                Vec::new()
+            });
+            let files = files.into_iter().filter(|f| !f.is_directory && f.path.starts_with(&below));
+            Ok((true, file_changes(st, id, files.map(|f| (f.path, None)).collect())))
         })
         .await?;
+    let summary = not_kept(is_dir.then(|| format!("Deleted the folder {file_path}")), skipped);
+    let edit = RecordEdit {
+        project_id: id.clone(),
+        user_id: Some(s.user_id),
+        source: EditSource::FileDelete,
+        files,
+        summary,
+        new_group: false,
+    };
+    if let Err(e) = record_edit(&state.db, edit, None).await {
+        tracing::warn!("Could not record edit history for {id}: {e}");
+    }
+    state.storage.with_path(&id, &file_path, Storage::delete).await?;
     // Drop the open documents without saving, so no save writes the file back (§2.6).
     state.collab.discard(&id, Some(&file_path)).await;
     state.thumbnails.notify_project_changed(&id);
-    if !is_dir {
-        let change = FileChange {
-            path: file_path.clone(),
-            diff_type: DiffType::Delete,
-            old_content: old,
-            new_content: None,
-        };
-        record(&state, &id, &s.user_id, EditSource::FileDelete, None, change).await;
-    }
     if is_dir {
         let below = format!("{}/", file_path.trim_end_matches('/'));
         let sql = "DELETE FROM project_files WHERE project_id = ?1 AND (path = ?2 OR substr(path, 1, length(?3)) = ?3)";
