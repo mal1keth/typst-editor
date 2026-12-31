@@ -1,7 +1,7 @@
 //! Read helpers shared by the owner routes (projects.rs), the share routes and the template
 //! routes (routes/project-read.ts and the VFS list of routes/projects.ts:240-285).
 
-use axum::extract::OriginalUri;
+use axum::extract::{OriginalUri, RawQuery};
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -67,8 +67,11 @@ pub fn name_and_file_tail<'a>(uri: &'a OriginalUri, prefix: &str) -> (String, &'
 }
 
 /// Body of `…/files-all`: every file the compiler needs, and the paths of the binary files left out as too large.
+/// Each binary file has a version, which is another one once the file is; with `?binaries=listed` it comes without its
+/// content, for a page that asks the file route for those it doesn't have (D-513).
 /// Saves the project's dirty documents first (§2.6), so the disk holds their text.
-pub async fn all_files_body(state: &AppState, project_id: &str) -> Result<Value, AppError> {
+pub async fn all_files_body(state: &AppState, project_id: &str, RawQuery(query): RawQuery) -> Result<Value, AppError> {
+    let listed = query.as_deref() == Some("binaries=listed");
     state.collab.flush_project(project_id).await;
     let (st, id) = (state.storage.clone(), project_id.to_owned());
     blocking(move || {
@@ -80,9 +83,13 @@ pub async fn all_files_body(state: &AppState, project_id: &str) -> Result<Value,
                 }
             } else if file.size_bytes > VFS_MAX_BINARY_BYTES {
                 too_large.push(file.path);
-            } else if let Some(bytes) = st.read_bytes(&id, &file.path)? {
-                let content = base64::engine::general_purpose::STANDARD.encode(bytes);
-                files.push(json!({ "path": file.path, "content": content, "binary": true }));
+            } else if let Some(version) = st.file_version(&id, &file.path)? {
+                let mut entry = json!({ "path": file.path, "version": version, "binary": true });
+                if !listed {
+                    let Some(bytes) = st.read_bytes(&id, &file.path)? else { continue };
+                    entry["content"] = base64::engine::general_purpose::STANDARD.encode(bytes).into();
+                }
+                files.push(entry);
             }
         }
         Ok(json!({ "files": files, "tooLarge": too_large, "maxBinaryBytes": VFS_MAX_BINARY_BYTES }))

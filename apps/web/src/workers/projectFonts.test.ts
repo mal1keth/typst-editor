@@ -1,7 +1,7 @@
 import { createTypstCompiler, type TypstCompiler } from "@myriaddreamin/typst.ts";
 import { beforeAll, expect, it } from "vitest";
 import { readBytes } from "@/test/node";
-import { addAppFonts, fontList, loadedProjectFonts, setProjectFonts } from "./projectFonts";
+import { addAppFonts, fontList, setProjectFonts, usedProjectFonts } from "./projectFonts";
 
 const font = (file: string) => readBytes(new URL(file, import.meta.url));
 const NOTO = "../../public/fonts/typst/NotoSans-Regular.ttf";
@@ -36,10 +36,15 @@ it("uses the project's fonts while it has them, and the app's own all the time",
   expect(await used("Libertinus Serif")).toEqual(["NotoSans"]);
   await setProjectFonts(c, [{ path: "f/a.otf", bytes: font(SERIF) }, { path: "m.TTF", bytes: font(MONO) }], []);
   expect(fontList()).toEqual({ families: ["DejaVu Sans Mono", "Libertinus Serif"], problems: [] });
-  expect(loadedProjectFonts()).toEqual([]);
+  expect(usedProjectFonts()).toEqual([]);
   expect(await used("Libertinus Serif")).toEqual(["LibertinusSerif"]);
-  expect(loadedProjectFonts()).toEqual(["f/a.otf"]);
+  expect(usedProjectFonts()).toEqual(["f/a.otf"]);
   expect(await used("Noto Sans")).toEqual(["NotoSans"]);
+
+  // A list for a PDF has no bytes for a font that hasn't changed.
+  await setProjectFonts(c, [{ path: "f/a.otf" }], []);
+  expect(await used("Libertinus Serif")).toEqual(["LibertinusSerif"]);
+  expect(await used("DejaVu Sans Mono")).toEqual(["NotoSans"]);
 
   // Another file under the same name.
   await setProjectFonts(c, [{ path: "f/a.otf", bytes: font(MONO) }], []);

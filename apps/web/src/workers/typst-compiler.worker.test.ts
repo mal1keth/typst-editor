@@ -10,6 +10,8 @@ vi.mock("@myriaddreamin/typst.ts", async (original) => ({
       reset: async () => {},
       withIncrementalServer: (run: (server: object) => Promise<void>) => run({ setAttachDebugInfo() {}, reset() {} }),
       addSource: (path: string, text: string) => void (files[path] = text),
+      mapShadow: (path: string, bytes: Uint8Array) => void (files[path] = new TextDecoder().decode(bytes)),
+      setFonts: (fonts: { families: string[] }) => void (projectFonts = fonts.families),
       unmapShadow: (path: string) => void delete files[path],
       compile: async () =>
         "/fails.typ" in files
@@ -19,13 +21,32 @@ vi.mock("@myriaddreamin/typst.ts", async (original) => ({
   },
 }));
 
+/** The families the compiler was last given; a font file here holds the name of its family, or "damaged". */
+let projectFonts: string[];
+vi.mock("@typst-editor/typst-ts-web-compiler", () => ({
+  get_font_info: (bytes: Uint8Array) => {
+    const family = new TextDecoder().decode(bytes);
+    return { info: family === "damaged" ? [] : [{ family }], conditions: [family] };
+  },
+  TypstFontResolverBuilder: class {
+    families: string[] = [];
+    add_lazy_font = ({ info }: { info: { family: string }[] }) => void this.families.push(...info.map((f) => f.family));
+    build = async () => ({ families: this.families, free() {} });
+  },
+}));
+
 const NO_FILE = vi.hoisted(() => "failed to load file (access denied), hints: cannot read file outside of project root");
 /** Starts the compiler; may run the step that adds the Noto Sans faces. */
 let start: (addNoto: (stage: null, ctx: null) => Promise<void>) => Promise<void>;
 const LOAD_FAILED = "Could not load the project's files. Try again.";
 /** Answer the fonts and files-all. */
 let fonts: () => Promise<Response>;
-let server: (signal: AbortSignal) => Promise<Response>;
+let server: (signal: AbortSignal, listed: boolean) => Promise<Response>;
+/** Answers the file route. */
+const fileRoute = vi.fn<(path: string) => Promise<Response>>();
+/** The texts of files left with unsaved changes. */
+let unsaved: [string, string][];
+vi.mock("@/lib/collaboration/registry", () => ({ unsavedTexts: () => unsaved }));
 let makePdf: typeof import("@/hooks/useTypstCompiler").makePdf;
 const onOffline = vi.fn();
 
@@ -55,13 +76,20 @@ beforeEach(async () => {
   onOffline.mockClear();
   start = async () => {};
   fonts = unreachable;
+  unsaved = [];
+  projectFonts = [];
+  fileRoute.mockReset();
   for (const method of ["error", "warn"] as const) vi.spyOn(console, method).mockImplementation(() => {});
   const worker = {} as { onmessage?: (e: { data: unknown }) => void };
   const page = { postMessage: (data: unknown) => worker.onmessage?.({ data }) } as unknown as typeof worker;
   vi.stubGlobal("self", Object.assign(page, { location: { origin: "http://localhost" } }));
-  vi.stubGlobal("fetch", (url: string, init?: RequestInit) =>
-    url.endsWith("/files-all") && !init?.signal?.aborted ? server(init!.signal!) : fonts(),
-  );
+  const realFetch = fetch;
+  vi.stubGlobal("fetch", (url: string, init?: RequestInit) => {
+    if (url.startsWith("data:")) return realFetch(url);
+    if (init?.signal?.aborted) return unreachable();
+    const [, all, query, file] = /^\/api\/projects\/\w+\/files(?:(-all)(\?binaries=listed)?|\/(.+))$/.exec(url) ?? [];
+    return all ? server(init!.signal!, !!query) : file ? fileRoute(file) : fonts();
+  });
   vi.stubGlobal("Worker", function () {
     return Object.assign(worker, { postMessage: (data: unknown) => page.onmessage?.({ data }) });
   });
@@ -126,6 +154,89 @@ it("forgets the copy of a file that has become too large", async () => {
   await openProject();
   server = answer(["main.typ"], ["b.typ"]);
   expect(await pdf()).toEqual({ "/main.typ": "typed" });
+});
+
+it("forgets a file that is gone", async () => {
+  await openProject();
+  server = answer(["main.typ"]);
+  expect(await pdf()).toEqual({ "/main.typ": "typed" });
+});
+
+it("asks only for the binary files that are new or changed", async () => {
+  const withBinaries = (versions: Record<string, string>) => async (_: AbortSignal, listed: boolean) =>
+    Response.json({
+      files: Object.entries(versions).map(([path, version]) => ({ path, version, binary: true, ...(!listed && { content: btoa(`${path} ${version}`) }) })),
+    });
+  server = withBinaries({ "a.png": "1", "b.png": "1", "c.png": "1" });
+  new Worker("").postMessage({ type: "compile", projectId: "p", needsMount: true, mainFilePath: "main.typ" });
+  await vi.waitFor(() => vi.advanceTimersByTimeAsync(10));
+  server = withBinaries({ "a.png": "1", "b.png": "2", "fig s/d.png": "1" });
+  fileRoute.mockImplementation(async (path) => new Response(`${path} new`));
+  const made = { "/main.typ": "typed", "/a.png": "a.png 1", "/b.png": "b.png new", "/fig s/d.png": "fig%20s/d.png new" };
+  expect(await pdf()).toEqual(made);
+  expect(await pdf()).toEqual(made);
+  expect(fileRoute.mock.calls).toEqual([["b.png"], ["fig%20s/d.png"]]);
+
+  server = withBinaries({ "a.png": "2" });
+  fileRoute.mockImplementation(unreachable);
+  expect(await pdf(onOffline)).toEqual(made);
+  expect(onOffline).toHaveBeenCalledTimes(1);
+});
+
+it("gives the compiler the project's fonts as they are now, for the preview and for a PDF", async () => {
+  const withFonts = (fonts: Record<string, string>, tooLarge: string[] = []) => async (_: AbortSignal, listed: boolean) =>
+    Response.json({
+      files: Object.entries(fonts).map(([path, family]) => ({ path, version: family, binary: true, ...(!listed && { content: btoa(family) }) })),
+      tooLarge,
+      maxBinaryBytes: 5 * 2 ** 20,
+    });
+  const replies = vi.fn();
+  const preview = async () => {
+    const { onmessage } = new Worker("");
+    const worker = Object.assign(new Worker(""), { onmessage: replies });
+    replies.mockClear();
+    worker.postMessage({ type: "compile", projectId: "p", needsMount: true, mainFilePath: "main.typ" });
+    await vi.waitFor(async () => {
+      await vi.advanceTimersByTimeAsync(10);
+      expect(replies.mock.lastCall?.[0].data.type).toBe("compiled");
+    });
+    worker.onmessage = onmessage;
+    return replies.mock.lastCall![0].data.fonts;
+  };
+  server = withFonts({ "a.ttf": "One", "b.OTF": "Two" });
+  expect(await preview()).toEqual({ families: ["One", "Two"], problems: [] });
+  expect(projectFonts).toEqual(["One", "Two"]);
+
+  // Replaced, then deleted, before a PDF and before a preview.
+  server = withFonts({ "a.ttf": "New", "b.OTF": "Two" });
+  fileRoute.mockResolvedValue(new Response("New"));
+  await pdf();
+  expect(projectFonts).toEqual(["New", "Two"]);
+  expect(fileRoute.mock.calls).toEqual([["a.ttf"]]);
+  server = withFonts({ "b.OTF": "Two" });
+  await pdf();
+  expect(projectFonts).toEqual(["Two"]);
+  server = withFonts({ "b.OTF": "Three" });
+  expect((await preview()).families).toEqual(["Three"]);
+  expect(projectFonts).toEqual(["Three"]);
+  server = withFonts({ "c.ttf": "damaged" }, ["b.OTF", "big.png"]);
+  expect(await preview()).toEqual({
+    families: [],
+    problems: ["b.OTF is over 5 MB, so it is left out.", "c.ttf can't be read as a font. Typst takes TTF, OTF and TTC files."],
+  });
+  expect(projectFonts).toEqual([]);
+});
+
+it("gives the compiler a PDF 2.0 figure as 1.7", async () => {
+  server = async () =>
+    Response.json({ files: ["%PDF-2.0\n%%EOF", "%PDF-1.4\n%%EOF"].map((pdf, i) => ({ path: `${i}.pdf`, content: btoa(pdf), binary: true })) });
+  expect(await pdf()).toEqual({ "/0.pdf": "%PDF-1.7\n%%EOF", "/1.pdf": "%PDF-1.4\n%%EOF", "/main.typ": "typed" });
+});
+
+it("takes the text of a file left with unsaved changes, and the open file's own", async () => {
+  server = online;
+  unsaved = [["b.typ", "left"], ["main.typ", "older"]];
+  expect(await pdf()).toEqual({ "/main.typ": "typed", "/b.typ": "left" });
 });
 
 it("works with a server that doesn't say what it left out", async () => {

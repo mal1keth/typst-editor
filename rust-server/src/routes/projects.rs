@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::extract::{OriginalUri, Path, State};
+use axum::extract::{OriginalUri, Path, RawQuery, State};
 use axum::http::header::{self, HeaderValue};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -374,9 +374,10 @@ async fn files_all(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(id): Path<String>,
+    query: RawQuery,
 ) -> Result<Json<Value>, AppError> {
     authorize(&state, &headers, &id, Permission::Read).await?;
-    Ok(Json(all_files_body(&state, &id).await?))
+    Ok(Json(all_files_body(&state, &id, query).await?))
 }
 
 async fn get_file(

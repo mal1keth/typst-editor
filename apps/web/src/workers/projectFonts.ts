@@ -18,15 +18,15 @@ const compilerModule = () => import("@typst-editor/typst-ts-web-compiler");
 
 /** The app's own fonts, which every project has. */
 const appFonts: LazyFont[] = [];
-/** The project's fonts the compiler has now, by path and hash. */
-let current = "[]";
+/** The project's fonts, by path. */
+let projectFonts = new Map<string, LazyFont>();
 /** Families of the project's fonts, and what to tell about those that can't be used. */
 let list: { families: string[]; problems: string[] } = { families: [], problems: [] };
 /** Paths of the project's fonts that documents have used. */
-const loaded = new Set<string>();
+const used = new Set<string>();
 
 export const fontList = () => list;
-export const loadedProjectFonts = () => [...loaded];
+export const usedProjectFonts = () => [...used];
 
 /** Adds some of the app's own fonts to a compiler that is being built. */
 export async function addAppFonts(builder: FontBuilder, files: Uint8Array[]) {
@@ -38,29 +38,35 @@ export async function addAppFonts(builder: FontBuilder, files: Uint8Array[]) {
   }
 }
 
-/** Gives the compiler these fonts instead of the project's earlier ones. They come before the app's, as with Typst's `--font-path`. */
-export async function setProjectFonts(c: TypstCompiler, files: { path: string; bytes: Uint8Array }[], problems: string[]) {
+/** Which files, with which contents. */
+const contentsOf = (fonts: Map<string, LazyFont>) => JSON.stringify([...fonts].map(([path, f]) => [path, f.info.conditions]));
+
+/**
+ * Gives the compiler these fonts instead of the project's earlier ones; one without bytes has not changed. They come
+ * before the app's, as with Typst's `--font-path`.
+ */
+export async function setProjectFonts(c: TypstCompiler, files: { path: string; bytes?: Uint8Array }[], problems: string[]) {
   list = { families: [], problems };
-  if (files.length === 0 && current === "[]") return;
+  if (files.length === 0 && projectFonts.size === 0) return;
   const { get_font_info, TypstFontResolverBuilder } = await compilerModule();
-  const fonts = files.map(({ path, bytes }) => ({
-    path,
-    info: get_font_info(bytes) as FontInfo,
-    blob: () => (loaded.add(path), bytes),
-  }));
-  const unreadable = fonts.filter((f) => f.info.info.length === 0);
+  const fonts = new Map<string, LazyFont>();
+  for (const { path, bytes } of files) {
+    const font = bytes ? { info: get_font_info(bytes), blob: () => (used.add(path), bytes) } : projectFonts.get(path);
+    if (font) fonts.set(path, font);
+  }
+  const unreadable = [...fonts].filter(([, f]) => f.info.info.length === 0);
   list = {
-    families: [...new Set(fonts.flatMap((f) => f.info.info.map((face) => face.family)))].sort(),
-    problems: [...problems, ...unreadable.map((f) => `${f.path} can't be read as a font. Typst takes TTF, OTF and TTC files.`)],
+    families: [...new Set([...fonts.values()].flatMap((f) => f.info.info.map((face) => face.family)))].sort(),
+    problems: [...problems, ...unreadable.map(([path]) => `${path} can't be read as a font. Typst takes TTF, OTF and TTC files.`)],
   };
-  const next = JSON.stringify(fonts.map((f) => [f.path, f.info.conditions]));
-  if (next === current) return;
+  const changed = contentsOf(fonts) !== contentsOf(projectFonts);
+  projectFonts = fonts;
+  if (!changed) return;
 
   const builder = new TypstFontResolverBuilder();
-  for (const { info, blob } of [...fonts, ...appFonts]) builder.add_lazy_font(info, blob);
+  for (const { info, blob } of [...fonts.values(), ...appFonts]) builder.add_lazy_font(info, blob);
   const resolver = await builder.build();
   c.setFonts(resolver as unknown as Parameters<TypstCompiler["setFonts"]>[0]);
   resolver.free();
-  loaded.clear();
-  current = next;
+  used.clear();
 }

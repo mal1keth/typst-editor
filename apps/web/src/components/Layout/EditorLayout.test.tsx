@@ -85,6 +85,8 @@ const editorText = () => host.querySelector("textarea")!.value;
 const status = () => host.querySelector("#status")!.textContent;
 const wait = (ms: number) => act(async () => void (await vi.advanceTimersByTimeAsync(ms)));
 const type = (text: string) => act(async () => child.editor.onChange(text, true));
+/** The classes of the notice with the text. */
+const notice = (text: string) => [...host.querySelectorAll('[role="status"]')].find((n) => n.textContent!.includes(text))!.className;
 const button = (text: string) => [...host.querySelectorAll("button")].find((b) => b.textContent === text);
 const press = (text: string) => act(async () => button(text)!.click());
 const files = (...paths: string[]) => paths.map((path) => ({ path, isDirectory: false })) as ProjectWithFiles["files"];
@@ -156,7 +158,7 @@ describe("EditorLayout: Download PDF", () => {
 
     child.makePdf.mockRejectedValue(new Error("offline"));
     await act(async () => child.toolbar.onExportPdf());
-    expect(host.textContent).toContain("PDF export failed: offline");
+    expect(notice("PDF export failed: offline")).toContain("border-danger");
     expect(child.compile).toHaveBeenCalledTimes(2);
     expect(child.downloadBlob).toHaveBeenCalledTimes(1);
   });
@@ -172,7 +174,7 @@ describe("EditorLayout: Download PDF", () => {
 
     await act(async () => child.toolbar.onExportPdf());
     expect(child.downloadBlob).toHaveBeenCalledWith(pdf, "doc.pdf");
-    expect(host.textContent).toContain("Offline: recent changes in other files may be missing");
+    expect(notice("Offline: recent changes in other files may be missing")).toContain("border-warning");
   });
 });
 
