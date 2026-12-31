@@ -2825,6 +2825,29 @@ The text to edit shows at the same time as before, and a later visit is no slowe
 Limits: offline, a document that starts to use a font this browser hasn't loaded keeps its old page until the connection is back: New Computer
 Modern as text, Noto Sans, math in bold text, and signs like ✓, which come from a math font.
 
+## D-540: Comments on text, on the server
+Decision:
+1. One table, `comments`. A row without `thread_id` starts a thread and has its file, its place and its words; the others are replies.
+   Rows go with the project. Ids are never used again.
+2. The place is an anchor, `{lineage, start, end}`: the Yjs ids of the first and last character, in the document of that lineage (D-512). An
+   anchor is good only as long as that document's state is, so the words are stored too, with up to 64 characters on each side. The browser sets
+   both, and the server checks only their form: who can send a wrong anchor can also change the text. A tab that finds a passage elsewhere, or
+   finds it changed, stores its new anchor and words (`PATCH` with both). How it finds one is the app's decision, D-541.
+3. Who could open an editing socket may read and write comments, by the same function (`authorize_ws`): a write link is enough, a view link, an
+   invitation and somebody removed get 403. Only the author changes a comment. The author deletes it, but a thread with replies of others only an
+   owner or admin can delete. Visitors without an account can't be told apart, so theirs can only be deleted by an owner or admin.
+4. The socket says only which thread changed, `{"type":"comments","thread":id|null}` (null: any), and only to sockets that may edit. The tab then
+   reads it over HTTP, and reads all after each sync. So rights are checked at every read, and a tab that was away misses nothing.
+5. A reply reopens its thread. Resolving names the last comment the person has seen; if there is a newer one the answer is 409 `new_reply`.
+   So resolving never hides an unread reply, whichever comes first. Deleting doesn't ask: an owner or admin can delete a thread with a new reply.
+6. Limits: 2,000 characters a comment, 2,000 for its words, 1,000 comments a project and 500 of one author, all guests and
+   visitors without an account being one. Each write is charged to the write budget (D-322). The bytes count towards the owner's storage. They also count
+   when a file is saved to a guest's project, though a project that is full still takes comments.
+7. A moved file takes its comments along. Those of a deleted file stay, and are there when it is put back under the same name. A copied file or project, a project
+   made from a template and the zip have none. A guest who signs in keeps theirs; a deleted account's stay without a name.
+Limits: an older server ignores the table; a file moved while one runs leaves its comments under the old name. What replaces a deleted file
+under the same name gets that file's comments in its list.
+
 ## D-551: The cursor of a lost connection goes within a minute
 Decision (ends D-502's known limit):
 1. A socket whose cursor others can see is pinged every 15 s. Browsers answer by themselves, unless the system has suspended the tab. Any message

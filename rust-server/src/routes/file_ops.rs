@@ -230,11 +230,11 @@ async fn move_path(
     state.collab.reload_locked(&guard, &id, Some(&to)).await;
 
     let (i, f, t) = (id.clone(), from.clone(), to.clone());
-    let main_file = state
+    let (main_file, comments) = state
         .db
         .call(move |c| {
             let tx = c.transaction()?;
-            rewrite_rows(&tx, &i, &f, &t)?;
+            let comments = rewrite_rows(&tx, &i, &f, &t)?;
             let main: Option<String> =
                 tx.query_row("SELECT main_file FROM projects WHERE id = ?1", [&i], |r| r.get(0))?;
             let main = main.unwrap_or_default();
@@ -243,9 +243,12 @@ async fn move_path(
                 tx.execute("UPDATE projects SET main_file = ?1 WHERE id = ?2", params![moved, i])?;
             }
             tx.commit()?;
-            Ok(moved)
+            Ok((moved, comments))
         })
         .await?;
+    if comments {
+        state.collab.presence().comments_changed(&id, None);
+    }
     Ok(Json(json!({ "ok": true, "from": from, "to": to, "mainFile": main_file })))
 }
 
@@ -275,20 +278,24 @@ fn io_conflict(e: std::io::Error) -> AppError {
     }
 }
 
-/// `project_files` of a move: rows at or under `to` go, rows at or under `from` take the new prefix.
-fn rewrite_rows(tx: &rusqlite::Transaction<'_>, id: &str, from: &str, to: &str) -> Result<(), AppError> {
+/// `project_files` of a move: rows at or under `to` go, rows at or under `from` take the new prefix, as do
+/// comments (D-540); true if there were any of those.
+fn rewrite_rows(tx: &rusqlite::Transaction<'_>, id: &str, from: &str, to: &str) -> Result<bool, AppError> {
     let (from_prefix, to_prefix) = (format!("{from}/"), format!("{to}/"));
     tx.execute(
         "DELETE FROM project_files WHERE project_id = ?1 AND \
          (path = ?2 OR substr(path, 1, length(?3)) = ?3)",
         params![id, to, to_prefix],
     )?;
-    tx.execute(
-        "UPDATE project_files SET path = ?2 || substr(path, length(?3) + 1) WHERE project_id = ?1 AND \
-         (path = ?3 OR substr(path, 1, length(?4)) = ?4)",
-        params![id, to, from, from_prefix],
-    )?;
-    Ok(())
+    let rename = |table: &str| {
+        let sql = format!(
+            "UPDATE {table} SET path = ?2 || substr(path, length(?3) + 1) WHERE project_id = ?1 AND \
+             (path = ?3 OR substr(path, 1, length(?4)) = ?4)"
+        );
+        tx.execute(&sql, params![id, to, from, from_prefix])
+    };
+    rename("project_files")?;
+    Ok(rename("comments")? > 0)
 }
 
 /// The main file after moving `from` to `to`.

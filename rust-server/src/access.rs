@@ -103,6 +103,7 @@ mod tests {
             "p1",
             id,
             None,
+            true,
             out,
             Arc::default(),
             link.map(str::to_owned),

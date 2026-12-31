@@ -443,6 +443,7 @@ fn walk_checked(db: &Db, storage: &Storage, owner_id: &str) -> Result<Option<u64
         let mut history: u64 = 0;
         for id in &ids {
             history = history.saturating_add(crate::history::project_history_bytes(conn, id)?);
+            history = history.saturating_add(crate::routes::comments::project_bytes(conn, id)?); // D-540
         }
         Ok((ids, history))
     })?;
