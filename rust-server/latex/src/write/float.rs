@@ -172,9 +172,10 @@ impl Writer<'_> {
             Blk::Steps(v) => self.steps(v),
             Blk::Mini { width: Some(_), .. } | Blk::Part { width: Some(_), .. } if self.share > 1 => {
                 // Its pictures are sized by its own width.
-                let outer = std::mem::replace(&mut self.share, 1);
+                let outer = (self.share, self.column);
+                (self.share, self.column) = (1, self.column / self.share as f64);
                 let s = self.unit(u, alone);
-                self.share = outer;
+                (self.share, self.column) = outer;
                 s
             }
             Blk::Mini { body, .. } if body.iter().any(prose) => {

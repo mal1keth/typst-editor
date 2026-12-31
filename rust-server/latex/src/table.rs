@@ -71,23 +71,53 @@ fn letter(c: char) -> f64 {
     }
 }
 
-fn formula(m: &str) -> f64 {
-    let mut width = 0.0;
-    let mut rest = m;
-    while let Some(c) = rest.chars().next() {
-        let name = rest.find(|c: char| !c.is_alphabetic() && c != '.').unwrap_or(rest.len());
-        let len = if c == '"' { rest[1..].find('"').map_or(rest.len(), |i| i + 2) } else { name.max(c.len_utf8()) };
-        width += match c {
-            '"' => rest[..len].chars().map(letter).sum(),
-            _ if name > 1 && rest[len..].starts_with('(') => 0.0,
-            _ if name > 0 => 0.6,
-            ' ' | '_' | '^' | '&' | '\\' => 0.0,
-            '=' | '<' | '>' => 1.2,
-            _ => letter(c),
-        };
-        rest = &rest[len..];
+/// The length of the word, the number, the text in quotes or the sign that `s` starts with.
+fn token(s: &str) -> usize {
+    let run = |f: fn(char) -> bool| s.find(|c| !f(c)).unwrap_or(s.len());
+    match s.chars().next() {
+        Some('"') => s[1..].find('"').map_or(s.len(), |i| i + 2),
+        Some(c) => run(|c| c.is_alphabetic() || c == '.').max(run(|c| c.is_ascii_digit() || c == '.')).max(c.len_utf8()),
+        None => 0,
     }
-    width
+}
+
+/// The length of the bracket that `s` starts with, both signs included.
+fn group(s: &str) -> Option<usize> {
+    let mut depth = 0;
+    let (end, _) = s.char_indices().find(|&(_, c)| {
+        depth += i32::from(c == '(') - i32::from(c == ')');
+        depth <= 0
+    })?;
+    (end > 0).then_some(end + 1)
+}
+
+fn formula(m: &str) -> f64 {
+    let (mut width, mut index, mut rest) = (0.0, 0f64, m);
+    while let Some(c) = rest.chars().next() {
+        if c == '_' || c == '^' {
+            // One above the other.
+            rest = &rest[1..];
+            let len = group(rest).unwrap_or_else(|| token(rest));
+            index = index.max(0.7 * formula(rest[..len].trim_matches(['(', ')'])));
+            rest = &rest[len..];
+            continue;
+        }
+        width += std::mem::take(&mut index);
+        let (name, after) = rest.split_at(token(rest));
+        rest = after;
+        width += match (c, group(rest).filter(|_| c.is_alphabetic() && name.len() > 1)) {
+            (_, Some(len)) => {
+                let inside = formula(&rest[1..len - 1]);
+                rest = &rest[len..];
+                if name == "frac" { inside / 2.0 } else { inside }
+            }
+            (' ' | '&' | '\\', _) => 0.0,
+            ('=' | '<' | '>', _) => 1.2,
+            _ if c.is_alphabetic() => 0.6,
+            _ => name.chars().map(letter).sum(),
+        };
+    }
+    width + index
 }
 
 fn block(b: &Blk) -> f64 {
@@ -104,7 +134,7 @@ fn block(b: &Blk) -> f64 {
 
 impl Table {
     /// The width in em of the columns that have one of their own, and of the others, a guess from their letters. A cell
-    /// over half as wide as the text around the table doesn't count, as it wraps, nor does one that spans columns.
+    /// over half as wide as the text around the table doesn't count, as it wraps, nor does a `\multicolumn`.
     pub fn widths(&self, column: f64) -> (f64, f64) {
         let own = |w: &String| {
             let unit = w.find(|c: char| c.is_ascii_alphabetic() || c == '%').unwrap_or(w.len());
@@ -125,7 +155,7 @@ impl Table {
             let mut x = 0;
             for c in row {
                 let own = c.body.iter().map(block).fold(0.0, f64::max);
-                if let Some(w) = widest.get_mut(x).filter(|_| c.cols <= 1 && own < column / 2.0) {
+                if let Some(w) = widest.get_mut(x).filter(|_| c.align.is_none() && own < column / 2.0) {
                     *w = w.max(own);
                 }
                 x += c.cols.max(1);

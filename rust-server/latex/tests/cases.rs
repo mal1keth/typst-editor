@@ -738,7 +738,13 @@ fn wide_tables_are_smaller() {
     assert_eq!([numbers(8), numbers(10), numbers(16)].concat(), ["0.85em", "0.7em"]);
     let note = "\\multicolumn{3}{l}{".to_owned() + &"A long note. ".repeat(20) + "}\\\\";
     let words = format!("a & {}", "words ".repeat(40));
+    let formulas = table("llllll", row("$1.23^{+0.11}_{-0.12}$", 6) + &row("$\\mathbf{0.91}$", 6) + &row("$\\frac{a+b}{c+d}$", 6));
+    assert_eq!(formulas, [""; 0]);
     assert_eq!([table("lll", row("0.1234", 3) + &note), table("lp{5cm}", words.clone()), table("ll", words)].concat(), [""; 0]);
+    // Two beside each other have half the width each.
+    let half = format!("\\begin{{minipage}}{{0.48\\linewidth}}\\begin{{tabular}}{{lllll}}{}\\end{{tabular}}\\end{{minipage}}", row("0.1234", 5));
+    let t = text(&run(&format!("\\documentclass{{article}}\\begin{{table}}{half} {half}\\end{{table}}"), &[]));
+    assert_eq!(t.matches("text(size: 0.85em, table(").count(), 2, "{t}");
     // One in a cell is made smaller with the table around it.
     let inner = format!("\\begin{{tabular}}{{llll}}{}\\end{{tabular}}", row("0.1234", 4));
     assert_eq!(table("llllllll", row(&inner, 8)), ["0.7em"]);
