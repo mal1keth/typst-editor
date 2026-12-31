@@ -4,6 +4,7 @@ pub mod render;
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -26,6 +27,8 @@ struct Inner {
     registry: Mutex<HashMap<String, String>>,
     /// slug -> generation of its latest schedule call; a timer fires only if still current.
     generations: Mutex<HashMap<String, u64>>,
+    /// The last generation given out: never used twice, as an old retry's timer may still sleep.
+    last_generation: AtomicU64,
     /// Slugs queued or rendering right now, so start-up does not render a slug twice.
     active: Mutex<HashSet<String>>,
     /// Slugs to render, each with how often its render was tried again already.
@@ -55,6 +58,7 @@ impl Thumbnails {
                 shutdown,
                 registry: Mutex::new(HashMap::new()),
                 generations: Mutex::new(HashMap::new()),
+                last_generation: AtomicU64::new(0),
                 active: Mutex::new(HashSet::new()),
                 queue: OnceLock::new(),
                 retry_after,
@@ -166,11 +170,11 @@ impl Thumbnails {
         let generation = {
             let mut gens = lock(&self.inner.generations);
             if retries > 0 && gens.contains_key(slug) {
-                return; // a change meanwhile is rendered anyway
+                return; // a waiting change is rendered anyway
             }
-            let g = gens.entry(slug.to_string()).or_insert(0);
-            *g += 1;
-            *g
+            let g = self.inner.last_generation.fetch_add(1, Ordering::Relaxed) + 1;
+            gens.insert(slug.to_string(), g);
+            g
         };
         let this = self.clone();
         let slug = slug.to_string();
@@ -336,13 +340,27 @@ mod tests {
             std::fs::write(project.join("compile"), format!("echo run >> runs; {end}")).unwrap();
             t.schedule(slug, Duration::ZERO);
         }
-        tokio::time::sleep(Duration::from_millis(4500)).await;
-        let runs = |slug: &str| std::fs::read_to_string(dir.path().join("projects").join(slug).join("runs")).unwrap().lines().count();
+        let runs = |slug: &str| std::fs::read_to_string(dir.path().join("projects").join(slug).join("runs")).map_or(0, |s| s.lines().count());
+        for _ in 0..300 {
+            if runs("hangs") >= 3 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(1500)).await;
         assert_eq!((runs("fails"), runs("hangs")), (1, 3));
         // A change that waits for its own render is not put off.
         t.schedule("hangs", Duration::from_secs(60));
+        let waiting = lock(&t.inner.generations)["hangs"];
         t.schedule_try("hangs", Duration::from_secs(60), 1);
-        assert_eq!(lock(&t.inner.generations).get("hangs"), Some(&1));
+        assert_eq!(lock(&t.inner.generations)["hangs"], waiting);
+        // The timer of a replaced retry doesn't fire for a later change.
+        t.schedule("other", Duration::from_millis(300));
+        t.schedule("other", Duration::ZERO);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        t.schedule("other", Duration::from_secs(60));
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(lock(&t.inner.generations).contains_key("other"));
     }
 
     #[tokio::test]
