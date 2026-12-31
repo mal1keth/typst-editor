@@ -7,6 +7,7 @@ pub mod push_line_endings;
 pub mod staging;
 pub mod sync;
 
+use axum::http::StatusCode;
 use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
 use serde_json::{json, Value};
 
@@ -36,8 +37,22 @@ impl GithubError {
         GithubError { status: None, message: message.into(), data_message: None }
     }
 
+    /// What to tell the user when GitHub refuses every request, whatever it was for.
+    pub fn refused(&self) -> Option<&'static str> {
+        match self.status {
+            Some(401) => Some("GitHub no longer accepts this connection. Reconnect GitHub in your account settings."),
+            Some(403 | 429) if self.message.contains("rate limit") => {
+                Some("GitHub's limit on requests is used up for now. Try again later.")
+            }
+            _ => None,
+        }
+    }
+
     /// GitHub's own message when it sent one.
     pub fn detail(self) -> String {
+        if let Some(refused) = self.refused() {
+            return refused.to_string();
+        }
         self.data_message.filter(|m| !m.is_empty()).unwrap_or(self.message)
     }
 }
@@ -52,7 +67,10 @@ impl std::error::Error for GithubError {}
 
 impl From<GithubError> for AppError {
     fn from(e: GithubError) -> AppError {
-        AppError::internal(e.message)
+        match e.refused() {
+            Some(refused) => AppError::json(StatusCode::BAD_GATEWAY, refused),
+            None => AppError::internal(e.message),
+        }
     }
 }
 
@@ -172,8 +190,9 @@ impl GithubClient {
         self.request(reqwest::Method::POST, &p, Some(body)).await
     }
 
-    pub async fn list_repos(&self) -> Result<Value, GithubError> {
-        self.get("/user/repos?sort=updated&per_page=50".to_string()).await
+    /// One page of at most 100, the most GitHub gives; the first is 1.
+    pub async fn list_repos(&self, page: u32) -> Result<Value, GithubError> {
+        self.get(format!("/user/repos?sort=updated&per_page=100&page={page}")).await
     }
 
     pub async fn get_repo(&self, owner: &str, repo: &str) -> Result<Value, GithubError> {

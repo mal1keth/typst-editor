@@ -47,7 +47,124 @@ pub struct Table {
     pub size: Option<&'static str>,
 }
 
+/// How wide the line is in em, about.
+fn line(v: &[Inl]) -> f64 {
+    let letters = |s: &str| s.chars().map(letter).sum::<f64>();
+    v.iter()
+        .map(|i| match i {
+            Inl::Text(s) | Inl::Code(s) => letters(s),
+            Inl::Space(_) | Inl::Nbsp => 0.3,
+            Inl::Math(m) => formula(m),
+            Inl::Styled(_, v) | Inl::Jump { body: v, .. } | Inl::Link { body: v, .. } => line(v),
+            Inl::Ref { labels, .. } => labels.len() as f64,
+            Inl::Cite { keys, .. } => 2.0 * keys.len() as f64,
+            _ => 0.0,
+        })
+        .sum()
+}
+
+fn letter(c: char) -> f64 {
+    match c {
+        'i' | 'j' | 'l' | 't' | 'f' | 'r' | '.' | ',' | ':' | ';' | '(' | ')' | '\'' | ' ' => 0.33,
+        'm' | 'w' | 'A'..='Z' | '%' | '=' | '+' => 0.75,
+        _ => 0.5,
+    }
+}
+
+/// The length of the word, the number, the text in quotes or the sign that `s` starts with.
+fn token(s: &str) -> usize {
+    let run = |f: fn(char) -> bool| s.find(|c| !f(c)).unwrap_or(s.len());
+    match s.chars().next() {
+        Some('"') => s[1..].find('"').map_or(s.len(), |i| i + 2),
+        Some(c) => run(|c| c.is_alphabetic() || c == '.').max(run(|c| c.is_ascii_digit() || c == '.')).max(c.len_utf8()),
+        None => 0,
+    }
+}
+
+/// The length of the bracket that `s` starts with, both signs included.
+fn group(s: &str) -> Option<usize> {
+    let mut depth = 0;
+    let (end, _) = s.char_indices().find(|&(_, c)| {
+        depth += i32::from(c == '(') - i32::from(c == ')');
+        depth <= 0
+    })?;
+    (end > 0).then_some(end + 1)
+}
+
+fn formula(m: &str) -> f64 {
+    let (mut width, mut index, mut rest) = (0.0, 0f64, m);
+    while let Some(c) = rest.chars().next() {
+        if c == '_' || c == '^' {
+            // One above the other.
+            rest = &rest[1..];
+            let len = group(rest).unwrap_or_else(|| token(rest));
+            index = index.max(0.7 * formula(rest[..len].trim_matches(['(', ')'])));
+            rest = &rest[len..];
+            continue;
+        }
+        width += std::mem::take(&mut index);
+        let (name, after) = rest.split_at(token(rest));
+        rest = after;
+        width += match (c, group(rest).filter(|_| c.is_alphabetic() && name.len() > 1)) {
+            (_, Some(len)) => {
+                let inside = formula(&rest[1..len - 1]);
+                rest = &rest[len..];
+                if name == "frac" { inside / 2.0 } else { inside }
+            }
+            (' ' | '&' | '\\', _) => 0.0,
+            ('=' | '<' | '>', _) => 1.2,
+            _ if c.is_alphabetic() => 0.6,
+            _ => name.chars().map(letter).sum(),
+        };
+    }
+    width + index
+}
+
+fn block(b: &Blk) -> f64 {
+    match b {
+        Blk::Par(v) => v.split(|i| matches!(i, Inl::Break)).map(line).fold(0.0, f64::max),
+        Blk::Table(t) => {
+            let (own, others) = t.widths(f64::INFINITY);
+            own + others
+        }
+        Blk::Aligned(_, v) => v.iter().map(block).fold(0.0, f64::max),
+        _ => 0.0,
+    }
+}
+
 impl Table {
+    /// The width in em of the columns that have one of their own, and of the others, a guess from their letters. A cell
+    /// over half as wide as the text around the table doesn't count, as it wraps, nor does a `\multicolumn`.
+    pub fn widths(&self, column: f64) -> (f64, f64) {
+        let own = |w: &String| {
+            let unit = w.find(|c: char| c.is_ascii_alphabetic() || c == '%').unwrap_or(w.len());
+            let em = match &w[unit..] {
+                "cm" => 2.6,
+                "mm" => 0.26,
+                "in" => 6.6,
+                "pt" => 0.09,
+                "em" => 1.0,
+                "%" => column / 100.0,
+                _ => 0.0,
+            };
+            w[..unit].parse().unwrap_or(0.0) * em
+        };
+        let own: Vec<Option<f64>> = self.cols.width.iter().map(|w| w.as_ref().map(own)).collect();
+        let mut widest = vec![0f64; self.cols.align.len()];
+        for row in &self.rows {
+            let mut x = 0;
+            for c in row {
+                let own = c.body.iter().map(block).fold(0.0, f64::max);
+                if let Some(w) = widest.get_mut(x).filter(|_| c.align.is_none() && own < column / 2.0) {
+                    *w = w.max(own);
+                }
+                x += c.cols.max(1);
+            }
+        }
+        let others = widest.iter().enumerate().filter(|(x, _)| !matches!(own.get(*x), Some(Some(_))));
+        (own.iter().flatten().sum(), others.map(|(_, w)| w + 1.0).sum())
+    }
+
     fn append(&mut self, mut part: Table) {
         let y = self.rows.len();
         self.rows.append(&mut part.rows);

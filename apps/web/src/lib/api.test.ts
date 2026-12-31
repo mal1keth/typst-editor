@@ -34,7 +34,7 @@ const requests: [() => Promise<unknown>, string, unknown?][] = [
   [() => api.files.delete("p", "a/b"), "DELETE /projects/p/files/a/b"],
   [() => api.files.move("p", "a", "b"), "POST /projects/p/move", { from: "a", to: "b" }],
   [() => api.files.duplicate("p", "a"), "POST /projects/p/duplicate", { from: "a" }],
-  [() => api.github.repos(), "GET /github/repos"],
+  [() => api.github.repos(2), "GET /github/repos?page=2"],
   [() => api.github.link("p", "o/r"), "POST /github/projects/p/github/link", { repoFullName: "o/r" }],
   [() => api.github.unlink("p"), "POST /github/projects/p/github/unlink"],
   [() => api.github.pullPreview("p"), "GET /github/projects/p/github/pull/preview"],

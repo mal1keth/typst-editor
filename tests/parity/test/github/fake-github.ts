@@ -181,7 +181,11 @@ export class FakeGithub {
       this.repos.get(mm[1] + '/' + mm[2]);
 
     if (req.method === 'GET') {
-      if (/\/user\/repos$/.test(p)) return { json: this.userRepos };
+      if (/\/user\/repos$/.test(p)) {
+        const size = Number(req.query.get('per_page') ?? 30);
+        const start = (Number(req.query.get('page') ?? 1) - 1) * size;
+        return { json: this.userRepos.slice(start, start + size) };
+      }
       if ((m = /\/repos\/([^/]+)\/([^/]+)\/git\/ref\/(.+)$/.exec(p))) {
         const repo = repoOf(m);
         if (!repo) return NOT_FOUND;
