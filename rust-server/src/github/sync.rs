@@ -32,7 +32,7 @@ pub fn git_blob_sha(bytes: &[u8]) -> String {
 }
 
 /// The files and the folder paths of a git tree response.
-fn tree_items(tree: &Value) -> (Vec<Blob>, Vec<String>) {
+pub fn tree_items(tree: &Value) -> (Vec<Blob>, Vec<String>) {
     let dirs = tree_entries(tree)
         .filter(|it| str_of(it, "type") == Some("tree"))
         .filter_map(|it| str_of(it, "path").filter(|p| !p.is_empty()).map(String::from))
@@ -48,6 +48,15 @@ pub async fn on_disk<T: Send + 'static>(
 ) -> Result<T, AppError> {
     let (storage, project_id) = (state.storage.clone(), project_id.to_string());
     blocking(move || f(&storage, &project_id)).await
+}
+
+/// The `project_files` rows of a downloaded commit.
+pub fn file_rows(blobs: &[Blob], dirs: &[String], sizes: &HashMap<String, u64>) -> Vec<FileRow> {
+    blobs
+        .iter()
+        .map(|(path, _)| (path.clone(), false, Some(sizes.get(path).copied().unwrap_or(0) as i64)))
+        .chain(dirs.iter().map(|d| (d.clone(), true, Some(0))))
+        .collect()
 }
 
 /// The history entry of a pull, if it changed any text; best effort.
@@ -66,7 +75,7 @@ pub async fn record_pull(state: &AppState, project_id: &str, user_id: &str, file
 }
 
 /// Makes the project what the commit holds. What that replaces or removes goes into the history first (D-511.1), by
-/// the user and with the verb of `record`, which has the project's guard too; None for a new project.
+/// the user and with the verb of `record`, which has the project's guard too; None records nothing.
 pub async fn full_import(
     state: &AppState,
     gh: &GithubClient,
@@ -82,11 +91,7 @@ pub async fn full_import(
     let staging = Staging::new(&state.storage)?;
     let sizes = download(gh, owner, repo, &blobs, &staging).await?;
     let file_count = blobs.len();
-    let rows: Vec<FileRow> = blobs
-        .iter()
-        .map(|(path, _)| (path.clone(), false, Some(sizes.get(path).copied().unwrap_or(0) as i64)))
-        .chain(dirs.iter().map(|d| (d.clone(), true, Some(0))))
-        .collect();
+    let rows = file_rows(&blobs, &dirs, &sizes);
 
     let recorded = record.is_some();
     if let Some((guard, ..)) = record {

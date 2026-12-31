@@ -1,6 +1,9 @@
 import { createHash } from 'node:crypto';
 import { expect } from 'vitest';
 import type { GithubMock } from '../../src/github-mock.js';
+import { request } from '../../src/http.js';
+import type { TestServer } from '../../src/server.js';
+import { sleep } from '../../src/util.js';
 
 export interface TreeEntry {
   path: string;
@@ -59,6 +62,16 @@ export function checkAuth(reqs: FakeRequest[], token: string): void {
   for (const r of reqs) {
     expect(r.headers.authorization).toMatch(new RegExp('^(token|bearer) ' + token + '$', 'i'));
     expect(r.headers['user-agent']).toBeTruthy();
+  }
+}
+
+/** Waits until none of the account's imports runs; the errors of those that failed. */
+export async function importsDone(server: TestServer, cookie: string): Promise<string[]> {
+  for (;;) {
+    const res = await request(server, 'GET', '/api/github/imports', { cookie });
+    const imports = res.json<Array<{ error: string | null }>>();
+    if (imports.every((i) => i.error !== null)) return imports.map((i) => i.error!);
+    await sleep(50);
   }
 }
 
