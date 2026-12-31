@@ -121,8 +121,10 @@ async fn a_thread_is_answered_resolved_and_reopened() {
     assert_eq!(threads[0]["words"], json!(["some ", "text", ""]));
 
     let anchor = json!({ "lineage": "M", "start": [2, 0], "end": [2, 3] });
-    let (_, v) = send(&st, "owner", "PATCH", &uri, json!({ "anchor": anchor })).await;
-    assert_eq!(v["threads"][0]["anchor"], anchor);
+    let place = json!({ "anchor": anchor, "words": ["some ", "new text", ""] });
+    let (_, v) = send(&st, "owner", "PATCH", &uri, place.clone()).await;
+    assert_eq!((&v["threads"][0]["anchor"], &v["threads"][0]["words"]), (&place["anchor"], &place["words"]));
+    assert_eq!(send(&st, "owner", "PATCH", &uri, json!({ "anchor": anchor, "words": ["", "", ""] })).await.0, 400);
 }
 
 #[tokio::test]
@@ -295,6 +297,6 @@ async fn sockets_that_may_edit_hear_of_a_change_and_view_links_do_not() {
         }
         texts
     };
-    assert_eq!(heard(&mut editor), [format!(r#"{{"thread":{id},"type":"comments"}}"#), r#"{"thread":null,"type":"comments"}"#.into()]);
+    assert_eq!(heard(&mut editor), [format!(r#"{{"type":"comments","thread":{id}}}"#), r#"{"type":"comments","thread":null}"#.into()]);
     assert!(heard(&mut viewer).is_empty() && heard(&mut elsewhere).is_empty());
 }

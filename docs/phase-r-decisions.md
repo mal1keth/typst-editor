@@ -2805,8 +2805,8 @@ Decision:
    Rows go with the project. Ids are never used again.
 2. The place is an anchor, `{lineage, start, end}`: the Yjs ids of the first and last character, in the document of that lineage (D-512). An
    anchor is good only as long as that document's state is, so the words are stored too, with up to 64 characters on each side. The browser sets
-   both, and the server checks only their form: who can send a wrong anchor can also change the text. A tab that finds a passage under a new
-   lineage stores its new anchor (`PATCH` with `anchor`). How it finds one is the app's decision, D-541.
+   both, and the server checks only their form: who can send a wrong anchor can also change the text. A tab that finds a passage elsewhere, or
+   finds it changed, stores its new anchor and words (`PATCH` with both). How it finds one is the app's decision, D-541.
 3. Who could open an editing socket may read and write comments, by the same function (`authorize_ws`): a write link is enough, a view link, an
    invitation and somebody removed get 403. Only the author changes a comment. The author deletes it, but a thread with replies of others only an
    owner or admin can delete. Visitors without an account can't be told apart, so theirs can only be deleted by an owner or admin.

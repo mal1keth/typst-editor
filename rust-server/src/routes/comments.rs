@@ -7,7 +7,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{get, patch};
 use axum::{Json, Router};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, params_from_iter, Connection, OptionalExtension};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -55,7 +55,6 @@ struct Anchor {
 #[serde(untagged)]
 enum New {
     Reply { thread: i64, body: String },
-    /// `words`: the passage, between what stood before and after it.
     Thread { path: String, anchor: Anchor, words: [String; 3], body: String },
 }
 
@@ -65,7 +64,8 @@ enum Change {
     Edit { body: String },
     /// `seen`: the last comment of the thread the person had before them.
     Resolve { resolved: bool, seen: i64 },
-    Move { anchor: Anchor },
+    /// Where a tab finds the passage now, and how it reads.
+    Move { anchor: Anchor, words: [String; 3] },
 }
 
 fn parse<T: DeserializeOwned>(body: Value) -> Result<T, AppError> {
@@ -87,6 +87,15 @@ fn checked_anchor(a: &Anchor) -> Result<String, AppError> {
         return Err(bad("Invalid comment"));
     }
     Ok(json!(a).to_string())
+}
+
+/// The words as they are stored: the passage, between what stands before and after it.
+fn checked_words(words: &[String; 3]) -> Result<String, AppError> {
+    let [before, passage, after] = words;
+    if passage.is_empty() || js_len(passage) > MAX_WORDS || js_len(before).max(js_len(after)) > MAX_CONTEXT {
+        return Err(bad("Invalid comment"));
+    }
+    Ok(json!(words).to_string())
 }
 
 fn deleted() -> AppError {
@@ -241,15 +250,12 @@ async fn add(
     let (thread, body, place) = match parse(body)? {
         New::Reply { thread, body } => (Some(thread), body, None),
         New::Thread { path, anchor, words, body } => {
-            let [before, passage, after] = &words;
-            if passage.is_empty() || js_len(passage) > MAX_WORDS || js_len(before).max(js_len(after)) > MAX_CONTEXT {
-                return Err(bad("Invalid comment"));
-            }
+            let words = checked_words(&words)?;
             _lock = Some(state.lock_project(&id).await?);
             if !state.storage.file_path(&id, &path)?.is_file() {
                 return Err(file_not_found());
             }
-            (None, body, Some((canonical_path(&path), checked_anchor(&anchor)?, json!(words).to_string())))
+            (None, body, Some((canonical_path(&path), checked_anchor(&anchor)?, words)))
         }
     };
     let body = checked_body(&body)?;
@@ -297,24 +303,25 @@ async fn change(
     JsonBody(body): JsonBody,
 ) -> Result<Json<Value>, AppError> {
     let who = access(&state, &headers, &id, &q).await?;
-    let (column, value, seen) = match parse(body)? {
+    let (set, values, seen) = match parse(body)? {
         Change::Edit { body } => {
             let body = checked_body(&body)?;
             let old = "SELECT octet_length(body) FROM comments WHERE id = ?1 AND project_id = ?2";
             let old: Option<i64> = state.db.query_opt(old, (comment, id.clone()), |r| r.get(0)).await?;
             room_for(&state, &id, body.len() as u64, old.unwrap_or(0) as u64).await?;
-            ("body", Some(body), None)
+            ("body = ?1, edited_at = ?2", vec![Some(body), Some(now_iso())], None)
         }
-        Change::Resolve { resolved, seen } => ("resolved_at", resolved.then(now_iso), resolved.then_some(seen)),
-        Change::Move { anchor } => ("anchor", Some(checked_anchor(&anchor)?), None),
+        Change::Resolve { resolved, seen } => ("resolved_at = ?1", vec![resolved.then(now_iso)], resolved.then_some(seen)),
+        Change::Move { anchor, words } => {
+            ("anchor = ?1, words = ?2", vec![Some(checked_anchor(&anchor)?), Some(checked_words(&words)?)], None)
+        }
     };
     write(&state, id, who, move |c, id, who| {
         let (thread, starts, mine) = find(c, id, comment, who)?;
-        if column == "body" {
+        if set.starts_with("body") {
             if !mine {
                 return Err(AppError::json(StatusCode::FORBIDDEN, "Only its author can change a comment"));
             }
-            c.execute("UPDATE comments SET edited_at = ?2 WHERE id = ?1", params![comment, now_iso()])?;
         } else if !starts {
             return Err(bad("Invalid comment"));
         }
@@ -325,7 +332,7 @@ async fn change(
                 return Err(AppError::json_code(StatusCode::CONFLICT, newer, "new_reply"));
             }
         }
-        c.execute(&format!("UPDATE comments SET {column} = ?2 WHERE id = ?1"), params![comment, value])?;
+        c.execute(&format!("UPDATE comments SET {set} WHERE id = {comment}"), params_from_iter(values))?;
         Ok(thread)
     })
     .await
