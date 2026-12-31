@@ -48,7 +48,8 @@ relief with no sockets), reset (see Refusals) or discard (the file was deleted, 
 4. **Budgets** (`budget.rs`, AB:34-47 copied): session 2,000 ms / 200 ms/s, identity 6,000 / 600, process
    cores × 2,000 ms / 700 ms/s per core (D-070, D-093.3; `YJS_PROCESS_BUDGET_CORES`). A frame is charged its own
    full time (D-093); the process bucket also charges what it waited, and sheds the identity
-   that spent most in the last 10 s. Every frame is charged, at least 20 µs (D-083.4). Identities are per account,
+   that spent most in the last 10 s. Every frame is charged, at least 20 µs (D-083.4). The time a
+   frame's writes to the document's file take is charged to nobody (D-512). Identities are per account,
    per share link (`links:<minter>:<linkId>`, with a parent `links:<minter>` of 4 buckets) and per reader
    (`read:user:<id>`, `read:link:<id>`) (D-086). Strikes (D-074): an identity's first costly frame in 5 minutes resets
    the document, its second closes only the sender and starts a 5-minute cooldown.

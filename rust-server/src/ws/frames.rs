@@ -69,6 +69,8 @@ pub(super) struct Measured {
     /// D-093.1: the time `prove` waited for an apply slot and the pipe, not the mirror's own apply:
     /// charged to the process bucket only.
     pub(super) wait: Duration,
+    /// D-512: the time the document's file took to write: charged to nobody.
+    pub(super) disk: Duration,
     /// D-093.2: the apply time at 1× the estimate predicted, and whether that placed the frame in
     /// LARGE (for the `yjs_frame` debug line).
     pub(super) predicted_ms: f64,
@@ -76,11 +78,12 @@ pub(super) struct Measured {
 }
 
 /// What one update frame is charged: `rest_ms` is the frame's time after the scan, minus
-/// the mirror reload that `prove` already charged to another identity and minus its wait for an
-/// apply slot (D-093.1), which is `wait_ms`.
+/// the mirror reload that `prove` already charged to another identity, minus the writes to the
+/// document's file (a slow disk is not the typist's doing) and minus its wait for an apply slot
+/// (D-093.1), which is `wait_ms`.
 pub(super) fn frame_parts(parse_ms: f64, total_ms: f64, m: &Measured) -> FrameParts {
-    let (scan_ms, rebuild_ms) = (ms(m.scan), ms(m.rebuild));
-    let rest = (total_ms - scan_ms - rebuild_ms).max(0.0);
+    let scan_ms = ms(m.scan);
+    let rest = (total_ms - scan_ms - ms(m.rebuild) - ms(m.disk)).max(0.0);
     let wait_ms = ms(m.wait).min(rest);
     // D-119.2: a frame predicted above large_frame_ms (D-093.2) is expensive in the spend record.
     FrameParts { parse_ms, scan_ms, rest_ms: rest - wait_ms, wait_ms, expensive: m.large }
@@ -274,7 +277,9 @@ impl Actor {
         let started = Instant::now();
         let conn_id = self.conns[i].id;
         let mut measured = Measured::default();
+        let waited = self.journal.waited();
         self.update_path(i, data, restore, seq, ref_, &mut measured);
+        measured.disk = self.journal.waited() - waited;
         let took_ms = ms(started.elapsed());
         // The process budget is charged the wait for an apply slot too.
         let parts = with_floor(frame_parts(ms(parse), took_ms, &measured));
@@ -284,7 +289,7 @@ impl Actor {
         let c = &self.conns[i];
         tracing::debug!(
             target: "yjs_frame",
-            "frame of {} B from session {}: predicted {:.1} ms, large {}, parse {:.1} scan {:.1} rest {:.1} wait {:.1} rebuild {:.1} ms",
+            "frame of {} B from session {}: predicted {:.1} ms, large {}, parse {:.1} scan {:.1} rest {:.1} wait {:.1} rebuild {:.1} disk {:.1} ms",
             data.len(),
             session_tag(&c.seq_key),
             measured.predicted_ms,
@@ -293,13 +298,15 @@ impl Actor {
             parts.scan_ms,
             parts.rest_ms,
             parts.wait_ms,
-            ms(measured.rebuild)
+            ms(measured.rebuild),
+            ms(measured.disk)
         );
         if started.elapsed() > self.env.limits.slow_update {
             tracing::warn!(
-                "Yjs: an update from session {} took {} ms to check and apply for {:?} in project {}",
+                "Yjs: an update from session {} took {} ms to check and apply ({} ms of it the disk) for {:?} in project {}",
                 session_tag(&c.seq_key),
                 took_ms.round(),
+                ms(measured.disk).round(),
                 self.env.file_path,
                 self.env.project_id
             );
