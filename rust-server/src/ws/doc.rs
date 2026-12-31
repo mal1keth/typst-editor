@@ -184,7 +184,7 @@ struct Conn {
     queued: Arc<std::sync::atomic::AtomicUsize>,
     /// `ConnInit::heard`.
     heard: Arc<std::sync::atomic::AtomicBool>,
-    /// D-551: pings in a row without a sign of life.
+    /// D-551: pings sent since the last sign of life.
     unanswered: u32,
     read_only: bool,
     user: Option<WsUser>,
@@ -1151,7 +1151,7 @@ impl Actor {
         }
     }
 
-    /// D-551: runs while anybody here has a cursor.
+    /// D-551: runs while anybody here has a cursor or a ping to answer.
     pub(super) fn arm_ping(&mut self) {
         if self.ping_due.is_none() {
             self.ping_due = self.arm(Instant::now() + self.env.limits.cursor_ping_every, || DocCmd::PingTimer);
@@ -1159,24 +1159,28 @@ impl Actor {
     }
 
     /// D-551: a socket that let `MAX_UNANSWERED` pings pass has lost its connection: its cursor goes, and it is closed.
+    /// So is one whose cursor went meanwhile (its tab is back on a new socket): the unanswered ping would keep it for long.
     fn on_ping_timer(&mut self) {
         if !Self::due(&mut self.ping_due) || self.phase != Phase::Live {
             return;
         }
         for i in 0..self.conns.len() {
             let c = &mut self.conns[i];
-            if c.closed || c.cursor.is_none() {
+            if c.heard.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                c.unanswered = 0;
+            }
+            if c.closed || (c.cursor.is_none() && c.unanswered == 0) {
                 continue;
             }
-            c.unanswered = if c.heard.swap(false, std::sync::atomic::Ordering::Relaxed) { 0 } else { c.unanswered + 1 };
             if c.unanswered < MAX_UNANSWERED {
+                c.unanswered += 1;
                 let _ = c.out.send(Out::Ping);
             } else {
                 self.drop_cursor(i);
                 self.close(i, CLOSE_TRY_AGAIN, proto::LOST);
             }
         }
-        if self.conns.iter().any(|c| c.cursor.is_some()) {
+        if self.conns.iter().any(|c| !c.closed && (c.cursor.is_some() || c.unanswered > 0)) {
             self.arm_ping();
         }
     }

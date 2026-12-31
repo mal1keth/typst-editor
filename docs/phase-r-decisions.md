@@ -2801,12 +2801,13 @@ Modern as text, Noto Sans, math in bold text, and signs like ✓, which come fro
 
 ## D-551: The cursor of a lost connection goes within a minute
 Decision (ends D-502's known limit):
-1. A socket whose cursor others can see is pinged every 15 s. Browsers answer by themselves, also in a tab in the background. Any message
+1. A socket whose cursor others can see is pinged every 15 s. Browsers answer by themselves, unless the system has suspended the tab. Any message
    counts as an answer. After three pings without one the others are told that the cursor left, and the socket is closed 1013
    "Connection lost; reconnect". So a cursor goes 45 to 60 s after the last sign of life; the avatar once the closed connection is dropped, up to 30 s later.
 2. A poor line that is silent for less than 45 s changes nothing, so cursors don't flicker. After a longer silence the tab reconnects, merges as after
    any drop, and its cursor is back.
 3. Only sockets with a cursor are pinged: a tab that is alone, one that is still loading a large document and a reader cost nothing and are never cut.
+   A socket that has a ping to answer is asked on without its cursor too: its tab may be back on a new connection, and the ping would keep the old one.
 Before, nothing asked: with somebody else typing, the unsent data was tried again for about 15 minutes (Linux's `tcp_retries2`); in a quiet
 file the proxy's TCP keepalive ended it after some 2.5 minutes. Both are the defaults of Linux and Go, not measured on the live site.
 Limits: the avatar of a vanished tab without a cursor stays as long as before. A tab that needs more than 45 s for one message, up or down, is cut once.

@@ -49,7 +49,7 @@ export function openSocket<Msg>(
   const url = `${server.wsBase}${opts.path}${query.length > 0 ? `?${query.join("&")}` : ""}`;
   const headers: Record<string, string> = opts.cookie === undefined ? {} : { Cookie: opts.cookie };
   if (opts.realIp !== undefined) headers["X-Real-IP"] = opts.realIp;
-  const ws = new WebSocket(url, { headers, autoPong: opts.autoPong });
+  const ws = new WebSocket(url, { headers, autoPong: opts.autoPong ?? true });
   ws.on("close", beforeStop(() => ws.terminate()));
 
   const messages: Msg[] = [];

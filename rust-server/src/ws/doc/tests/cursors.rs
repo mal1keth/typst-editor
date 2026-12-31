@@ -128,9 +128,23 @@ async fn a_lost_connection_loses_its_cursor() {
             _ => {}
         }
     }
-    assert_eq!(pings, 2, "two more after the last answered one");
+    assert_eq!(pings, 3, "after the last answered one");
     // The one without a cursor was never asked.
     assert!(!a.seen.iter().any(|o| matches!(o, Out::Ping)));
+    shutdown(&tx).await;
+}
+
+/// D-551: a tab that came back on a new socket while a ping on the old one was unanswered.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_connection_is_closed_also_once_its_tab_is_back() {
+    let w = world();
+    let tx = spawn_doc(&w, 1, 60_000, 60_000, "cursor_ping_every=100");
+    let _b = v3(&tx, 1, Some("v"), Permission::Write).await;
+    let mut old = v3(&tx, 2, Some("u"), Permission::Write).await;
+    send(&tx, &old, cursor(1));
+    while !matches!(old.next().await, Out::Ping) {}
+    let _new = v3_again(&tx, 3, &old).await;
+    assert_eq!(old.next_of("never").await, Err((CLOSE_TRY_AGAIN, proto::LOST.to_owned())));
     shutdown(&tx).await;
 }
 
