@@ -2818,14 +2818,17 @@ Modern as text, Noto Sans, math in bold text, and signs like ✓, which come fro
 Decision:
 1. A passage is found by its anchor while the document has the anchor's lineage: from its first to its last character, or what is left between them.
    Text typed inside belongs to it, text typed at its edges doesn't. With nothing left there is no mark, and the thread stays in the list.
-2. Under another lineage, or with nothing left, it is found by its words: only where they stand together with the text that was around them, once in the
+2. When its first character is gone, what somebody put in that place would count as inside. So then only the end of it that is also in the stored words
+   is marked. With 2,000 characters more than its words it isn't taken from the anchor at all: an outside change can put a chapter between two characters.
+3. Under another lineage, or with nothing left, it is found by its words: only where they stand together with the text that was around them, once in the
    file, and with at least 64 characters of such text (or if it is the whole file). Anything less certain gets no mark: none is better than one on the wrong text.
-3. A tab that finds a passage where the stored anchor doesn't lead stores the new one, each only once. That is so for a new lineage, and after an undo of a
-   deletion: Yjs gives the text new ids, and only the tab that undid it knows which. It does so once the document is changed. Until then the words
-   lead there as well, and a document nobody changes has a new lineage each time it is opened, which would be a write for every comment.
-4. A passage that has become over 2,000 characters longer than its words is not taken from the anchor. An outside change replaces everything from the first to
-   the last difference, so a comment's last character can end up behind a text that is not its own.
-5. The list is in the file pane, as GitHub is, with the open file's threads first and in the order of its text. The marks are one CodeMirror extension, placed
-   anew half a second after typing stops and moved with the text until then. Comments are shown as plain text.
-Limits: with a new lineage and changed text near it, a passage loses its mark for good. A reply being written is lost when the list is closed or somebody deletes
-its thread. A comment covers at most 2,000 characters of a longer selection.
+4. A tab stores a new anchor when the old one doesn't lead there for everybody. That is so for a new lineage, and after an undo of a deletion: Yjs
+   gives the text new ids, and only the tab that undid it knows which. Only a tab that has edited the document does it. Until then the words lead there as
+   well, and a document nobody changes has a new lineage each time it is opened, which would be a write for every comment.
+5. A tab that opens a file and finds a whole passage that reads differently than its stored words stores the new ones. So they are as fresh as the last opening.
+6. All threads are found in one walk over the document's pieces, half a second after typing stops. Until then the marks move with the text. The list is in the
+   file pane, as GitHub is, with the open file's threads first and in the order of its text. Comments are shown as plain text.
+Limits: a passage whose first word is replaced keeps its mark only from the next word on. If the text of a passage or near it was changed since the file was
+last opened, and the document then gets a new lineage, the mark is lost for good. A comment or reply being written is lost when the list is closed, and a
+reply when somebody deletes its thread. A comment covers at most 2,000 characters of a longer selection. On Windows with a German keyboard Ctrl+Alt+M types µ;
+the button in the format bar does the same.

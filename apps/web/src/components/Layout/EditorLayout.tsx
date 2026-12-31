@@ -925,29 +925,33 @@ export function EditorLayout({
     [popup, narrow, hidePreview, setMobileView, showInPreview],
   );
 
-  const mayComment = !readOnly && !templateSlug && loadedKey === loadKey;
-  const comments = useComments(projectId, shareToken, mayComment, activeCollab);
+  const mayEdit = !readOnly && !templateSlug && loadedKey === loadKey;
+  const comments = useComments(projectId, shareToken, mayEdit, activeCollab);
+  const mayComment = mayEdit && !comments.denied;
   const { threads, move: onMoved } = comments;
   const [selectedThread, setSelectedThread] = useState<number | null>(null);
   const [reveal, setReveal] = useState<CommentsInEditor["reveal"]>(null);
   const [draft, setDraft] = useState<(CommentPlace & { path: string }) | null>(null);
-  const [placed, setPlaced] = useState<number[]>([]);
-  const onPlaced = useCallback((ids: number[]) => setPlaced((now) => (String(now) === String(ids) ? now : ids)), []);
+  const [placed, setPlaced] = useState<number[] | null>(null);
+  const onPlaced = useCallback((ids: number[] | null) => setPlaced((now) => (String(now) === String(ids) ? now : ids)), []);
+  const fileThreads = useMemo(() => threads.filter((t) => t.path === activeFilePath), [threads, activeFilePath]);
   /** The selection gets a new comment; otherwise the list opens, at the thread the cursor is in. */
   const onComment = useCallback(() => {
     const path = useProjectStore.getState().activeFilePath;
     const { place, thread } = editorHandleRef.current?.commentTarget() ?? { place: null, thread: null };
-    setDraft(place && path ? { ...place, path } : null);
+    if (place && path) setDraft({ ...place, path });
     setSelectedThread(thread);
     setShowGitHub(false);
     setShowComments(true);
     setSidebarCollapsed(false);
+    // Once it is there.
+    if (thread !== null) setTimeout(() => document.querySelector<HTMLElement>(`[data-thread="${thread}"]`)?.focus());
   }, []);
   const commentsInEditor = useMemo(
     () =>
       mayComment
         ? {
-            threads: threads.filter((t) => t.path === activeFilePath && !t.resolved),
+            threads: fileThreads,
             selected: showComments ? selectedThread : null,
             reveal,
             onRevealed: () => setReveal(null),
@@ -957,7 +961,7 @@ export function EditorLayout({
             onMoved,
           }
         : undefined,
-    [mayComment, threads, activeFilePath, showComments, selectedThread, reveal, onComment, onPlaced, onMoved],
+    [mayComment, fileThreads, showComments, selectedThread, reveal, onComment, onPlaced, onMoved],
   );
 
   const goToSource = (path: string, offset: number, compiledText: string) => {

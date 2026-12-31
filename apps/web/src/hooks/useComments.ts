@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { api, ApiError, type CommentAnchor, type Comments } from "@/lib/api";
+import type { CommentPlace } from "@/components/Editor/commentMarks";
+import { api, ApiError, type Comments } from "@/lib/api";
 import { textSource, type CollabState } from "@/lib/collaboration/yjs-setup";
 
 const NONE: Comments = { threads: [], admin: false };
@@ -10,6 +11,8 @@ const NONE: Comments = { threads: [], admin: false };
  */
 export function useComments(projectId: string, shareToken: string | undefined, enabled: boolean, collab: CollabState | null) {
   const [comments, setComments] = useState(NONE);
+  /** The server gives them no comments after all: somebody who joined by a view link, or was removed. */
+  const [denied, setDenied] = useState(false);
   // What to read next; null: everything. One read at a time, so that an older answer never comes last.
   const wanted = useRef(new Set<number | null>());
   const reading = useRef(false);
@@ -34,9 +37,13 @@ export function useComments(projectId: string, shareToken: string | undefined, e
         else wanted.current.delete(next);
         try {
           take(next, await api.comments.list(projectId, shareToken, next));
+          setDenied(false);
         } catch (e) {
           // No longer allowed. After any other failure the next sync reads them all.
-          if (e instanceof ApiError && e.status === 403) setComments(NONE);
+          if (e instanceof ApiError && e.status === 403) {
+            setComments(NONE);
+            setDenied(true);
+          }
         }
       }
       reading.current = false;
@@ -55,33 +62,39 @@ export function useComments(projectId: string, shareToken: string | undefined, e
   /** Runs a write to `thread` (null: it starts one) and returns the thread's id. */
   const write = useCallback(
     async (thread: number | null, action: Promise<Comments>) => {
+      let id = thread;
       try {
         const answer = await action;
-        const id = thread ?? answer.threads[0].id;
+        id ??= answer.threads[0].id;
         take(id, answer);
         return id;
-      } catch (e) {
-        // Somebody replied, or deleted it: show that.
-        if (thread !== null) void refresh(thread);
-        throw e;
+      } finally {
+        // An older answer may be under way and come later. After a failure: somebody replied, or deleted it.
+        if (id !== null) void refresh(id);
       }
     },
     [take, refresh],
   );
 
-  // Two tabs that see different texts for a moment must not move a thread to and fro: each anchor is sent once.
+  // One after another, and each anchor once: two tabs that see different texts for a moment must not move a thread to and fro.
   const sent = useRef(new Set<string>());
+  const moving = useRef<Promise<unknown>>(Promise.resolve());
   const move = useCallback(
-    (id: number, anchor: CommentAnchor) => {
-      const key = `${id} ${JSON.stringify(anchor)}`;
+    (id: number, place: CommentPlace) => {
+      const key = `${id} ${JSON.stringify(place.anchor)}`;
       if (sent.current.has(key)) return;
       sent.current.add(key);
-      write(id, api.comments.change(projectId, shareToken, id, { anchor })).catch((e) => {
-        if (!(e instanceof ApiError)) sent.current.delete(key); // offline
+      moving.current = moving.current.then(async () => {
+        try {
+          take(id, await api.comments.change(projectId, shareToken, id, place));
+        } catch (e) {
+          // Offline, or too many writes for now: again when the marks are placed next.
+          if (!(e instanceof ApiError) || e.status === 429) sent.current.delete(key);
+        }
       });
     },
-    [projectId, shareToken, write],
+    [projectId, shareToken, take],
   );
 
-  return { ...comments, refresh, write, move };
+  return { ...comments, denied, refresh, write, move };
 }

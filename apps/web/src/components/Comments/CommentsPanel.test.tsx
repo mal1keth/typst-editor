@@ -22,6 +22,8 @@ const thread = (id: number, more: Partial<CommentThread> = {}, replies: Partial<
   ...more,
 });
 const only = (...threads: CommentThread[]): Comments => ({ threads, admin: false });
+/** What the server has. */
+let stored: CommentThread[];
 
 let root: Root;
 let host: HTMLElement;
@@ -54,6 +56,8 @@ beforeEach(() => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   Element.prototype.scrollIntoView = () => {};
   props = {};
+  stored = [];
+  vi.spyOn(api.comments, "list").mockImplementation(async (_p, _token, thread) => only(...stored.filter((t) => thread === null || t.id === thread)));
   host = document.body.appendChild(document.createElement("div"));
   root = createRoot(host);
 });
@@ -65,34 +69,39 @@ afterEach(() => {
 });
 
 it("lists the open file's threads in the order of its text, says why one has no mark, and shows text as text", async () => {
-  vi.spyOn(api.comments, "list").mockResolvedValue(
-    only(thread(10), thread(20, {}, [{ body: "<img src=x onerror=alert(1)>" }]), thread(30), thread(40, { path: "b.typ" }), thread(50, { path: "gone.typ" }), thread(60, { resolved: true })),
-  );
+  stored = [thread(10), thread(20, {}, [{ body: "<img src=x onerror=alert(1)>" }]), thread(30), thread(40, { path: "b.typ" }), thread(50, { path: "gone.typ" }), thread(60, { resolved: true })];
   await render();
   expect(cards().map((c) => c.dataset.thread)).toEqual(["20", "10", "30", "40", "50"]);
   expect(cards()[2].textContent).toContain("no longer marked");
+  expect(cards().map((c) => c.querySelector("button")!.disabled)).toEqual([false, false, true, false, true]);
   expect(cards()[4].textContent).toContain("gone.typ, no longer in the project");
   expect(host.querySelector("img")).toBeNull();
   expect(cards()[0].textContent).toContain("<img src=x onerror=alert(1)>");
   expect(cards()[0].getAttribute("aria-label")).toBe("Ann on “words 20”");
   await click("Resolved");
   expect(cards().map((c) => c.dataset.thread)).toEqual(["60"]);
+  // While the marks aren't placed yet, nothing is said to be gone.
+  props = { placed: null };
+  await render();
+  await click("Open");
+  expect(host.textContent).not.toContain("no longer marked");
 });
 
 it("reads one thread when the server says that it changed, and all after a sync", async () => {
-  const list = vi.spyOn(api.comments, "list").mockResolvedValue(only(thread(10), thread(20)));
+  const list = vi.mocked(api.comments.list);
+  stored = [thread(10), thread(20)];
   await render("tok");
   list.mockClear();
-  list.mockResolvedValueOnce(only(thread(10, {}, [{ body: "new" }])));
+  stored = [thread(10, {}, [{ body: "new" }]), thread(20, {}, [{ body: "not told of" }])];
   await act(async () => (socket.comments(10), await settled()));
   expect(list.mock.calls).toEqual([["p", "tok", 10]]);
   expect(cards()).toHaveLength(2);
   expect(cards()[1].textContent).toContain("new");
-  // Deleted.
-  list.mockResolvedValueOnce(only());
+  expect(cards()[0].textContent).not.toContain("not told of");
+  stored = [thread(10)];
   await act(async () => (socket.comments(20), await settled()));
   expect(cards().map((c) => c.dataset.thread)).toEqual(["10"]);
-  list.mockResolvedValueOnce(only(thread(70)));
+  stored = [thread(70)];
   await act(async () => (socket.sync(), await settled()));
   expect(list).toHaveBeenLastCalledWith("p", "tok", null);
   expect(cards().map((c) => c.dataset.thread)).toEqual(["70"]);
@@ -102,8 +111,8 @@ it("reads one thread when the server says that it changed, and all after a sync"
   expect(cards()).toHaveLength(0);
 });
 
-it("keeps what was written when sending fails, and shows the reply that kept a thread from being resolved", async () => {
-  const list = vi.spyOn(api.comments, "list").mockResolvedValue(only(thread(10)));
+it("keeps what was written when sending fails or the thread is resolved meanwhile", async () => {
+  stored = [thread(10)];
   await render();
   const reply = vi.spyOn(api.comments, "reply").mockRejectedValueOnce(new Error("Failed to fetch"));
   await click("Reply");
@@ -111,14 +120,21 @@ it("keeps what was written when sending fails, and shows the reply that kept a t
   await type("my answer");
   await click("Reply", host.querySelector("form")!);
   expect(host.textContent).toContain("Failed to fetch");
+  stored = [thread(10, { resolved: true })];
+  await act(async () => (socket.comments(10), await settled()));
   expect(host.querySelector("textarea")!.value).toBe("my answer");
-  reply.mockResolvedValueOnce(only(thread(10, {}, [{ body: "my answer", mine: true }])));
+  stored = [thread(10, {}, [{ body: "my answer", mine: true }])];
+  reply.mockResolvedValueOnce(only(...stored));
   await click("Reply", host.querySelector("form")!);
   expect(host.querySelector("textarea")).toBeNull();
   expect(document.activeElement).toBe(cards()[0]);
+});
 
+it("shows the reply that kept a thread from being resolved", async () => {
+  stored = [thread(10, {}, [{ body: "one" }])];
+  await render();
+  stored = [thread(10, {}, [{ body: "one" }, { body: "wait" }])];
   const change = vi.spyOn(api.comments, "change").mockRejectedValueOnce(new ApiError("Somebody has just replied.", 409, "new_reply"));
-  list.mockResolvedValue(only(thread(10, {}, [{ body: "my answer" }, { body: "wait" }])));
   await click("Resolve");
   expect(change).toHaveBeenLastCalledWith("p", undefined, 10, { resolved: true, seen: 11 });
   expect(host.textContent).toContain("Somebody has just replied.");
@@ -126,16 +142,20 @@ it("keeps what was written when sending fails, and shows the reply that kept a t
 });
 
 it("offers to change and delete only what the server allows, and starts a thread from a draft", async () => {
-  vi.spyOn(api.comments, "list").mockResolvedValue(only(thread(10, {}, [{ mine: true }]), thread(20, {}, [])));
-  const draft = { path: "main.typ", anchor: { lineage: "L", start: [1, 3], end: [1, 4] }, words: ["a", "picked", "b"] } as const;
-  props = { draft: draft as never, onDraftEnd: vi.fn(), onSelect: vi.fn() };
+  stored = [thread(10, {}, [{ mine: true }]), thread(20)];
+  const draft = (word: string) => ({ path: "main.typ", anchor: { lineage: "L", start: [1, 3], end: [1, word.length] }, words: ["a", word, "b"] }) as never;
+  props = { draft: draft("picked"), onDraftEnd: vi.fn(), onSelect: vi.fn() };
   await render();
   const count = (text: string) => [...host.querySelectorAll("button")].filter((b) => b.textContent === text).length;
   expect([count("Edit"), count("Delete")]).toEqual([1, 1]);
-  const start = vi.spyOn(api.comments, "start").mockResolvedValue(only(thread(90)));
   await type("look here");
+  // Another passage is picked: the text goes along.
+  props = { ...props, draft: draft("another") };
+  await render();
+  expect(document.activeElement).toBe(host.querySelector("textarea"));
+  const start = vi.spyOn(api.comments, "start").mockImplementation(async () => only(...(stored = [thread(90)])));
   await click("Comment");
-  expect(start).toHaveBeenCalledWith("p", undefined, { ...draft, body: "look here" });
+  expect(start).toHaveBeenCalledWith("p", undefined, { ...(draft("another") as object), body: "look here" });
   expect(props.onDraftEnd).toHaveBeenCalled();
   expect(props.onSelect).toHaveBeenCalledWith(90);
 });

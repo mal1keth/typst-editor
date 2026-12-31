@@ -91,8 +91,8 @@ interface Props {
   activeFilePath: string | null;
   /** The project's files. */
   paths: string[];
-  /** The threads marked in the open file, in the order of its text. */
-  placed: number[];
+  /** The threads found in the open file, in the order of its text; null while that isn't known. */
+  placed: number[] | null;
   selected: number | null;
   onSelect: (id: number | null) => void;
   /** Shows the passage in the editor. */
@@ -123,6 +123,10 @@ export function CommentsPanel({ projectId, shareToken, comments, activeFilePath,
   useEffect(() => {
     listRef.current?.querySelector(`[data-thread="${selected}"]`)?.scrollIntoView({ block: "nearest" });
   }, [selected, filter]);
+  // Another passage was picked: what is written already goes along.
+  useEffect(() => {
+    if (draft) listRef.current?.querySelector("textarea")?.focus();
+  }, [draft]);
   // A button or form that goes takes the focus with it: give that to the thread, or to the list.
   const focus = (thread: number | null) =>
     setTimeout(() => (listRef.current?.querySelector<HTMLElement>(`[data-thread="${thread}"]`) ?? listRef.current)?.focus());
@@ -139,20 +143,22 @@ export function CommentsPanel({ projectId, shareToken, comments, activeFilePath,
 
   const order = (t: CommentThread) => {
     if (t.path !== activeFilePath) return Infinity;
-    const i = placed.indexOf(t.id);
-    return i < 0 ? placed.length : i;
+    const i = placed?.indexOf(t.id) ?? -1;
+    return i < 0 ? threads.length : i;
   };
   const shown = threads
-    .filter((t) => t.resolved === (filter === "resolved"))
+    // What is being written under a thread stays, also when somebody resolves it meanwhile.
+    .filter((t) => t.resolved === (filter === "resolved") || t.id === form?.thread)
     .sort((a, b) => {
       const [x, y] = [order(a), order(b)];
       return x !== y ? x - y : a.path.localeCompare(b.path) || a.id - b.id;
     });
 
+  const lost = (t: CommentThread) => t.path === activeFilePath && placed !== null && !placed.includes(t.id);
   const where = (t: CommentThread) => {
     if (!paths.includes(t.path)) return `${t.path}, no longer in the project`;
     if (t.path !== activeFilePath) return t.path;
-    return t.resolved || placed.includes(t.id) ? null : "This text has changed and is no longer marked";
+    return lost(t) ? "This text has changed and is no longer marked" : null;
   };
 
   const card = (t: CommentThread) => {
@@ -170,7 +176,7 @@ export function CommentsPanel({ projectId, shareToken, comments, activeFilePath,
           <button
             type="button"
             title="Show in the code"
-            disabled={!paths.includes(t.path)}
+            disabled={!paths.includes(t.path) || lost(t)}
             onClick={() => onShow(t)}
             className="rounded-control text-left interactive:hover:bg-ink/[.06]"
           >
@@ -271,11 +277,9 @@ export function CommentsPanel({ projectId, shareToken, comments, activeFilePath,
           <div className="flex flex-col gap-2 rounded-card border border-warning bg-surface p-2.5">
             <Quote>{draft.words[1]}</Quote>
             <CommentForm
-              // Another passage, another comment.
-              key={JSON.stringify(draft.anchor)}
               label="New comment"
               submit="Comment"
-              onCancel={onDraftEnd}
+              onCancel={() => (onDraftEnd(), focus(selected))}
               onSubmit={async (body) => {
                 const { path, anchor, words } = draft;
                 const id = await write(null, api.comments.start(projectId, shareToken, { path, anchor, words, body }));

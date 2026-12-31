@@ -4,10 +4,10 @@ import * as Y from "yjs";
 import { EditorState } from "@codemirror/state";
 import { EditorView } from "@codemirror/view";
 import { yUndoManagerKeymap } from "y-codemirror.next";
-import { commentAt, commentMarks, placeMarks, selectedPlace, type CommentsInEditor } from "@/components/Editor/commentMarks";
+import { commentAt, commentMarks, placeMarks, selectedPlace, selectMark, type CommentsInEditor, type MarkMemory } from "@/components/Editor/commentMarks";
 import { editorExtensions } from "@/components/Editor/editorExtensions";
 import type { CommentThread } from "@/lib/api";
-import { anchorAt, locate, wordsAt } from "./comments";
+import { anchorsAt, locate, wordsAt } from "./comments";
 import { bindEditor } from "./editor-binding";
 import type { textSource } from "./registry";
 
@@ -39,11 +39,11 @@ function comment(ytext: Y.Text, words = "quick brown fox", lineage = "L") {
   const all = ytext.toString();
   const from = all.indexOf(words);
   const range = { from, to: from + words.length };
-  return { anchor: anchorAt(ytext, lineage, range), words: wordsAt(all, range) };
+  return { anchor: anchorsAt(ytext, lineage, [range])[0], words: wordsAt(all, range) };
 }
 function marked(ytext: Y.Text, c: ReturnType<typeof comment>, lineage = "L") {
   const all = ytext.toString();
-  const found = locate(ytext, lineage, all, c);
+  const found = locate(ytext, lineage, all, [{ id: 1, ...c }]).get(1);
   return found && { text: all.slice(found.from, found.to), moved: found.anchor };
 }
 
@@ -107,6 +107,46 @@ it("keeps what an outside change leaves of its words, but takes in no chapter th
   expect(replaced(at + 6, at + 14)).toBeNull();
 });
 
+it("never cuts a character in half", () => {
+  const all = "\u{1f98a}".repeat(100);
+  expect(wordsAt(all, { from: 101, to: 103 }).map((s) => s.length)).toEqual([63, 2, 63]);
+  // `encodeURI` refuses half a character, as the server does.
+  for (const words of wordsAt(`x${all}`, { from: 99, to: 103 })) expect(() => encodeURI(words)).not.toThrow();
+});
+
+it("doesn't take in what is put in the place of its first words", () => {
+  const ytext = text();
+  const c = comment(ytext);
+  // Selected from before the passage into it, and pasted over.
+  ytext.delete(at - 10, 16);
+  ytext.insert(at - 10, "A whole other sentence about cats.");
+  expect(marked(ytext, c)?.text).toBe("brown fox");
+
+  // From outside: a word far before it and one inside were changed, which replaces all between.
+  const pulled = text();
+  const d = comment(pulled);
+  const now = TEXT.replace("first", "1st").replace("brown", "red");
+  const [from, to] = [TEXT.indexOf("first"), at + 11];
+  pulled.delete(from, to - from);
+  pulled.insert(from, now.slice(from, now.length - (TEXT.length - to)));
+  expect(pulled.toString()).toBe(now);
+  expect(marked(pulled, d)?.text).toBe(" fox");
+});
+
+it("finds many threads in a text of many pieces at once", () => {
+  const ytext = text("");
+  for (let i = 0; i < 20_000; i++) ytext.insert((i * 7919) % (ytext.length + 1), "ab");
+  const threads = Array.from({ length: 300 }, (_, i) => {
+    const range = { from: i * 100, to: i * 100 + 40 };
+    return { id: i, range, anchor: null as never, words: wordsAt(ytext.toString(), range) };
+  });
+  anchorsAt(ytext, "L", threads.map((t) => t.range)).forEach((a, i) => (threads[i].anchor = a as never));
+  const start = performance.now();
+  const found = locate(ytext, "L", ytext.toString(), threads);
+  expect(performance.now() - start).toBeLessThan(500); // it took seconds with a walk for each
+  expect(threads.every((t) => found.get(t.id)?.from === t.range.from && found.get(t.id)?.to === t.range.to)).toBe(true);
+});
+
 it("ignores ids that are not in this text", () => {
   const ytext = text();
   for (const id of [[1, 2], [ytext.doc!.clientID, 1e6], [2 ** 53 - 1, 0]] as [number, number][]) {
@@ -139,40 +179,65 @@ it("marks the open threads in the editor and takes a selection for a new one", (
     id, path: "main.typ", ...comment(ytext, words), resolved: false,
     comments: [{ id, author, mine: false, body: "", createdAt: "", edited: false }],
   });
-  const comments: CommentsInEditor = {
-    threads: [thread(1, "second one", "Bo"), thread(2, "quick brown fox", '"><img src=x>')],
-    selected: 1, reveal: null, onRevealed() {}, onPick() {}, onComment() {}, onPlaced: vi.fn(), onMoved: vi.fn(),
-  };
-  const memory = { anchors: new Map(), edited: false };
-  placeMarks(view, source, comments, memory);
+  const onMoved = vi.fn<CommentsInEditor["onMoved"]>();
+  let threads = [thread(1, "second one", "Bo"), thread(2, "quick brown fox", '"><img src=x>'), { ...thread(3, "paragraph", "Cy"), resolved: true }];
+  let memory: MarkMemory;
+  const open = () => (memory = { anchors: new Map(), changed: false, edited: false });
+  const place = (from = source) => [...placeMarks(view, from, threads, memory, onMoved)!.keys()];
+  open();
+  expect(place()).toEqual([1, 2, 3]);
+  view.dispatch({ effects: selectMark.of(1) });
   const marks = () => [...view.dom.querySelectorAll("mark")];
   expect(marks().map((m) => [m.textContent, m.title])).toEqual([["quick brown fox", 'Comment by "><img src=x>'], ["second one", "Comment by Bo"]]);
-  expect(marks().map((m) => m.classList.contains("cm-comment-selected"))).toEqual([false, true]);
-  expect(comments.onPlaced).toHaveBeenLastCalledWith([2, 1]);
-  expect(comments.onMoved).not.toHaveBeenCalled();
+  expect(marks().map((m) => m.querySelector(".cm-comment-selected") !== null)).toEqual([false, true]);
+  expect(onMoved).not.toHaveBeenCalled();
   expect(commentAt(view, at + 3)).toBe(2);
   expect(commentAt(view, 3)).toBeNull();
 
   // Typing moves the marks at once; deleting the words and undoing it brings the mark back with a new place.
   view.dispatch({ changes: { from: at, to: at + 15 } });
   expect(marks().map((m) => m.textContent)).toEqual(["second one"]);
-  expect(changed).toHaveBeenCalled();
+  expect(changed).toHaveBeenLastCalledWith(true);
   yUndoManagerKeymap.find((k) => k.key === "Mod-z")!.run!(view);
-  memory.edited = true;
-  placeMarks(view, source, comments, memory);
+  expect(changed).toHaveBeenLastCalledWith(true);
+  memory!.changed = memory!.edited = true;
+  place();
   expect(marks().map((m) => m.textContent)).toEqual(["quick brown fox", "second one"]);
-  expect(comments.onMoved).toHaveBeenCalledWith(2, expect.objectContaining({ lineage: "L" }));
+  expect(onMoved.mock.calls).toEqual([[2, { anchor: expect.objectContaining({ lineage: "L" }), words: comment(ytext).words }]]);
+  ytext.insert(0, "Theirs. ");
+  expect(changed).toHaveBeenLastCalledWith(false);
 
-  // Under another lineage a new place is stored once the text is edited, also if the words have changed by then.
-  vi.mocked(comments.onMoved).mockClear();
+  // Under another lineage a new place is stored once this tab edits the text, also if the words have changed by then.
+  onMoved.mockClear();
   const next = { ...source, lineage: () => "M" };
-  const fresh = { anchors: new Map(), edited: false };
-  placeMarks(view, next, comments, fresh);
-  expect(marks()).toHaveLength(2);
-  expect(comments.onMoved).not.toHaveBeenCalled();
-  view.dispatch({ changes: { from: at + 5, insert: "est" } });
-  fresh.edited = true;
-  placeMarks(view, next, comments, fresh);
+  threads = threads.slice(0, 2).map((t) => ({ ...t, words: comment(ytext, t.words[1]).words }));
+  open();
+  expect(place(next)).toEqual([1, 2]);
+  const quick = ytext.toString().indexOf("quick");
+  view.dispatch({ changes: { from: quick + 5, insert: "est" } });
+  memory!.changed = true;
+  place(next);
   expect(marks().map((m) => m.textContent)).toEqual(["quickest brown fox", "second one"]);
-  expect(vi.mocked(comments.onMoved).mock.calls.map(([id, anchor]) => [id, anchor.lineage])).toEqual([[1, "M"], [2, "M"]]);
+  expect(onMoved).not.toHaveBeenCalled();
+  memory!.edited = true;
+  place(next);
+  expect(onMoved.mock.calls.map(([id, { anchor, words }]) => [id, anchor.lineage, words[1]])).toEqual([
+    [1, "M", "second one"],
+    [2, "M", "quickest brown fox"],
+  ]);
+
+  // Whoever opens the file next stores how a passage reads now, but not what is left of one.
+  onMoved.mockClear();
+  threads = [{ ...thread(1, "quickest brown fox", "Bo"), words: comment(text()).words }];
+  open();
+  place();
+  expect(onMoved.mock.calls).toEqual([[1, comment(ytext, "quickest brown fox")]]);
+  onMoved.mockClear();
+  memory!.changed = true;
+  place();
+  open();
+  view.dispatch({ changes: { from: quick, to: quick + 9 } });
+  place();
+  expect(marks().map((m) => m.textContent)).toEqual(["brown fox"]);
+  expect(onMoved).not.toHaveBeenCalled();
 });

@@ -11,7 +11,7 @@ import { formatKeymap } from "./formatKeymap";
 import { editorPrefs } from "./editorPrefs";
 import { typstComplete, type ProjectPaths } from "./typstComplete";
 import { useProjectStore } from "@/stores/projectStore";
-import { commentAt, commentMarks, placeMarks, selectedPlace, type CommentPlace, type CommentsInEditor, type MarkMemory } from "./commentMarks";
+import { commentAt, commentMarks, placeMarks, selectedPlace, selectMark, type CommentPlace, type CommentsInEditor, type MarkMemory } from "./commentMarks";
 import { jumpHighlight } from "./jumpHighlight";
 import { jumpAnnotation } from "@/lib/jump";
 import type { JumpReplacement } from "./jumpReplacement";
@@ -122,7 +122,8 @@ export const EditorPanel = memo(function EditorPanel({ initialContent, onChange,
   commentsRef.current = comments;
   const collabRef = useRef(collab);
   collabRef.current = collab;
-  const textChangedRef = useRef<() => void>(() => {});
+  const textChangedRef = useRef<(local: boolean) => void>(() => {});
+  const placeRef = useRef(() => {});
   // A jump placed before the first sync, waiting to be re-placed then (D-036, D-037).
   const replRef = useRef<JumpReplacement | null>(null);
   const appliedRef = useRef<{ view: EditorView; seq: number } | null>(null);
@@ -173,7 +174,7 @@ export const EditorPanel = memo(function EditorPanel({ initialContent, onChange,
         ...(readOnly
           ? []
           : [
-              commentMarks({ pick: (id) => commentsRef.current?.onPick(id), changed: () => textChangedRef.current() }),
+              commentMarks({ pick: (id) => commentsRef.current?.onPick(id), changed: (local) => textChangedRef.current(local) }),
               keymap.of([{ key: "Mod-Alt-m", run: () => !!commentsRef.current && (commentsRef.current.onComment(), true) }]),
             ]),
         lockCompartment.of(lockExtensions(lockedRef.current, notifyLocked, notifyLockedSync)),
@@ -273,39 +274,53 @@ export const EditorPanel = memo(function EditorPanel({ initialContent, onChange,
   }, [collab, relay]);
 
   const markMemoryRef = useRef<{ of: typeof collab } & MarkMemory>(null);
+  const threads = comments?.threads;
   // After the binding effect too: the marks need the shared text in the editor.
   useEffect(() => {
     const view = viewRef.current;
-    if (!view || !collab || !comments) return;
+    if (!view || !collab || !threads) return;
     const source = textSource(collab);
-    if (markMemoryRef.current?.of !== collab) markMemoryRef.current = { of: collab, anchors: new Map(), edited: false };
+    if (markMemoryRef.current?.of !== collab) markMemoryRef.current = { of: collab, anchors: new Map(), changed: false, edited: false };
     const memory = markMemoryRef.current;
     let timer: ReturnType<typeof setTimeout> | undefined;
+    const placeIn = (ms: number) => {
+      clearTimeout(timer);
+      timer = setTimeout(place, ms);
+    };
     const place = () => {
       clearTimeout(timer);
-      const placed = placeMarks(view, source, comments, memory);
-      const { reveal } = comments;
-      if (!placed || !reveal) return;
-      comments.onRevealed();
-      const at = placed.get(reveal.id);
+      const on = commentsRef.current;
+      const placed = on && placeMarks(view, source, threads, memory, on.onMoved);
+      if (!placed) return;
+      on.onPlaced([...placed].sort(([, a], [, b]) => a.from - b.from).map(([id]) => id));
+      if (!on.reveal) return;
+      on.onRevealed();
+      const at = placed.get(on.reveal.id);
       if (!at) return;
       view.dispatch({ selection: { anchor: at.from }, effects: EditorView.scrollIntoView(at.from, { y: "center" }) });
-      if (reveal.focus) view.focus();
+      if (on.reveal.focus) view.focus();
     };
-    const later = () => {
-      memory.edited = true;
-      clearTimeout(timer);
-      timer = setTimeout(place, PLACE_MARKS_MS);
+    textChangedRef.current = (local) => {
+      memory.changed = true;
+      memory.edited ||= local;
+      placeIn(PLACE_MARKS_MS);
     };
-    textChangedRef.current = later;
-    const stop = source.onSync(() => (timer = setTimeout(place)));
+    placeRef.current = place;
+    const stop = source.onSync(() => placeIn(0));
     place();
     return () => {
       clearTimeout(timer);
       stop();
-      textChangedRef.current = () => {};
+      textChangedRef.current = placeRef.current = () => {};
+      commentsRef.current?.onPlaced(null);
     };
-  }, [collab, comments]);
+  }, [collab, threads]);
+  const reveal = comments?.reveal;
+  useEffect(() => {
+    if (reveal) placeRef.current();
+  }, [reveal]);
+  const selectedThread = comments?.selected ?? null;
+  useEffect(() => viewRef.current?.dispatch({ effects: selectMark.of(selectedThread) }), [selectedThread]);
 
   // Declared after the binding effect so its own sync transaction runs first. The jump is placed at once and
   // re-placed on the first sync (D-037).
