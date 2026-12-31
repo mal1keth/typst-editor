@@ -2669,5 +2669,6 @@ Decision (amends D-506):
 4. A figure whose header says PDF 2.0 is given to the compiler as 1.7. Typst 0.14 refuses it by the header alone; what the figure
    holds is copied either way. A version in the file's catalog (`/Version/2.0`) is left as it is and still stops the download.
 Limits: the compiler can't say which files a document uses before it has compiled, so the first load of a project still has all of them. A new
-figure over 40 s of the line's speed still stops the download.
+figure that takes the line over 40 s stops publishing, and a download then has the older files, with the note. A download may take five minutes in
+all, and the preview waits meanwhile; figures that arrived are kept for the next try.
 Why: tens of megabytes of figures made every download on a slow line time out, though the page had them.

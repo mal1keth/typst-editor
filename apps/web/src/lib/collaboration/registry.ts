@@ -188,7 +188,7 @@ export async function whenProjectSaved(projectId: string, timeoutMs: number): Pr
 export function unsavedTexts(projectId: string): [string, string][] {
   return [...draining.values()].flatMap((state) => {
     const c = controls.get(state)!;
-    return c.projectId === projectId && c.synced() && c.needsSave() ? [[c.filePath, state.ytext.toString()] as [string, string]] : [];
+    return c.projectId === projectId && c.needsSave() ? [[c.filePath, state.ytext.toString()] as [string, string]] : [];
   });
 }
 

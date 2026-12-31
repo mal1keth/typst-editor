@@ -21,11 +21,12 @@ vi.mock("@myriaddreamin/typst.ts", async (original) => ({
   },
 }));
 
-/** The families the compiler was last given; a font file here holds the name of its family, or "damaged". */
+/** The families the compiler was last given; a font file here is the head of one without tables, then the name of its family or "damaged". */
 let projectFonts: string[];
+const FONT_HEAD = "\0".repeat(12);
 vi.mock("@typst-editor/typst-ts-web-compiler", () => ({
   get_font_info: (bytes: Uint8Array) => {
-    const family = new TextDecoder().decode(bytes);
+    const family = new TextDecoder().decode(bytes.subarray(12));
     return { info: family === "damaged" ? [] : [{ family }], conditions: [family] };
   },
   TypstFontResolverBuilder: class {
@@ -177,16 +178,19 @@ it("asks only for the binary files that are new or changed", async () => {
   expect(await pdf()).toEqual(made);
   expect(fileRoute.mock.calls).toEqual([["b.png"], ["fig%20s/d.png"]]);
 
-  server = withBinaries({ "a.png": "2" });
-  fileRoute.mockImplementation(unreachable);
-  expect(await pdf(onOffline)).toEqual(made);
+  // One arrives and the next doesn't: a second try asks only for that one.
+  server = withBinaries({ "a.png": "2", "b.png": "3" });
+  fileRoute.mockReset().mockImplementationOnce(async () => new Response("a.png newer")).mockImplementation(unreachable);
+  expect(await pdf(onOffline)).toEqual({ ...made, "/a.png": "a.png newer" });
   expect(onOffline).toHaveBeenCalledTimes(1);
+  expect(await pdf()).toBe(LOAD_FAILED);
+  expect(fileRoute.mock.calls).toEqual([["a.png"], ["b.png"], ["b.png"]]);
 });
 
 it("gives the compiler the project's fonts as they are now, for the preview and for a PDF", async () => {
   const withFonts = (fonts: Record<string, string>, tooLarge: string[] = []) => async (_: AbortSignal, listed: boolean) =>
     Response.json({
-      files: Object.entries(fonts).map(([path, family]) => ({ path, version: family, binary: true, ...(!listed && { content: btoa(family) }) })),
+      files: Object.entries(fonts).map(([path, family]) => ({ path, version: family, binary: true, ...(!listed && { content: btoa(FONT_HEAD + family) }) })),
       tooLarge,
       maxBinaryBytes: 5 * 2 ** 20,
     });
@@ -210,7 +214,7 @@ it("gives the compiler the project's fonts as they are now, for the preview and 
 
   // Replaced, then deleted, before a PDF and before a preview.
   server = withFonts({ "a.ttf": "New", "b.OTF": "Two" });
-  fileRoute.mockResolvedValue(new Response("New"));
+  fileRoute.mockResolvedValue(new Response(`${FONT_HEAD}New`));
   await pdf();
   expect(projectFonts).toEqual(["New", "Two"]);
   expect(fileRoute.mock.calls).toEqual([["a.ttf"]]);

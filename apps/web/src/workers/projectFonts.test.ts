@@ -23,6 +23,8 @@ beforeAll(async () => {
   });
 });
 
+const set = (files: Record<string, Uint8Array>, problems: string[] = []) => setProjectFonts(c, new Map(Object.entries(files)), problems);
+
 /** The fonts in the PDF of a word in `family`. */
 async function used(family: string) {
   await c.reset();
@@ -34,24 +36,19 @@ async function used(family: string) {
 
 it("uses the project's fonts while it has them, and the app's own all the time", async () => {
   expect(await used("Libertinus Serif")).toEqual(["NotoSans"]);
-  await setProjectFonts(c, [{ path: "f/a.otf", bytes: font(SERIF) }, { path: "m.TTF", bytes: font(MONO) }], []);
+  await set({ "m.TTF": font(MONO), "f/a.otf": font(SERIF) });
   expect(fontList()).toEqual({ families: ["DejaVu Sans Mono", "Libertinus Serif"], problems: [] });
   expect(usedProjectFonts()).toEqual([]);
   expect(await used("Libertinus Serif")).toEqual(["LibertinusSerif"]);
   expect(usedProjectFonts()).toEqual(["f/a.otf"]);
   expect(await used("Noto Sans")).toEqual(["NotoSans"]);
 
-  // A list for a PDF has no bytes for a font that hasn't changed.
-  await setProjectFonts(c, [{ path: "f/a.otf" }], []);
-  expect(fontList().families).toEqual(["Libertinus Serif"]);
-  expect(await used("Libertinus Serif")).toEqual(["LibertinusSerif"]);
-
   // Another file under the same name.
-  await setProjectFonts(c, [{ path: "f/a.otf", bytes: font(MONO) }], []);
+  await set({ "f/a.otf": font(MONO) });
   expect(await used("Libertinus Serif")).toEqual(["NotoSans"]);
   expect(await used("DejaVu Sans Mono")).toEqual(["DejaVuSansMono"]);
 
-  await setProjectFonts(c, [], []);
+  await set({});
   expect(fontList()).toEqual({ families: [], problems: [] });
   expect(await used("DejaVu Sans Mono")).toEqual(["NotoSans"]);
 });
@@ -60,15 +57,11 @@ it("names the files that can't be used, and uses the others", async () => {
   // Its name can still be read, but not its letters.
   const cut = font(SERIF).slice(0, 100_000);
   const woff = new TextEncoder().encode("wOFF\0\x01\0\0 and so on");
-  await setProjectFonts(
-    c,
-    [{ path: "cut.otf", bytes: cut }, { path: "web.woff", bytes: woff }, { path: "empty.ttf", bytes: new Uint8Array() }, { path: "m.ttf", bytes: font(MONO) }],
-    ["big.ttc is over 10 MB, so it is left out."],
-  );
+  await set({ "cut.otf": cut, "empty.ttf": new Uint8Array(), "m.ttf": font(MONO), "web.woff": woff }, ["big.ttc is over 10 MB, so it is left out."]);
   const unreadable = (path: string) => `${path} can't be read as a font. Typst takes TTF, OTF and TTC files.`;
   expect(fontList()).toEqual({
     families: ["DejaVu Sans Mono"],
-    problems: ["big.ttc is over 10 MB, so it is left out.", unreadable("cut.otf"), unreadable("web.woff"), unreadable("empty.ttf")],
+    problems: ["big.ttc is over 10 MB, so it is left out.", unreadable("cut.otf"), unreadable("empty.ttf"), unreadable("web.woff")],
   });
   expect(await used("DejaVu Sans Mono")).toEqual(["DejaVuSansMono"]);
 });

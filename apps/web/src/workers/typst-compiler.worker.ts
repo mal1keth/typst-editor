@@ -22,7 +22,7 @@ let compiler: TypstCompiler | null = null;
 let mounted = false;
 /** The files-all URL whose files are in the compiler. */
 let loadedUrl = "";
-/** Those files, each with its version if the server gave one. */
+/** The files in the compiler, each with its version if the server gave one. */
 let loaded = new Map<string, string | undefined>();
 /** The compiler or the project's files could not be downloaded. */
 class LoadError extends Error {
@@ -45,7 +45,7 @@ const PDF_LOAD_MS = 40_000;
 
 /** Start downloading every @preview package the project's text files import. */
 function prefetchPackagesOf(data: FilesAll) {
-  packages.prefetch(data.files.flatMap((f) => (f.binary ? [] : scanPackageImports(f.content!))));
+  packages.prefetch(data.files.flatMap((f) => (f.binary ? [] : scanPackageImports(f.content))));
 }
 
 const jump = createJumpState();
@@ -277,6 +277,14 @@ function readablePdf(bytes: Uint8Array): Uint8Array {
   return bytes;
 }
 
+/** The project's font files that are in the compiler. */
+const fontFiles = new Map<string, Uint8Array>();
+
+function putBinary(c: TypstCompiler, path: string, bytes: Uint8Array) {
+  c.mapShadow("/" + path, readablePdf(bytes));
+  if (isFontPath(path)) fontFiles.set(path, bytes);
+}
+
 /** tp:worker:mount detail. textBytes counts UTF-16 units (bytes for ASCII);
  *  binaryBytes is the decoded size, from the base64 length. */
 function mountStats(files: FilesAll["files"]) {
@@ -305,8 +313,6 @@ async function doMount(
   const pre = forPdf ? null : filesPrefetch.take(url);
   let data: FilesAll | null;
   let refused = false;
-  /** The binary files a PDF needed that weren't loaded, or not as they are now. */
-  const fetched = new Map<string, Uint8Array>();
   if (pre) {
     data = await pre.data;
     if (data) perf?.span("tp:worker:files-fetch", pre.start, pre.end);
@@ -325,10 +331,12 @@ async function doMount(
       data = await fetchFilesAll(`${url}?binaries=listed`, get);
       try {
         for (const { path, content, version } of data?.files ?? []) {
-          if (content !== undefined || (loadedUrl === url && loaded.has(path) && loaded.get(path) === version)) continue;
+          if (content !== undefined || loaded.get(path) === version) continue;
           const res = await get(url.replace(/-all$/, "/") + encodeFilePath(path), { credentials: "include" });
           if (!res.ok) throw new Error(`${path}: HTTP ${res.status}`);
-          fetched.set(path, new Uint8Array(await res.arrayBuffer()));
+          // Kept if a later one fails: the next try goes on from here.
+          putBinary(c, path, new Uint8Array(await res.arrayBuffer()));
+          loaded.set(path, version);
         }
       } catch (e) {
         console.error("Failed to fetch a project file:", e);
@@ -356,26 +364,27 @@ async function doMount(
 
   jump.mount(rawCompiler(c));
   const vfsAdd = perf?.begin("tp:worker:vfs-add");
-  const fonts: { path: string; bytes?: Uint8Array }[] = [];
   // One entry per path, the last one (guards against server dupes)
   const files = new Map(data.files.map((f) => [f.path, f]));
-  for (const path of loaded.keys()) if (!files.has(path)) c.unmapShadow("/" + path);
+  for (const path of loaded.keys()) {
+    if (files.has(path)) continue;
+    c.unmapShadow("/" + path);
+    fontFiles.delete(path);
+  }
   for (const { path, content, binary } of files.values()) {
     if (!binary) {
-      c.addSource("/" + path, content!);
-      jump.setSource(path, content!);
-      continue;
+      c.addSource("/" + path, content);
+      jump.setSource(path, content);
+    } else if (content !== undefined) {
+      putBinary(c, path, await base64ToBytes(content));
     }
-    const bytes = content === undefined ? fetched.get(path) : await base64ToBytes(content);
-    if (bytes) c.mapShadow("/" + path, readablePdf(bytes));
-    if (isFontPath(path)) fonts.push({ path, bytes });
   }
   loaded = new Map([...files.values()].map((f) => [f.path, f.version]));
   loadedUrl = url;
   const { tooLarge = [], maxBinaryBytes = 0 } = data;
   const limit = `${maxBinaryBytes / 2 ** 20} MB`;
   leftOut = tooLarge.length ? `failed to load file: it doesn't exist, or is one of those over ${limit}, which are left out: ${tooLarge.join(", ")}` : "";
-  await setProjectFonts(c, fonts, tooLarge.filter(isFontPath).map((path) => `${path} is over ${limit}, so it is left out.`));
+  await setProjectFonts(c, fontFiles, tooLarge.filter(isFontPath).map((path) => `${path} is over ${limit}, so it is left out.`));
   vfsAdd?.end();
   mount?.end(mountStats(data.files));
 
