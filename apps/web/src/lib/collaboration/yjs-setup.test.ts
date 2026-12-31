@@ -27,6 +27,7 @@ import {
   type CollabNoticeKind,
   type CollabState,
 } from "./yjs-setup";
+import { unsavedTexts } from "./registry";
 import { encodeFrame, splitFrame, TAG_SYNC, TAG_UPDATE } from "./wire";
 
 // Protocol v3 (D-211): the server's sync and update relays are binary
@@ -381,6 +382,19 @@ describe("collaboration notices", () => {
     const ws = connectAndSync();
     return { state, ws };
   }
+
+  it("the text of a file left while the connection is down is there until it is saved", () => {
+    const { state } = start();
+    track(state);
+    connectAndSync().serverClose(1006, "");
+    edit(state);
+    expect(unsavedTexts("p1")).toEqual([]);
+    releaseCollaboration(state);
+    expect(unsavedTexts("p1")).toEqual([["main.typ", "hi"]]);
+    expect(unsavedTexts("p2")).toEqual([]);
+    state.destroy();
+    expect(unsavedTexts("p1")).toEqual([]);
+  });
 
   it("1008 on an attached tab posts a stopped notice with the tab's text", () => {
     const reason = "This page is out of date. Reload it to keep editing.";
