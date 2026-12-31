@@ -2713,3 +2713,6 @@ Decision:
 Limits: the seqs of saves are still lost with a restart, so a tab sends again what it has; the server has it and changes nothing. A position in
 the state (a comment's anchor) is good only as long as the state is, so whoever stores one needs the words as well. What two people type while the server is
 down is merged, but only if their document was open or edited when it went.
+An outside change is put into the document letter by letter where it differs, as `reload` does, so what somebody types in the same place meanwhile can land inside a word of it.
+Cost (release build, on the VPS, v2 sockets): a first open takes up to 23 ms longer, for writing the file. Opening again takes as long as before for 100 kB without
+edits, 94 ms instead of 54 for 1 MB, and 525 ms instead of 69 for 1 MB with 50,000 scattered insertions. Memory grows by the same 50 MiB for 30 open documents.
