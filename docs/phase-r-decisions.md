@@ -2657,6 +2657,7 @@ Limits: the renderer never frees an image, so forty SVGs that are over 250 kB do
 phone. Each new version of such a figure adds its 8 to 11 MB until the page is reloaded. A small SVG with heavy filters is drawn anew with every keystroke on its page. An SVG with neither a size
 nor a `viewBox` was drawn too small and still is, now depending on the zoom; the PDF has it at the right size. With a new version of
 the renderer the install fails until the patch is made again, unless it still fits; `svgFigures.test.ts` says whether it does its job.
+
 ## D-513: Download PDF asks only for the figures it doesn't have
 Decision (amends D-506):
 1. `files-all` gives each binary file a `version` (inode, size and time of the last write). With `?binaries=listed` it leaves their contents out.
