@@ -127,6 +127,8 @@ async fn run_with(config: Config, mut signals: Signals) -> Result<(), Box<dyn st
     }
     tokio::spawn(watch_signals(state.shutdown.clone(), signals));
 
+    state.collab.settle().await;
+
     // A failure only logs: the editor must start without templates. A signal stops it at its next await.
     tokio::select! {
         _ = state.shutdown.wait() => {}

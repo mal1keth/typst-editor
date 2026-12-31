@@ -97,6 +97,7 @@ pub async fn require_project_access(
     if project_id.is_empty() {
         return Err(AppError::json(StatusCode::BAD_REQUEST, "Project ID required"));
     }
+    state.collab.settled(project_id).await;
     let (pid, uid) = (project_id.to_owned(), s.user_id.clone());
     let (owner, collab) = state
         .db

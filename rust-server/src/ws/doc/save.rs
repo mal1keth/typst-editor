@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use futures_util::FutureExt;
 use tokio::sync::{oneshot, OwnedMutexGuard};
 
+use super::super::journal::FOLD_BYTES;
 use super::super::persist::{self, LockMode, PersistDeps, PersistJob, PersistResult};
 use super::super::protocol::{self as proto, CLOSE_INTERNAL, CLOSE_TOO_BIG};
 use super::super::types::{DocCmd, Out};
@@ -25,6 +26,7 @@ impl Actor {
         stop_timer(&mut self.save_due);
         self.pending_save = false;
         let text = self.current_text();
+        self.journal.saving();
         let job_id = self.next_job;
         self.next_job += 1;
         let job = PersistJob {
@@ -213,6 +215,7 @@ impl Actor {
 
     /// The save is on disk: hash, acks, `saved` to every socket, history.
     fn written(&mut self, f: &InFlight) {
+        self.journal.saved();
         self.disk_hash = Some(persist::text_hash(&f.text));
         self.save_failures = 0;
         // The current seqs if nothing changed since the snapshot: they describe the text written.
@@ -229,6 +232,9 @@ impl Actor {
         self.recent_editors = f.edited_after.iter().filter(|e| self.recent_editors.contains(e)).cloned().collect();
         self.dirty = self.version != f.version;
         self.disk_behind = false;
+        if !self.dirty && (!self.journal.is_open() || self.journal.grown() > FOLD_BYTES) {
+            self.start_journal();
+        }
     }
 
     /// Records `acked` as saved and tells every socket the text on disk and its own seq.

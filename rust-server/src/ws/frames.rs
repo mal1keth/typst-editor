@@ -10,6 +10,7 @@ use yrs::{ReadTxn, Transact, Update};
 
 use super::super::budget::{gate_is_expensive, BudgetRefusal, FrameParts};
 use super::super::ceilings::{classify, Growth};
+use super::super::journal::Change;
 use super::super::limits::predicted_apply_ms;
 use super::super::mirror::Proof;
 use super::super::persist::text_hash;
@@ -427,7 +428,15 @@ impl Actor {
             return self.close(i, CLOSE_POLICY, proto::MALFORMED);
         };
         let applied = self.apply_main(decoded);
-        if applied.integrated.is_some() {
+        let sv_after = sv_map(&self.doc.transact());
+        // A claim is recorded only for a client whose structs integrated.
+        let refused = applied.failed || applied.pending;
+        let present: Vec<u64> = claims.into_iter().filter(|c| !refused && sv_after.contains_key(c)).collect();
+        let sid = self.conns[i].owner_sid.clone();
+        if let Some(u) = &applied.integrated {
+            // D-512: on disk before anyone is told of it.
+            let editor = self.conns[i].user.as_ref().map(|u| u.user_id.clone());
+            self.journal.change(&Change { sid: sid.clone(), claims: present.clone(), editor }, u);
             self.last_apply = Some(Instant::now());
             self.version += 1;
             self.dirty = true;
@@ -444,7 +453,7 @@ impl Actor {
             );
             return self.begin_unload(Ending::Reset);
         }
-        if applied.failed || applied.pending {
+        if refused {
             // Relay what integrated, close the sender, no seq.
             if let Some(u) = &applied.integrated {
                 self.note_editor(i);
@@ -459,10 +468,6 @@ impl Actor {
             let reason = if applied.failed { proto::MALFORMED } else { proto::INCOMPLETE };
             return self.close(i, CLOSE_POLICY, reason);
         }
-        let sv_after = sv_map(&self.doc.transact());
-        // A claim is recorded only for a client whose structs integrated.
-        let present: Vec<u64> = claims.into_iter().filter(|c| sv_after.contains_key(c)).collect();
-        let sid = self.conns[i].owner_sid.clone();
         self.owners.commit_claims(&sid, &present, self.env.limits.max_claims_per_session);
         self.known.add_clamped(&new_ds, &sv_after);
         self.finish_update(i, restore, text_before, applied.integrated, seq, ref_);
@@ -579,6 +584,7 @@ impl Actor {
         // D-204: a session's replacing restores within the window share one History group.
         let group = if replaced { self.env.registry.restore_group(&self.key, seq_key) } else { None };
         self.history.restore(unsaved, restore, group);
+        self.journal.recorded();
     }
 
     /// The document is reset (at most once per `reset_window` per key), or only the sender is

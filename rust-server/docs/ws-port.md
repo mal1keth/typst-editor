@@ -6,7 +6,7 @@ their calibration are in [ws-limits.md](ws-limits.md). D-numbers are in
 
 ## 1. Protocol
 
-v2 (D-058.1) has the `?v=2` gate, per-tab `?session=` ids, a lineage per in-memory document,
+v2 (D-058.1) has the `?v=2` gate, per-tab `?session=` ids, a lineage per document (kept over restarts, D-512),
 `seq` on updates, `saved` acknowledgements and `savedSeq`, `missing`/`diskHash` in `sync`, based restores answered
 by `restored`, history entries for restores, and the 1013/1008 limits. Updates are Yjs v1 updates as JSON number
 arrays in text frames.
@@ -31,9 +31,10 @@ tabs opened before v3 was deployed; removing it is the owner's call.
 | Protections | `ws/scan.rs`, `ws/validate.rs`, `ws/cost.rs`, `ws/budget.rs`, `ws/ceilings.rs` | Section 3. |
 | Own transport | `ws/transport/{mod,io,stream,sink,partial,caps}.rs` | The upgrade for `/ws/yjs` (D-101): axum's handshake checks (copied from axum 0.8.9, MIT) and a manual 101 answer, then tungstenite over a byte-counting IO. Per-permission message limits, partial-frame accounting and budgets (`partial.rs`), fragmented zero-copy writes and the write-stall rule (`sink.rs`, `stream.rs`), and socket caps (`caps.rs`). Items 10-12 below. |
 | Allocator trimming | `memtrim.rs` | Linux: a task every 10 s calls `malloc_trim(0)` when the ledger total has fallen 64 MiB below its peak since the last trim (D-123, item 19). |
+| Live state | `ws/journal.rs`, `ws/doc/reload.rs` | D-512: the document's state and its changes in `DATA_DIR/live/`, so that it goes on after a restart; settling at a start what a kill left. |
 | Persistence | `ws/persist.rs`, `ws/doc/save.rs` | The first change arms one save timer, guest caps, history on save, thumbnails. The actor never waits for a project guard (D-043); the save task holds it. On shutdown, D-076 amended and D-084/D-085: recovery files. |
 
-Lifecycle: open (load from disk, build the mirror), live, then unload (GC 60 s after the last socket, or memory
+Lifecycle: open (go on from the kept state, or load the text; build the mirror), live, then unload (GC 60 s after the last socket, or memory
 relief with no sockets), reset (see Refusals) or discard (the file was deleted, D-058.5). Shutdown (D-025): every socket gets
 1001 "Server shutting down", dirty documents are saved (2 s cap), then the pool stops.
 

@@ -1,5 +1,6 @@
 // The web client keeps unsaved edits when the user leaves a file, and knows which edits the server might not have.
-// - A crash is the server process SIGKILLed (down) and a new one started on the same port and data
+// - A crash loses the documents' states too (D-512; ws/restart.test.ts keeps them): the server process
+//   SIGKILLed (down) and a new one started on the same port and data
 //   dir (up); the server's timers are its env at start.
 // - D-201, D-203: release keeps draining until saved.
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
