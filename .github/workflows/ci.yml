@@ -127,6 +127,10 @@ jobs:
       - name: Type-check web
         run: pnpm --filter @typst-editor/web type-check
 
+      # Here and not in the parity jobs, which most pull requests skip.
+      - name: Type-check the parity tests
+        run: pnpm --filter @typst-editor/parity type-check
+
       - name: Lint
         run: pnpm -r --if-present run lint
 

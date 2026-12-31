@@ -68,7 +68,7 @@ describe('GET /api/github/repos', () => {
   it('gives out a long list in pages of 100', async () => {
     fake.userRepos = Array.from({ length: 151 }, (_, i) => ({ full_name: `octo/r${i}`, name: `r${i}`, owner: { login: 'octo' } }));
     const names = async (query: string) =>
-      (await request(server, 'GET', `/api/github/repos${query}`, { cookie: ownerCookie })).json().map((r: { name: string }) => r.name);
+      (await request(server, 'GET', `/api/github/repos${query}`, { cookie: ownerCookie })).json<{ name: string }[]>().map((r) => r.name);
     expect(await names('')).toHaveLength(100);
     expect((await names('?page=2')).at(-1)).toBe('r150');
     expect(await names('?page=3')).toEqual([]);
@@ -78,7 +78,7 @@ describe('GET /api/github/repos', () => {
   it('says what to do about an ended sign-in and a used-up limit', async () => {
     const asked = async (path: string) => {
       const res = await request(server, 'GET', path, { cookie: ownerCookie });
-      return [res.status, res.json().error];
+      return [res.status, res.json<{ error: string }>().error];
     };
     try {
       for (const [status, message, shown] of [
