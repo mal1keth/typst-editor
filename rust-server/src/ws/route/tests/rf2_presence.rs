@@ -81,6 +81,7 @@ async fn rf2_join_does_not_close_a_member_still_downloading() {
         .iter()
         .filter_map(|m| match m {
             Message::Text(t) => serde_json::from_str::<serde_json::Value>(t.as_str()).ok(),
+            Message::Binary(b) => Some(crate::ws::wire::testing::shown(b)),
             _ => None,
         })
         .map(|v| v["type"].as_str().unwrap_or_default().to_owned())
