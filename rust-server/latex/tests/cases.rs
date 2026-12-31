@@ -726,6 +726,24 @@ fn a_labelled_item_that_starts_with_a_picture() {
     assert_eq!(t, "+ #metadata(none) <i>\n\n  #figure(\n    kind: image,\n    unconverted(\"Image: a.png\"),\n    caption: [Cap],\n  )\n\n#link(<i>)[1]");
 }
 
+/// A table gets smaller text when it is wide for its column, but not for a cell that wraps.
+#[test]
+fn wide_tables_are_smaller() {
+    let row = |cell: &str, n| vec![cell; n].join("&") + "\\\\";
+    let table = |cols: &str, rows: String| {
+        let t = text(&run(&format!("\\documentclass{{article}}\\begin{{tabular}}{{{cols}}}{rows}\\end{{tabular}}"), &[]));
+        t.split("text(size: ").skip(1).map(|s| s.split(',').next().unwrap().to_owned()).collect::<Vec<_>>()
+    };
+    let numbers = |n| table(&"l".repeat(n), row("0.1234", n));
+    assert_eq!([numbers(8), numbers(10), numbers(16)].concat(), ["0.85em", "0.7em"]);
+    let note = "\\multicolumn{3}{l}{".to_owned() + &"A long note. ".repeat(20) + "}\\\\";
+    let words = format!("a & {}", "words ".repeat(40));
+    assert_eq!([table("lll", row("0.1234", 3) + &note), table("lp{5cm}", words.clone()), table("ll", words)].concat(), [""; 0]);
+    // One in a cell is made smaller with the table around it.
+    let inner = format!("\\begin{{tabular}}{{llll}}{}\\end{{tabular}}", row("0.1234", 4));
+    assert_eq!(table("llllllll", row(&inner, 8)), ["0.7em"]);
+}
+
 /// The table of contents repeats a heading, so no label may stand in it.
 #[test]
 fn numbered_formulas_in_headings() {

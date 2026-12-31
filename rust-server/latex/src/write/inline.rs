@@ -204,9 +204,7 @@ impl Writer<'_> {
                     if m.contains('^') && m.contains('_') {
                         self.now.uses.insert("stacked");
                     }
-                    // In em.
-                    let column = 72.0 * doc.class.page.column(doc.class.two_columns) / doc.class.size.unwrap_or(10.0);
-                    let m = if at.cell { m.clone() } else { breakable(m.trim(), column, &doc.operators) };
+                    let m = if at.cell { m.clone() } else { breakable(m.trim(), doc.class.column(false), &doc.operators) };
                     let m = self.fill(&m);
                     let m = m.trim();
                     if only_space(m) {
