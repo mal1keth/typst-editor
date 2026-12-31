@@ -95,7 +95,11 @@ pub(super) async fn start(state: AppState, user_id: String, token: String, body:
         });
         if let Err(e) = done.await {
             tracing::warn!("Import {id} failed: {}", app_msg(&e));
-            fail(&state, id, app_msg(&e)).await;
+            let shown = match e {
+                AppError::Internal(_) => "Something went wrong on the server. Import it again.".to_string(),
+                refused => app_msg(&refused),
+            };
+            fail(&state, id, shown).await;
         }
     });
     Ok(answer)
@@ -244,12 +248,16 @@ mod tests {
         assert_eq!(errors(&state).await, ["GitHub's limit on requests is used up for now. Try again later."]);
         assert_eq!((projects(&state).await, folders(&state)), (1, 0));
         fake.clear_failures();
+        fake.fail("GET", "/git/blobs/", 500, "boom");
+        import(&state).await.unwrap();
+        assert_eq!(errors(&state).await, ["GitHub didn't send all files: boom. Try again later."]);
+        fake.clear_failures();
 
         // The files are in place when their rows fail. The next import replaces the old error.
         let sql = |sql: &'static str| state.db.execute(sql, []);
         sql("CREATE TRIGGER no_rows BEFORE INSERT ON project_files BEGIN SELECT RAISE(ABORT, 'no'); END").await.unwrap();
         let id = import(&state).await.unwrap();
-        assert_eq!(errors(&state).await.len(), 1);
+        assert_eq!(errors(&state).await, ["Something went wrong on the server. Import it again."]);
         assert_eq!((projects(&state).await, folders(&state)), (1, 0));
         dismiss(&state, "u2".into(), id.clone()).await.unwrap();
         assert_eq!(imports(&state).await.len(), 1, "somebody else's");

@@ -2747,12 +2747,13 @@ Decision:
 2. The project does not exist until it is whole: its row, its file rows, its last sync and the removal of the import's row are one transaction,
    after the files are in place. So no route needs to know about unfinished projects, and nobody can type in one. The storage reservation is held until then.
 3. A failed import removes its files and keeps its row with the error, until it is dismissed or the same repository is imported again.
+   What GitHub or a check said is shown; an error of the server itself is only logged, and the row says that something went wrong.
 4. At start, an import that was running counts as failed. Its folder is removed only when no project has its id. The clean-up never deletes a project.
 5. Running imports count towards the project limit, and an account runs at most three at a time.
 6. The page opens the document of the import that was started on it, when it is still open by then.
 Why not a mark on `projects`: every route and the live connection would have to refuse projects that have it.
 Limits: a running import can't be cancelled, and one that failed starts from the beginning. Each file is a request to GitHub, of the 5,000 an hour
-an account has.
+an account has. A tab that was opened before the update goes to the project at once and doesn't find it until the import is done.
 
 ## D-524: A file list that GitHub cuts short is refused everywhere
 GitHub answers a recursive tree with at most 100,000 entries or 7 MB and marks a longer one `truncated: true`.
