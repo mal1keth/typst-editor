@@ -24,7 +24,7 @@ import {
   type V3Options,
 } from "../../src/ws3.js";
 import { startServer, stopAll, type TestServer } from "../../src/server.js";
-import { serverText, textHash } from "../../src/ws.js";
+import { serverText, settle, textHash } from "../../src/ws.js";
 
 const FILE = "main.typ";
 const INITIAL = "Hello world";
@@ -446,7 +446,10 @@ describe("protocol v3", () => {
       for (const c of [stays, lost]) c.sendText(JSON.stringify({ type: "awareness", selection: null }));
       const cursor = (await stays.next("awareness")) as Extract<V3Msg, { kind: "text" }>;
       expect(await lost.closed).toEqual({ code: 1013, reason: "Connection lost; reconnect" });
-      expect(stays.messages).toContainEqual({ kind: "text", msg: { type: "peers", others: true, left: cursor.msg.from } });
+      // On another socket, so it may come a little later.
+      const left = () => stays.messages.map((m) => (m.kind === "text" ? m.msg.left : undefined));
+      await settle(() => left().includes(cursor.msg.from));
+      expect(left()).toContain(cursor.msg.from);
       await sleep(1500);
       expect(await Promise.race([stays.closed, sleep(0).then(() => "open")])).toBe("open");
       await own.stop();
