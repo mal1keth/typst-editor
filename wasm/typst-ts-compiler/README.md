@@ -3,7 +3,8 @@
 Upstream typst.ts `v0.7.0-rc2` (pinned in `UPSTREAM`) plus `jump.patch`, which adds four methods to the
 wasm `TypstCompiler`: `jump_from_click(page, x, y)`, `jump_from_cursor(path, utf16_offset)`, `text_at(page, x, y)` and
 `clear_jump()` (preview click to source, and source cursor to preview position, via `typst-ide`; the text item box under a
-preview point). Nothing from
+preview point). To the compile result (`TypstCompileWorld`) it adds `page_count()` and
+`get_pdf(pages, standard, tagged)`, as upstream's PDF export takes no options (D-560). Nothing from
 upstream is vendored; the build clones it.
 
 ## Getting the compiler

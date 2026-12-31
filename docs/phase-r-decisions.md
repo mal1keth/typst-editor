@@ -2842,3 +2842,11 @@ Why closing and not only hiding the cursor: a ping nobody acknowledges is unsent
 ## D-552: A log line that can't be written is dropped
 The logger runs with `log_internal_errors(false)`. Its default is to report such a line on stderr, and that panics when stderr is closed
 too: any task that logged then ended, the one that handles signals among them, so SIGTERM did nothing.
+
+## D-560: Our compiler exports some pages, a standard, and PDFs without tags
+Decision: `jump.patch` adds two methods to the compile result. `page_count()` counts the pages; `get_pdf(pages, standard, tagged)` takes page
+numbers from 1 (none: the whole document), one name as `typst compile --pdf-standard` has them, and whether to write tags. Upstream's
+`get_artifact` always exports the whole document as PDF 1.7 with tags.
+1. A document that can't be exported like this gives diagnostics with file and place, as one that doesn't compile does. `get_artifact` throws a debug text without either.
+2. A PDF of some pages has no tags, as with Typst's `--pages`. So PDF/UA-1 and PDF/A-1a, -2a and -3a need the whole document.
+3. One standard, not a list: Typst refuses two of PDF/A and PDF/UA at once, and each of them brings its PDF version along.

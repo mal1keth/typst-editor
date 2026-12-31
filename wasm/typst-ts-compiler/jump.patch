@@ -283,7 +283,7 @@ index 0000000..acf61d1
 +    None
 +}
 diff --git a/packages/compiler/src/lib.rs b/packages/compiler/src/lib.rs
-index b2008d1..759af26 100644
+index b2008d1..cf1d398 100644
 --- a/packages/compiler/src/lib.rs
 +++ b/packages/compiler/src/lib.rs
 @@ -2,6 +2,7 @@ pub mod builder;
@@ -406,7 +406,70 @@ index b2008d1..759af26 100644
  }
  
  #[wasm_bindgen]
-@@ -519,7 +597,14 @@ impl TypstCompileWorld {
+@@ -444,6 +522,62 @@ impl TypstCompileWorld {
+         })
+     }
+ 
++    /// The number of pages; 0 when the document doesn't compile.
++    pub fn page_count(&mut self) -> Result<usize, JsValue> {
++        Ok(self.do_compile_paged()?.map_or(0, |doc| doc.pages.len()))
++    }
++
++    /// The document as a PDF: `{ result }`, or `{ hasError, diagnostics }` when it doesn't compile or
++    /// can't be exported like this.
++    ///
++    /// `pages` counts from 1, by place in the document; empty means all. A PDF of some pages has no
++    /// tags. `standard` is a name `typst compile --pdf-standard` takes, such as `a-2u`.
++    #[cfg(feature = "pdf")]
++    pub fn get_pdf(
++        &mut self,
++        pages: Vec<u32>,
++        standard: Option<String>,
++        tagged: bool,
++    ) -> Result<JsValue, JsValue> {
++        use reflexo_typst::task::{ExportPdfTask, Pages, PdfStandard};
++        use std::num::NonZeroUsize;
++
++        let Some(doc) = self.do_compile_paged()? else {
++            return self.get_diag::<TypstPagedDocument>(3);
++        };
++        let standard: Option<PdfStandard> = standard
++            .map(|name| serde_wasm_bindgen::from_value(name.into()))
++            .transpose()?;
++        let pages: Vec<_> = pages
++            .into_iter()
++            .map(|page| NonZeroUsize::new(page as usize))
++            .map(|page| Pages(page..=page))
++            .collect();
++        let config = ExportPdfTask {
++            no_pdf_tags: !tagged || !pages.is_empty(),
++            pages: (!pages.is_empty()).then_some(pages),
++            pdf_standards: standard.into_iter().collect(),
++            ..Default::default()
++        };
++        match PdfExport::run(&self.graph, &doc, &config) {
++            Ok(pdf) => {
++                let result = js_sys::Object::new();
++                let pdf = Uint8Array::from(pdf.as_slice());
++                js_sys::Reflect::set(&result, &"result".into(), &pdf)?;
++                Ok(result.into())
++            }
++            Err(e) => match e.diagnostics() {
++                Some(diag) => Ok(convert_diag(
++                    diag.iter(),
++                    Some(&self.graph.snap.world),
++                    true,
++                    3,
++                )),
++                None => Err(e.into()),
++            },
++        }
++    }
++
+     pub fn query(
+         &mut self,
+         kind: u8,
+@@ -519,7 +653,14 @@ impl TypstCompileWorld {
      fn do_compile_paged(&mut self) -> Result<Option<Arc<TypstPagedDocument>>, JsValue> {
          let g = &self.graph;
          let _ = g.provide::<PagedCFlag>(Ok(FlagTask::flag(true)));
