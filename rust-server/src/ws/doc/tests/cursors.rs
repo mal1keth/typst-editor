@@ -1,5 +1,7 @@
 //! D-502: who a cursor belongs to, and who is sent it.
 
+use std::sync::atomic::Ordering;
+
 use super::*;
 use crate::ws::wire::Wire;
 
