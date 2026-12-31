@@ -621,6 +621,15 @@ mod tests {
         let _g = crate::history::test_lock();
         let tmp = tempfile::tempdir().unwrap();
         let (st, fake, gh) = fake_state(tmp.path()).await;
+        st.db
+            .call(|c| {
+                Ok(c.execute_batch(
+                    "INSERT INTO users (id, auth_provider_id, display_name) VALUES ('u', 'u', 'U'); \
+                     INSERT INTO projects (id, name, owner_id) VALUES ('p1', 'P', 'u')",
+                )?)
+            })
+            .await
+            .unwrap();
         for (path, bytes) in [("a.typ", &b"mine\n"[..]), ("same.typ", b"same\n"), ("only/here.tex", b"local\n"), ("latin.tex", b"caf\xe9\n"), ("x.png", b"\xff1")] {
             st.storage.write_file("p1", path, bytes).unwrap();
         }
