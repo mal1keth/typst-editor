@@ -38,6 +38,23 @@ export async function addAppFonts(builder: FontBuilder, files: Uint8Array[]) {
   }
 }
 
+/** Whether every table of a TTF, OTF or TTC file ends inside it. The compiler passes over the others: a file cut short gives a font without letters. */
+function isWhole(bytes: Uint8Array): boolean {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  try {
+    const collection = view.getUint32(0) === 0x74746366; // "ttcf"
+    const faces = collection ? Array.from({ length: Math.min(view.getUint32(8), 256) }, (_, i) => view.getUint32(12 + 4 * i)) : [0];
+    return faces.every((at) => {
+      for (let table = at + 12, end = table + 16 * view.getUint16(at + 4); table < end; table += 16) {
+        if (view.getUint32(table + 8) + view.getUint32(table + 12) > bytes.length) return false;
+      }
+      return true;
+    });
+  } catch {
+    return false;
+  }
+}
+
 /** Which files, with which contents. */
 const contentsOf = (fonts: Map<string, LazyFont>) => JSON.stringify([...fonts].map(([path, f]) => [path, f.info.conditions]));
 
@@ -51,7 +68,8 @@ export async function setProjectFonts(c: TypstCompiler, files: { path: string; b
   const { get_font_info, TypstFontResolverBuilder } = await compilerModule();
   const fonts = new Map<string, LazyFont>();
   for (const { path, bytes } of files) {
-    const font = bytes ? { info: get_font_info(bytes), blob: () => (used.add(path), bytes) } : projectFonts.get(path);
+    const font = bytes ? { info: get_font_info(bytes) as FontInfo, blob: () => (used.add(path), bytes) } : projectFonts.get(path);
+    if (bytes && font && !isWhole(bytes)) font.info.info = [];
     if (font) fonts.set(path, font);
   }
   const unreadable = [...fonts].filter(([, f]) => f.info.info.length === 0);

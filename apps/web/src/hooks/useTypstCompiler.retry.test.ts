@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { act, createElement } from "react";
+import { act, createElement, useReducer } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { FileEntry } from "@/lib/api";
@@ -17,6 +17,7 @@ let made: { sent: string[]; terminated: boolean }[];
 let hook: ReturnType<typeof import("./useTypstCompiler").useTypstCompiler>;
 let root: Root;
 let files: FileEntry[];
+let refresh: () => void;
 const contentRef = { current: null };
 
 class FakeWorker {
@@ -48,7 +49,7 @@ class FakeWorker {
 
 async function open(...args: [projectLoaded?: boolean, textSettled?: boolean]) {
   const { useTypstCompiler } = await import("./useTypstCompiler");
-  const Page = () => ((hook = useTypstCompiler("p", "main.typ", contentRef, files, "main.typ", undefined, undefined, ...args)), null);
+  const Page = () => ((refresh = useReducer((n: number) => n + 1, 0)[1]), (hook = useTypstCompiler("p", "main.typ", contentRef, files, "main.typ", undefined, undefined, ...args)), null);
   await act(async () => root.render(createElement(Page)));
   await wait(0);
 }
@@ -129,10 +130,12 @@ it("compiles again when a font is added, not for another file", async () => {
   const compiles = () => made.at(-1)!.sent.filter((type) => type === "compile").length;
   const before = compiles();
   files = [{ path: "b.typ", isDirectory: false, sizeBytes: 1 }];
-  await open();
+  await act(async () => refresh());
+  await wait(300);
   expect(compiles()).toBe(before);
   files = [...files, { path: "f/My.OTF", isDirectory: false, sizeBytes: 1 }];
-  await open();
+  await act(async () => refresh());
+  await wait(300);
   expect(compiles()).toBe(before + 1);
 });
 

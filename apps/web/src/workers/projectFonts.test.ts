@@ -43,8 +43,8 @@ it("uses the project's fonts while it has them, and the app's own all the time",
 
   // A list for a PDF has no bytes for a font that hasn't changed.
   await setProjectFonts(c, [{ path: "f/a.otf" }], []);
+  expect(fontList().families).toEqual(["Libertinus Serif"]);
   expect(await used("Libertinus Serif")).toEqual(["LibertinusSerif"]);
-  expect(await used("DejaVu Sans Mono")).toEqual(["NotoSans"]);
 
   // Another file under the same name.
   await setProjectFonts(c, [{ path: "f/a.otf", bytes: font(MONO) }], []);
@@ -57,7 +57,8 @@ it("uses the project's fonts while it has them, and the app's own all the time",
 });
 
 it("names the files that can't be used, and uses the others", async () => {
-  const cut = font(SERIF).slice(0, 5000);
+  // Its name can still be read, but not its letters.
+  const cut = font(SERIF).slice(0, 100_000);
   const woff = new TextEncoder().encode("wOFF\0\x01\0\0 and so on");
   await setProjectFonts(
     c,

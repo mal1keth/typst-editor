@@ -192,8 +192,9 @@ it("gives the compiler the project's fonts as they are now, for the preview and 
     });
   const replies = vi.fn();
   const preview = async () => {
-    const { onmessage } = new Worker("");
-    const worker = Object.assign(new Worker(""), { onmessage: replies });
+    const worker = new Worker("");
+    const { onmessage } = worker;
+    worker.onmessage = replies;
     replies.mockClear();
     worker.postMessage({ type: "compile", projectId: "p", needsMount: true, mainFilePath: "main.typ" });
     await vi.waitFor(async () => {
