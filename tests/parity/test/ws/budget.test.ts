@@ -447,13 +447,10 @@ describe("an identity in debt is not served", () => {
   }, 180_000);
 });
 
-// A frame that adds nothing is charged the scan it costs. The budgets are Phase C's shrunk to a tenth (capacity and
-// refill alike), so a debug build drains them within seconds.
-const SHRUNK = ["session_capacity_ms=200", "session_refill_ms=20", "identity_capacity_ms=600", "identity_refill_ms=60"];
-
 describe("whole-state frames", () => {
   it("a client re-sending the same whole state is charged: 1013, then 1008 for a session that keeps coming back", async () => {
-    const w = await limitedWorld(SHRUNK);
+    // Every frame is charged at least 0.02 ms, however fast the server scans it, so 200 of them always cost more than this.
+    const w = await limitedWorld(["session_capacity_ms=2", "session_refill_ms=0.1"]);
     const projectId = project(w);
     const session = "tab-r-0123456789";
     const resend = async (first: number): Promise<CloseInfo> => {

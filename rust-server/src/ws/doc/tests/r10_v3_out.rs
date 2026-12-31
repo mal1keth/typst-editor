@@ -1,9 +1,6 @@
 //! D-211 (Stage C, C4): outbound. The full sync, the private state-vector diff, and relays.
 
-use std::sync::atomic::Ordering;
-
 use super::*;
-use crate::ws::transport::sink::FRAGMENT_BYTES;
 use super::rf_helpers::vu;
 use crate::ws::wire::{self, Resume};
 

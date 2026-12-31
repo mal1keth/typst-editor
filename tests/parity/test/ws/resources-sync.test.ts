@@ -13,6 +13,8 @@ import { sleep } from "../../src/util.js";
 
 const FILE = "main.typ";
 const MIB = 1024 * 1024;
+/** A text whose sync is more than what the kernels take for a socket that never reads (a few MiB). */
+const BIG = 8 * MIB;
 /** D-102's write-stall window. */
 const STALL_WINDOW_MS = 30_000;
 /** What the kernels may still be draining after the window (the client reads them on resume). */
@@ -44,8 +46,8 @@ describe("D-102: the write-stall rule (F4)", () => {
     return c;
   }
 
-  it("10 read-link sockets that never read a 2 MB document are dropped; an honest reader gets it all", async () => {
-    const text = "x".repeat(2 * MIB);
+  it("10 read-link sockets that never read a large document are dropped; an honest reader gets it all", async () => {
+    const text = "x".repeat(BIG);
     const projectId = createProject(server, db, ownerId, { [FILE]: text });
     const link = createShareLink(db, projectId, ownerId, { permission: "read" });
 
@@ -78,8 +80,8 @@ describe("D-102: the write-stall rule (F4)", () => {
 
   // R6-S (D-121.4, H4): every socket's sync shares the document's data; the write-stall rule still
   // drops writers that never read, and an honest writer gets the whole sync intact.
-  it("30 write-link sockets that never read a 2 MB document are dropped; an honest writer gets it all", async () => {
-    const text = "w".repeat(2 * MIB);
+  it("30 write-link sockets that never read a large document are dropped; an honest writer gets it all", async () => {
+    const text = "w".repeat(BIG);
     const projectId = createProject(server, db, ownerId, { [FILE]: text });
     const link = createShareLink(db, projectId, ownerId, { permission: "write" });
 
@@ -106,9 +108,9 @@ describe("D-102: the write-stall rule (F4)", () => {
   // D-121.4 (H4): the release RSS row of the repro, run only in the final release run
   // (RUST_SERVER_BIN=rust-server/target/release/typst-editor-server PARITY_FINAL_RUN=1).
   it.skipIf(process.env.PARITY_FINAL_RUN !== "1")(
-    "[final release run] 200 write-link sockets from one IP that never read a 2 MB document grow RSS by at most 60 MB",
+    "[final release run] 200 write-link sockets from one IP that never read a large document grow RSS by at most 60 MB",
     async () => {
-      const text = "v".repeat(2 * MIB + 100 * 1024);
+      const text = "v".repeat(BIG + 100 * 1024);
       const projectId = createProject(server, db, ownerId, { [FILE]: text });
       const link = createShareLink(db, projectId, ownerId, { permission: "write" });
       const honest = connect(server, projectId, FILE, { shareToken: link, session: "rss-whonest-01234", realIp: "10.47.1.1" });
@@ -131,9 +133,9 @@ describe("D-102: the write-stall rule (F4)", () => {
   // D-110/D-112: an RSS row. It needs a release build (RUST_SERVER_BIN) and HEAVY_EXCLUSIVE=1, so it
   // runs only in the final release run on the final tip, never in a leaf's acceptance.
   it.skipIf(process.env.HEAVY_EXCLUSIVE !== "1")(
-    "[final release run] 50 read-link sockets that never read a 2 MB document grow RSS by at most 60 MB",
+    "[final release run] 50 read-link sockets that never read a large document grow RSS by at most 60 MB",
     async () => {
-      const text = "x".repeat(2 * MIB);
+      const text = "x".repeat(BIG);
       const projectId = createProject(server, db, ownerId, { [FILE]: text });
       const link = createShareLink(db, projectId, ownerId, { permission: "read" });
       const honest = connect(server, projectId, FILE, { shareToken: link, session: "rss-honest-012345", realIp: "10.45.1.1" });

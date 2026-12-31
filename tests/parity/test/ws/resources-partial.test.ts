@@ -285,10 +285,10 @@ describe("D-130.1: eviction picks the IP holding the most, then its slowest hold
     // The stalled frames turn evictable.
     await new Promise((r) => setTimeout(r, 1_000));
 
-    // The honest update (~600 KiB of JSON), written as one text frame at 32 KiB per 100 ms.
+    // The honest update (~600 KiB), written as one binary frame at 32 KiB per 100 ms.
     const before = Y.encodeStateVector(doc);
-    doc.getText("content").insert(0, "y".repeat(150_000));
-    const frame = rawFrame(0x81, Buffer.from(updateFrame(Y.encodeStateAsUpdate(doc, before), { seq: 1 })));
+    doc.getText("content").insert(0, "y".repeat(600_000));
+    const frame = rawFrame(0x82, updateFrame(Y.encodeStateAsUpdate(doc, before), { seq: 1 }));
     const after = reader.messages.length;
     const socket = rawSocket(writer.ws);
     const start = Date.now();
@@ -368,10 +368,10 @@ describe("D-134.1: a steadily progressing upload is never evicted while a stalle
     // The stalled frames turn evictable.
     await new Promise((r) => setTimeout(r, 1_000));
 
-    // The honest update (~1.2 MiB of JSON), written as one text frame at 32 KiB per 100 ms.
+    // The honest update (~1.2 MiB), written as one binary frame at 32 KiB per 100 ms.
     const before = Y.encodeStateVector(doc);
-    doc.getText("content").insert(0, "y".repeat(300_000));
-    const frame = rawFrame(0x81, Buffer.from(updateFrame(Y.encodeStateAsUpdate(doc, before), { seq: 1 })));
+    doc.getText("content").insert(0, "y".repeat(1_200_000));
+    const frame = rawFrame(0x82, updateFrame(Y.encodeStateAsUpdate(doc, before), { seq: 1 }));
     expect(frame.length).toBeGreaterThan(MIB);
     const after = reader.messages.length;
     const socket = rawSocket(writer.ws);
@@ -457,10 +457,10 @@ describe("D-208: among protected holders the slowest is evicted first", () => {
     for (const c of attackers) trickle(c);
     await new Promise((r) => setTimeout(r, 1_000));
 
-    // The honest update (~2 MiB of JSON), written as one text frame at 100 KiB per 100 ms.
+    // The honest update (~2 MiB), written as one binary frame at 100 KiB per 100 ms.
     const before = Y.encodeStateVector(doc);
-    doc.getText("content").insert(0, "y".repeat(450_000));
-    const frame = rawFrame(0x81, Buffer.from(updateFrame(Y.encodeStateAsUpdate(doc, before), { seq: 1 })));
+    doc.getText("content").insert(0, "y".repeat(1_800_000));
+    const frame = rawFrame(0x82, updateFrame(Y.encodeStateAsUpdate(doc, before), { seq: 1 }));
     expect(frame.length).toBeGreaterThan(MIB);
     const after = reader.messages.length;
     const socket = rawSocket(writer.ws);
