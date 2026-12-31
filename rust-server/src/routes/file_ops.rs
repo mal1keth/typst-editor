@@ -561,6 +561,33 @@ mod tests {
         assert_eq!(s, 400);
     }
 
+    /// D-511: every text of the folder can be put back; the folder beside it is not touched.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_deleted_folder_leaves_its_texts_in_the_history() {
+        let _g = crate::history::test_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let st = test_state(dir.path());
+        setup(&st).await;
+        for (path, bytes) in [("ch/one.typ", &b"one\n"[..]), ("ch/a/two.tex", b"two\n"), ("ch/logo.png", b"\x89PNG\xff"), ("ch2/x.typ", b"x\n")] {
+            st.storage.write_file("p", path, bytes).unwrap();
+        }
+        assert_eq!(send(&st, "DELETE", "/api/projects/p/files/ch", Vec::new()).await.0, 200);
+        assert_eq!(st.storage.list_files("p").unwrap().len(), 2);
+        let (_, groups) = send(&st, "GET", "/api/projects/p/history", Vec::new()).await;
+        assert_eq!((groups.as_array().unwrap().len(), &groups[0]["summary"]), (1, &json!("Deleted the folder ch")));
+        let paths: Vec<&str> = groups[0]["changedFiles"].as_array().unwrap().iter().map(|f| f["path"].as_str().unwrap()).collect();
+        assert_eq!(paths, ["ch/a/two.tex", "ch/logo.png", "ch/one.typ"]);
+
+        let uri = format!("/api/projects/p/history/group/{}", groups[0]["groupId"].as_str().unwrap());
+        let (_, group) = send(&st, "GET", &uri, Vec::new()).await;
+        for (i, path, text) in [(0, "ch/a/two.tex", "two\n"), (2, "ch/one.typ", "one\n")] {
+            let body = json!({ "path": path, "text": group["entries"][i]["before"] });
+            assert_eq!(post_json(&st, "/api/projects/p/history/revert", body).await.0, 200);
+            assert_eq!(st.storage.read_text("p", path).unwrap().as_deref(), Some(text));
+        }
+    }
+
     #[tokio::test]
     async fn upload_never_replaces_without_overwrite() {
         let dir = tempfile::tempdir().unwrap();
