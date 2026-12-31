@@ -4,6 +4,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { MemoryRouter } from "react-router";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { api, ApiError, type LatexImport } from "@/lib/api";
+import { useAuthStore } from "@/stores/authStore";
 import { ProjectList } from "./ProjectList";
 
 let root: Root;
@@ -89,4 +90,80 @@ it("opens an imported zip, unless the user has left the page", async () => {
   await act(async () => root.render(null));
   await act(async () => finish({ id: "p3" } as never));
   expect(onOpenProject).not.toHaveBeenCalled();
+});
+
+const running = { id: "i1", name: "Thesis", repo: "o/thesis", error: null };
+
+/** Shows the list again, to an account with GitHub. */
+async function withGithub(...answers: object[][]) {
+  vi.useFakeTimers();
+  const imports = vi.spyOn(api.github, "imports");
+  for (const answer of answers) imports.mockResolvedValueOnce(answer as never);
+  await act(async () => useAuthStore.setState({ user: { isGuest: false, hasGithub: true } as never }));
+  return imports;
+}
+const poll = () => act(async () => void (await vi.advanceTimersByTimeAsync(1500)));
+
+it("shows a running import, and the document once it is done", async () => {
+  try {
+    const imports = await withGithub([running]);
+    expect(host.textContent).toContain("Importing from o/thesis…");
+    expect(host.textContent).not.toContain("Nothing here yet");
+    imports.mockRejectedValueOnce(new Error("offline")).mockResolvedValueOnce([]);
+    await poll();
+    expect(host.textContent).toContain("Importing from o/thesis…");
+    vi.mocked(api.projects.list).mockResolvedValue({ owned: [{ id: "i1", name: "Thesis", updatedAt: "2026-01-01 00:00:00" }], collaborated: [] } as never);
+    await poll();
+    expect(host.textContent).not.toContain("Importing");
+    expect(host.querySelector('a[href="/p/i1"]')).not.toBeNull();
+    expect(onOpenProject).not.toHaveBeenCalled();
+    await poll();
+    expect(imports).toHaveBeenCalledTimes(3);
+  } finally {
+    useAuthStore.setState({ user: null });
+    vi.useRealTimers();
+  }
+});
+
+it("says why an import failed until that is dismissed", async () => {
+  try {
+    await withGithub([running], [{ ...running, error: "No access" }]);
+    const dismiss = vi.spyOn(api.github, "dismissImport").mockResolvedValue({ ok: true });
+    await poll();
+    expect(host.textContent).toContain("Import of o/thesis failed: No access");
+    await act(async () => [...host.querySelectorAll("button")].find((b) => b.textContent === "Dismiss")!.click());
+    expect(dismiss).toHaveBeenCalledWith("i1");
+    expect(host.textContent).not.toContain("o/thesis");
+  } finally {
+    useAuthStore.setState({ user: null });
+    vi.useRealTimers();
+  }
+});
+
+it("opens the document of the import started here when it is done", async () => {
+  try {
+    const imports = await withGithub([]);
+    vi.spyOn(api.github, "repos").mockResolvedValue([{ fullName: "o/thesis", name: "thesis", owner: "o", private: false, defaultBranch: "main" }]);
+    vi.spyOn(api.github, "checkRepo").mockResolvedValue({ hasTypFiles: true, typFiles: ["a.typ"], totalFiles: 1, defaultBranch: "main" });
+    vi.spyOn(api.github, "import").mockResolvedValue({ ok: true, projectId: "i1", projectName: "Thesis" });
+    for (const label of ["Import from GitHub", "o/thesis", "Import Repository"])
+      await act(async () => [...host.querySelectorAll("button")].find((b) => b.textContent === label)!.click());
+    expect(host.textContent).toContain("Importing from o/thesis…");
+    expect(onOpenProject).not.toHaveBeenCalled();
+    // Failed, and dismissed in another tab: there is nothing to open.
+    imports.mockResolvedValueOnce([]);
+    await poll();
+    expect(host.textContent).not.toContain("Importing");
+    expect(onOpenProject).not.toHaveBeenCalled();
+
+    for (const label of ["Import from GitHub", "o/thesis", "Import Repository"])
+      await act(async () => [...host.querySelectorAll("button")].find((b) => b.textContent === label)!.click());
+    vi.mocked(api.projects.list).mockResolvedValue({ owned: [{ id: "i1", name: "Thesis", updatedAt: "2026-01-01 00:00:00" }], collaborated: [] } as never);
+    imports.mockResolvedValueOnce([]);
+    await poll();
+    expect(onOpenProject).toHaveBeenCalledWith("i1");
+  } finally {
+    useAuthStore.setState({ user: null });
+    vi.useRealTimers();
+  }
 });

@@ -7,12 +7,13 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
+use axum::http::StatusCode;
 use base64::alphabet;
 use base64::engine::{general_purpose::GeneralPurpose, DecodePaddingMode, GeneralPurposeConfig};
 use base64::Engine;
 use futures_util::stream::StreamExt;
 
-use super::{Blob, GithubClient};
+use super::{Blob, GithubClient, GithubError};
 use crate::error::AppError;
 use crate::security::paths::{assert_safe_relative_path, resolve_project_path};
 use crate::storage::Storage;
@@ -54,6 +55,16 @@ pub fn decode_blob_content(content: &str) -> Result<Vec<u8>, AppError> {
     engine.decode(cleaned.as_bytes()).map_err(AppError::internal)
 }
 
+/// A file that GitHub didn't send: the user is told, with GitHub's own words when it sent some.
+fn not_sent(e: GithubError) -> AppError {
+    if e.refused().is_some() {
+        return e.into();
+    }
+    tracing::warn!("GitHub didn't send a file: {e}");
+    let why = e.data_message.map_or(".".to_string(), |m| format!(": {}.", m.trim_end_matches('.')));
+    AppError::json(StatusCode::INTERNAL_SERVER_ERROR, format!("GitHub didn't send all files{why} Try again later."))
+}
+
 /// Downloads `blobs`, five at a time, into `staging`; path -> byte length.
 ///
 /// Drains every future instead of short-circuiting on the first error: dropping an in-flight
@@ -76,7 +87,7 @@ pub async fn download(
                     return Ok(None);
                 }
                 let one = async {
-                    let blob = gh.get_blob(owner, repo, &sha).await?;
+                    let blob = gh.get_blob(owner, repo, &sha).await.map_err(not_sent)?;
                     let bytes = decode_blob_content(blob.get("content").and_then(|c| c.as_str()).unwrap_or(""))?;
                     let dest = staging.file_path(&path)?;
                     let len = bytes.len() as u64;

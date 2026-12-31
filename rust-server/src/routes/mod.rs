@@ -4,6 +4,7 @@ pub mod auth;
 pub mod comments;
 pub mod file_ops;
 pub mod github;
+pub mod github_import;
 pub mod github_sync_routes;
 pub mod guest;
 pub mod health;

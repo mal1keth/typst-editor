@@ -2739,6 +2739,22 @@ Decision:
 Limits: a push sends the files as they are when "Push" is clicked, so what somebody else typed, uploaded or deleted while the dialog was open goes
 with it. The base can move as well when a project that was never pulled is pushed to a new branch: it is the head at that moment.
 
+## D-523: Imports from GitHub run in the background
+Decision:
+1. `POST /api/github/import` checks what it did before (access, quota, project limit), then answers 202 with the project's id and fetches the files on
+   a task of its own. A running import is a row of `github_imports` (migration 7). `GET /api/github/imports` lists the account's; the documents page
+   shows them and asks every 1.5 s while one runs.
+2. The project does not exist until it is whole: its row, its file rows, its last sync and the removal of the import's row are one transaction,
+   after the files are in place. So no route needs to know about unfinished projects, and nobody can type in one. The storage reservation is held until then.
+3. A failed import removes its files and keeps its row with the error, until it is dismissed or the same repository is imported again.
+   What GitHub or a check said is shown; an error of the server itself is only logged, and the row says that something went wrong.
+4. At start, an import that was running counts as failed. Its folder is removed only when no project has its id. The clean-up never deletes a project.
+5. Running imports count towards the project limit, and an account runs at most three at a time.
+6. The page opens the document of the import that was started on it, when it is still open by then.
+Why not a mark on `projects`: every route and the live connection would have to refuse projects that have it.
+Limits: a running import can't be cancelled, and one that failed starts from the beginning. Each file is a request to GitHub, of the 5,000 an hour
+an account has. A tab that was opened before the update goes to the project at once and doesn't find it until the import is done.
+
 ## D-524: A file list that GitHub cuts short is refused everywhere
 GitHub answers a recursive tree with at most 100,000 entries or 7 MB and marks a longer one `truncated: true`.
 Decision: the client's `get_tree` is the one place that reads a file list, and there a cut list is an error: "GitHub lists only part of this
@@ -2885,6 +2901,12 @@ Why closing and not only hiding the cursor: a ping nobody acknowledges is unsent
 ## D-552: A log line that can't be written is dropped
 The logger runs with `log_internal_errors(false)`. Its default is to report such a line on stderr, and that panics when stderr is closed
 too: any task that logged then ended, the one that handles signals among them, so SIGTERM did nothing.
+
+## D-554: A thumbnail that ran out of time is tried again twice
+After one minute, then after ten, through the same debounce as a change; a change whose debounce is running takes the retry's place.
+Before, a template whose first render hit `THUMBNAIL_TIMEOUT_MS` on a busy machine had no picture until its files changed or the server started again.
+Only a timeout is retried, as any other error would come again. Two tries, as a template that is simply too slow holds up the queue for the whole timeout each time.
+Not a setting. A restart forgets the pending retry; start-up schedules missing pictures itself, an outdated one waits for the next change.
 
 ## D-560: Our compiler exports some pages, a standard, and PDFs without tags
 Decision: `jump.patch` adds two methods to the compile result. `page_count()` counts the pages; `get_pdf(pages, standard, tagged)` takes page

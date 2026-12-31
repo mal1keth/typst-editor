@@ -246,8 +246,8 @@ async fn render_inner(
 }
 
 /// Renders the first page of the visible template `slug` to its thumbnail file. Renders to
-/// a temp file beside it and renames into place only on success. Returns false on any
-/// failure (logged; a missing binary only once per process); never panics.
+/// a temp file beside it and renames into place only on success. Returns whether it ran out
+/// of time. Any failure is logged (a missing binary only once per process); never panics.
 pub async fn render_thumbnail(config: &Config, db: &Db, slug: &str) -> bool {
     if !is_valid_template_slug(slug) {
         return false;
@@ -258,7 +258,7 @@ pub async fn render_thumbnail(config: &Config, db: &Db, slug: &str) -> bool {
         let _ = tokio::fs::remove_file(&tmp).await;
     }
     match result {
-        Ok(ok) => ok,
+        Ok(_) => false,
         Err(RenderError::NotFound) => {
             if first_time(&MISSING_BINARY_LOGGED) {
                 tracing::warn!(
@@ -270,7 +270,7 @@ pub async fn render_thumbnail(config: &Config, db: &Db, slug: &str) -> bool {
         }
         Err(e) => {
             tracing::warn!("Thumbnails: rendering {slug} failed: {}", failure_reason(&e));
-            false
+            matches!(e, RenderError::TimedOut(_))
         }
     }
 }

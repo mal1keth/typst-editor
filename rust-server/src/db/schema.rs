@@ -26,6 +26,7 @@ pub const MIGRATIONS: &[Migration] = &[
     Migration { version: 4, name: "pdf_links", up: pdf_links },
     Migration { version: 5, name: "history_texts", up: history_texts },
     Migration { version: 6, name: "comments", up: comments },
+    Migration { version: 7, name: "github_imports", up: github_imports },
 ];
 
 const VERSION_DDL: &str = "CREATE TABLE IF NOT EXISTS schema_version (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at TEXT NOT NULL DEFAULT (datetime('now')))";
@@ -247,6 +248,14 @@ fn pdf_links(conn: &Connection) -> rusqlite::Result<()> {
     )
 }
 
+/// D-523: imports that run or failed; `id` is the project's to be.
+fn github_imports(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE github_imports (id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, \
+         name TEXT NOT NULL, repo TEXT NOT NULL, error TEXT)",
+    )
+}
+
 /// D-504: a history group's texts, each stored once per project. Existing entries keep their diffs and have no texts.
 fn history_texts(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(
@@ -370,7 +379,7 @@ mod tests {
         assert_eq!(
             tables,
             [
-                "collaborator_removals", "collaborators", "comments", "deleted_templates", "edit_history", "edit_history_files", "history_texts", "pdf_links", "project_files", "projects", "schema_version",
+                "collaborator_removals", "collaborators", "comments", "deleted_templates", "edit_history", "edit_history_files", "github_imports", "history_texts", "pdf_links", "project_files", "projects", "schema_version",
                 "share_links", "users"
             ]
         );
@@ -442,7 +451,7 @@ mod tests {
         baseline(&conn).unwrap();
         let before: Vec<_> = objects(&conn).into_iter().filter(|o| !o.1.starts_with("edit_history")).collect();
         migrate(&conn).unwrap();
-        let after: Vec<_> = objects(&conn).into_iter().filter(|o| !["schema_version", "collaborator_removals", "deleted_templates", "pdf_links", "history_texts"].contains(&o.1.as_str()) && !o.1.starts_with("edit_history") && !o.1.starts_with("comments")).collect();
+        let after: Vec<_> = objects(&conn).into_iter().filter(|o| !["schema_version", "collaborator_removals", "deleted_templates", "pdf_links", "history_texts", "github_imports"].contains(&o.1.as_str()) && !o.1.starts_with("edit_history") && !o.1.starts_with("comments")).collect();
         assert_eq!(after, before);
         assert_eq!(current_version(&conn).unwrap(), latest());
     }
