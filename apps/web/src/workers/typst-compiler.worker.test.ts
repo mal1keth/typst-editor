@@ -192,7 +192,7 @@ it("gives the compiler the project's fonts as they are now, for the preview and 
     Response.json({
       files: Object.entries(fonts).map(([path, family]) => ({ path, version: family, binary: true, ...(!listed && { content: btoa(FONT_HEAD + family) }) })),
       tooLarge,
-      maxBinaryBytes: 5 * 2 ** 20,
+      maxFontBytes: 10 * 2 ** 20,
     });
   const replies = vi.fn();
   const preview = async () => {
@@ -227,7 +227,7 @@ it("gives the compiler the project's fonts as they are now, for the preview and 
   server = withFonts({ "c.ttf": "damaged" }, ["b.OTF", "big.png"]);
   expect(await preview()).toEqual({
     families: [],
-    problems: ["b.OTF is over 5 MB, so it is left out.", "c.ttf can't be read as a font. Typst takes TTF, OTF and TTC files."],
+    problems: ["b.OTF is over 10 MB, the limit for fonts, so it is not used.", "c.ttf can't be read as a font. Typst takes TTF, OTF and TTC files."],
   });
   expect(projectFonts).toEqual([]);
 });

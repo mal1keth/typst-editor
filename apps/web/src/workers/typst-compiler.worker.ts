@@ -381,10 +381,11 @@ async function doMount(
   }
   loaded = new Map([...files.values()].map((f) => [f.path, f.version]));
   loadedUrl = url;
-  const { tooLarge = [], maxBinaryBytes = 0 } = data;
+  const { tooLarge = [], maxBinaryBytes = 0, maxFontBytes = 0 } = data;
   const limit = `${maxBinaryBytes / 2 ** 20} MB`;
   leftOut = tooLarge.length ? `failed to load file: it doesn't exist, or is one of those over ${limit}, which are left out: ${tooLarge.join(", ")}` : "";
-  await setProjectFonts(c, fontFiles, tooLarge.filter(isFontPath).map((path) => `${path} is over ${limit}, so it is left out.`));
+  const largeFonts = tooLarge.filter(isFontPath).map((path) => `${path} is over ${maxFontBytes / 2 ** 20} MB, the limit for fonts, so it is not used.`);
+  await setProjectFonts(c, fontFiles, largeFonts);
   vfsAdd?.end();
   mount?.end(mountStats(data.files));
 
@@ -527,9 +528,8 @@ async function handleMessage(e: MessageEvent) {
     if (rawMessages.length > 0) errorMsg = rawMessages.join("\n");
     const fonts = usedProjectFonts();
     // The preview draws many damaged fonts; making a PDF is stricter, and doesn't say which file it was.
-    if (msg.pdf && fonts.length && /process font|unreachable/.test(errorMsg)) {
-      errorMsg = `${errorMsg}. A font of the project may be damaged: ${fonts.join(", ")}`;
-    }
+    const why = /process font/.test(errorMsg) ? `${errorMsg}. ` : errorMsg === "unreachable" ? "" : null;
+    if (msg.pdf && fonts.length && why !== null) errorMsg = `${why}A font of the project may be damaged: ${fonts.join(", ")}`;
     const notLoaded = caught instanceof LoadError ? caught.what : undefined;
     self.postMessage({ id: msg.id, type: "error", error: errorMsg, notLoaded, ...(perf && { perf: perf.report() }) });
   }

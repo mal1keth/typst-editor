@@ -43,6 +43,8 @@ beforeAll(async () => {
       "blob.dat": Buffer.from([0x66, 0xff, 0x67]),
       "big.png": Buffer.alloc(5 * MIB + 1, 1),
       "edge.png": Buffer.alloc(5 * MIB, 2),
+      "edge.otf": Buffer.alloc(10 * MIB, 2),
+      "large.TTC": Buffer.alloc(10 * MIB + 1, 1),
     },
     { name: "VFS" },
   );
@@ -56,7 +58,7 @@ describe("files-all", () => {
     });
     expect(res.status).toBe(200);
     const { files, ...rest } = res.json<{ files: Entry[] }>();
-    expect(rest).toEqual({ tooLarge: ["big.png"], maxBinaryBytes: 5 * MIB });
+    expect(rest).toEqual({ tooLarge: ["big.png", "large.TTC"], maxBinaryBytes: 5 * MIB, maxFontBytes: 10 * MIB });
     const edge = files.find((f) => f.path === "edge.png");
     if (!edge) throw new Error("edge.png missing");
     expect(edge.content === Buffer.alloc(5 * MIB, 2).toString("base64")).toBe(true);

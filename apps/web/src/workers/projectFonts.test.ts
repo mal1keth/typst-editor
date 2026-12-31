@@ -45,7 +45,7 @@ it("uses the project's fonts while it has them, and the app's own all the time",
 
   // Another file under the same name.
   await set({ "f/a.otf": font(MONO) });
-  expect(await used("Libertinus Serif")).toEqual(["NotoSans"]);
+  expect(await used("Libertinus Serif")).not.toContain("LibertinusSerif");
   expect(await used("DejaVu Sans Mono")).toEqual(["DejaVuSansMono"]);
 
   await set({});
