@@ -10,7 +10,7 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use super::budget::Budgets;
-use super::protocol::{presence_msg, PresenceUser};
+use super::protocol::{comments_msg, presence_msg, PresenceUser};
 use super::route::{push_text, send_checked};
 use super::types::{Out, WsUser};
 
@@ -18,6 +18,8 @@ use super::types::{Out, WsUser};
 struct Member {
     conn_id: u64,
     user: Option<WsUser>,
+    /// It may edit, and so read the comments (D-540).
+    writes: bool,
     out: mpsc::UnboundedSender<Out>,
     queued: Arc<AtomicUsize>,
     /// The share link that raised its permission (D-079), and the token that closes it.
@@ -210,6 +212,7 @@ impl Presence {
         project_id: &str,
         conn_id: u64,
         user: Option<WsUser>,
+        writes: bool,
         out: mpsc::UnboundedSender<Out>,
         queued: Arc<AtomicUsize>,
         link_id: Option<String>,
@@ -235,7 +238,7 @@ impl Presence {
         }
         let allowance = queued.load(Ordering::SeqCst) as u64;
         let project = state.projects.entry(project_id.to_owned()).or_default();
-        project.add(Member { conn_id, user, out, queued, link_id, revoke, session, allowance });
+        project.add(Member { conn_id, user, writes, out, queued, link_id, revoke, session, allowance });
         self.announce(project_id, project, Some(conn_id));
     }
 
@@ -315,6 +318,16 @@ impl Presence {
             }
         }
         self.charge(start);
+    }
+
+    /// D-540: tells the project's sockets that may edit that `thread`, or any of the comments, changed.
+    pub fn comments_changed(&self, project_id: &str, thread: Option<i64>) {
+        let state = self.lock();
+        let Some(project) = state.projects.get(project_id) else { return };
+        let msg: Arc<str> = comments_msg(thread).into();
+        for m in project.members.iter().filter(|m| m.writes) {
+            send_checked(&m.out, &m.queued, msg.clone(), self.opts.limit.saturating_add(m.allowance));
+        }
     }
 
     /// Cancels the revoke token of every socket of the project whose permission the link
@@ -414,7 +427,7 @@ mod tests {
     fn join(p: &Presence, project: &str, id: u64, u: Option<WsUser>) -> (Rx, Arc<AtomicUsize>) {
         let (tx, rx) = mpsc::unbounded_channel();
         let q = Arc::new(AtomicUsize::new(0));
-        p.join(project, id, u, tx, q.clone(), None, CancellationToken::new(), None, Instant::now());
+        p.join(project, id, u, true, tx, q.clone(), None, CancellationToken::new(), None, Instant::now());
         (rx, q)
     }
 
@@ -566,7 +579,7 @@ mod tests {
         std::mem::forget(rx);
         let tok = CancellationToken::new();
         let session = session.map(|(s, e)| (s.to_owned(), e));
-        p.join(project, id, u, tx, Arc::new(AtomicUsize::new(0)), link.map(str::to_owned), tok.clone(), session, authorized_at);
+        p.join(project, id, u, true, tx, Arc::new(AtomicUsize::new(0)), link.map(str::to_owned), tok.clone(), session, authorized_at);
         tok
     }
 
