@@ -46,6 +46,8 @@ export type ServerMessage =
   | { type: "awareness"; from: number; userId: string | null; name: string; selection: Selection | null }
   /** D-502: whether someone else has the file open, and the `from` whose cursor is gone. */
   | { type: "peers"; others: boolean; left: number | undefined }
+  /** D-540: this thread's comments changed; null: any may have. */
+  | { type: "comments"; thread: number | null }
   | {
       type: "recovery";
       at: unknown;
@@ -58,7 +60,7 @@ export type ServerMessage =
 // tag 1 `sync`: [header, update, stateVector]; tag 2 `update`: [header, update]
 // (relay) or, sent by this client, [header, update(, base)]. A header is a
 // UTF-8 JSON object. saved, applied, restored, presence, awareness,
-// peers and recovery stay JSON text frames.
+// peers, comments and recovery stay JSON text frames.
 export const TAG_SYNC = 1;
 export const TAG_UPDATE = 2;
 
@@ -204,6 +206,7 @@ export function decodeServerMessage(data: unknown): ServerMessage | null {
         selection,
       };
     }
+    if (msg.type === "comments") return { type: "comments", thread: typeof msg.thread === "number" ? msg.thread : null };
     if (msg.type === "recovery") {
       return {
         type: "recovery",

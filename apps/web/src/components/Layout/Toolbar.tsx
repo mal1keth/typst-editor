@@ -37,6 +37,11 @@ interface Props {
   onCompileModeChange: (mode: CompileMode) => void;
   onCompile: () => void;
   onHistory?: () => void;
+  /** Shows the comments; unset for those who may not see them. */
+  onComments?: () => void;
+  showingComments?: boolean;
+  /** How many threads are open. */
+  openComments?: number;
   /** Open the find panel; unset while no text file is open. */
   onFind?: () => void;
   filePaneCollapsed: boolean;
@@ -84,6 +89,9 @@ export const Toolbar = memo(function Toolbar({
   onCompileModeChange,
   onCompile,
   onHistory,
+  onComments,
+  showingComments = false,
+  openComments = 0,
   onFind,
   filePaneCollapsed,
   onToggleFilePane,
@@ -102,6 +110,18 @@ export const Toolbar = memo(function Toolbar({
           <span aria-hidden="true" className="size-1.5 rounded-full bg-success" />
           <span className="sr-only">(linked)</span>
         </>
+      )}
+    </>
+  );
+
+  const commentsLabel = (
+    <>
+      Comments
+      {openComments > 0 && (
+        <span className="text-muted tabular-nums">
+          {openComments}
+          <span className="sr-only"> open</span>
+        </span>
       )}
     </>
   );
@@ -175,6 +195,16 @@ export const Toolbar = memo(function Toolbar({
               History
             </Button>
           )}
+          {onComments && (
+            <Button
+              variant="ghost"
+              aria-pressed={showingComments}
+              onClick={onComments}
+              className={cx(showingComments && "bg-ink/[.08]")}
+            >
+              {commentsLabel}
+            </Button>
+          )}
           {showShareAndGitHub && (
             <>
               <Button
@@ -220,6 +250,7 @@ export const Toolbar = memo(function Toolbar({
                   {compileSwitch("w-full")}
                 </div>
                 {showHistory && item("History", onHistory, showingHistory)}
+                {onComments && item(commentsLabel, onComments, showingComments)}
                 {showShareAndGitHub && (
                   <>
                     {item(githubLabel, onGitHub, showingGitHub)}
