@@ -11,9 +11,11 @@ const onImported = vi.fn();
 const text = () => host.textContent!;
 const button = (label: string) => [...host.querySelectorAll("button")].find((b) => b.textContent!.includes(label))!;
 const click = (label: string) => act(async () => button(label).click());
+/** The search, or the name once a repository is chosen. */
+const lastInput = () => [...host.querySelectorAll("input")].at(-1)!;
 const fill = (value: string) =>
   act(async () => {
-    const input = host.querySelector("input")!;
+    const input = lastInput();
     Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value")!.set!.call(input, value);
     input.dispatchEvent(new window.Event("input", { bubbles: true }));
   });
@@ -53,7 +55,7 @@ describe("ImportGitHubDialog", () => {
     expect(vi.mocked(api.github.checkRepo).mock.calls).toEqual([["Org/Thesis", "trunk"]]);
     expect(text()).toContain("5 files total, 2 .typ files");
     expect(text()).toContain("Typst files: a.typ, b.typ");
-    expect(host.querySelector("input")!.value).toBe("Thesis");
+    expect(lastInput().value).toBe("Thesis");
     await fill(" ");
     expect(button("Import Repository").disabled).toBe(true);
     await fill("My thesis");
@@ -86,6 +88,7 @@ describe("ImportGitHubDialog", () => {
     expect(text()).toContain("Too large");
     expect(button("Import Repository").disabled).toBe(false);
     await click("Back to repo list");
+    expect(api.github.repos).toHaveBeenCalledTimes(2);
     vi.mocked(api.github.checkRepo).mockRejectedValueOnce(new Error("No access"));
     await click("Org/Thesis");
     expect(text()).not.toContain("Too large");

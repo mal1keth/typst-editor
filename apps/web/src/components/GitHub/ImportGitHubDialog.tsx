@@ -83,9 +83,15 @@ export function ImportGitHubDialog({ onClose, onImported }: Props) {
           </div>
         )}
 
-        {!selectedRepo ? (
-          <PagedList what="repositories" load={api.github.repos} name={repoName} note={repoNote} onPick={handleSelectRepo} />
-        ) : (
+        <PagedList
+          what="repositories"
+          load={api.github.repos}
+          name={repoName}
+          note={repoNote}
+          onPick={handleSelectRepo}
+          hidden={!!selectedRepo}
+        />
+        {selectedRepo && (
           <div className="space-y-4">
             <button
               onClick={() => setSelectedRepo(null)}
