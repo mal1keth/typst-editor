@@ -119,7 +119,7 @@ async fn a_lost_connection_loses_its_cursor() {
         while !matches!(b.rx.recv().await.unwrap(), Out::Ping) {}
         heard.store(true, Ordering::SeqCst);
     }
-    assert_eq!(a.next_of("peers").await.unwrap(), serde_json::json!({"type": "peers", "others": true}));
+    assert!(a.rx.try_recv().is_err());
     // Answered no more.
     assert_eq!(a.next_of("peers").await.unwrap()["left"], 2);
     let mut pings = 0;
