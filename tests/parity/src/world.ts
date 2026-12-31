@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { authCookie } from "./auth.js";
 import { createUser, openDb, projectDir, type Db } from "./db.js";
-import { startServer, type StartOptions, type TestServer } from "./server.js";
+import { forgetDocuments, startServer, type StartOptions, type TestServer } from "./server.js";
 
 /** A server, its database and a signed-in owner. */
 export interface World {
@@ -34,9 +34,10 @@ export const timerEnv = (t: Timers): Record<string, string> => ({
   YJS_GC_MS: String(t.gcMs),
 });
 
-/** A crash: the server process is killed; the documents in memory, unsaved changes included, go with it. */
+/** A crash of the machine: the server is killed; its documents, unsaved changes included, go with it. */
 export async function down(w: World): Promise<void> {
   await w.server.stop("SIGKILL");
+  forgetDocuments(w.server);
 }
 
 /** The server comes back on the same port and data dir, with these timers. */

@@ -2706,6 +2706,30 @@ Why not GitHub's search: it can't be limited to the repositories an account can 
 Limits: the end is a page that brings nothing new, so every full read costs a call more. A repository updated while the pages are read can be
 missed until the list is opened again. A search for a name that isn't there reads every page, 30 calls for 3,000 repositories, of the 5,000 an hour an account has.
 
+## D-512: A document's Yjs state is kept over restarts
+Decision:
+1. The state is in `DATA_DIR/live/<projectId>/<path>`, from the moment a document is opened (`rust-server/src/ws/journal.rs`). The file
+   starts with the lineage, who owns which client ids and the state; every change since is appended before anyone is told of it. So after
+   a restart a tab meets the same document: it merges, and keeps its undo and its place. The web client needed no change. A file on disk
+   per document instead of a table: no migration, and nothing to read when it is missing.
+2. **Deleting the file is always safe.** The next open then builds the document from its text under a new lineage, as before. That is what
+   happens to a file that can't be read or written, that has grown by 64 MB without a quiet save, or that was not closed when the machine itself went
+   down (its last changes may never have reached the disk). A reset (1013) drops it too.
+3. The text on disk stays the truth. `SAVING` and `SAVED` marks stand around each write of the text, so an open can tell a text the
+   server wrote itself from one changed outside. The server's own: unsaved changes go on. Changed outside: everything is replayed, then
+   the document is made equal to the disk's text, as `reload` does, and what was not saved goes to History (D-315.3).
+4. A kill leaves unsaved changes in the file. The next start opens those documents, saves and closes them before it serves (`Collab::settle`), so nothing reads
+   an old text. It gives them 20 s, then serves; requests for a project that is not done wait. A document is marked before it
+   is tried. If the start dies on it, the next one moves its state to `DATA_DIR/live-aside/`, logs an error and uses the text.
+5. With nobody connected, the state is dropped if nobody ever changed the document, or if it has over 100,000 pieces or 2,000 client ids.
+6. A moved file takes its state along, a copy starts afresh, a deleted one loses it. That of a file a pull removes goes at the next start. The states count towards the account's storage.
+Limits: the seqs of saves are still lost with a restart, so a tab sends again what it has; the server has it and changes nothing. A position in
+the state (a comment's anchor) is good only as long as the state is, so whoever stores one needs the words as well. What two people type while the server is
+down is merged, but only if their document was open or edited when it went.
+An outside change is put into the document letter by letter where it differs, as `reload` does, so what somebody types in the same place meanwhile can land inside a word of it.
+Cost (release build, on the VPS, v2 sockets): a first open takes up to 23 ms longer, for writing the file. Opening again takes as long as before for 100 kB without
+edits, 94 ms instead of 54 for 1 MB, and 525 ms instead of 69 for 1 MB with 50,000 scattered insertions. Memory grows by the same 50 MiB for 30 open documents.
+
 ## D-530: A project's fonts are used
 Decision:
 1. The preview and Download PDF are both made by the browser's compiler, so both ignored a project's fonts. Whenever the worker mounts the

@@ -1,7 +1,8 @@
 // textSource and the local-change counting of the web client's yjs-setup.ts (D-003, D-006): what
 // the editor binding reads, and that every write into the Y.Text (not only the editor's)
 // reaches the server while the server's own updates do not count as this tab's.
-// - A crash is the server process SIGKILLed (down) and a new one started on the same port and data
+// - A crash loses the documents' states too (D-512; ws/restart.test.ts keeps them): the server process
+//   SIGKILLed (down) and a new one started on the same port and data
 //   dir (up); the server's timers are its env at start.
 // - The malformed sync is made by src/web-client.ts installCorruptingSocket().
 import { writeFileSync } from "node:fs";
