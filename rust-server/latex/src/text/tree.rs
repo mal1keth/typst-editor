@@ -258,6 +258,13 @@ pub struct Class {
     pub section_numbering: Option<&'static str>,
 }
 
+impl Class {
+    /// The width of the text in em, about: of a column, or of the page for what is `wide`.
+    pub fn column(&self, wide: bool) -> f64 {
+        72.0 * self.page.column(self.two_columns && !wide) / self.size.unwrap_or(10.0)
+    }
+}
+
 /// Leaves a size only to lines that have one from end to end.
 pub fn sized(v: Vec<Inl>) -> Vec<Inl> {
     fn has(i: &Inl) -> bool {

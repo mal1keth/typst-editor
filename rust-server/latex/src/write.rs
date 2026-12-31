@@ -115,6 +115,8 @@ struct Writer<'a> {
     main_counter: Option<String>,
     /// How many columns share the line where the writer is.
     share: usize,
+    /// The width of the text there in em, about.
+    column: f64,
     start: Instant,
     limits: Limits,
     size: usize,
@@ -315,6 +317,7 @@ impl<'a> Writer<'a> {
             operators: Vec::new(),
             main_counter: None,
             share: 1,
+            column: doc.class.column(false),
             start,
             limits,
             size: 0,
@@ -530,7 +533,9 @@ impl<'a> Writer<'a> {
                 let wide = *wide && doc.class.two_columns;
                 // One with a number stays behind those that wait already.
                 let waits = !at.top && (wide || caption.is_some() && !self.now.wide.is_empty());
+                let column = std::mem::replace(&mut self.column, doc.class.column(wide));
                 let s = self.float(*kind, body, caption.as_deref(), *target, wide, (at.top || waits) && !here);
+                self.column = column;
                 if waits {
                     self.now.wide.push(s);
                     return String::new();
