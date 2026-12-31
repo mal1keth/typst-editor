@@ -5,9 +5,9 @@
 //!   UTF-8 char boundaries, each payload a `Bytes` slice of the shared message (never a copy);
 //!   one frame is handed to tungstenite at a time, so a socket holds at most one fragment
 //!   beyond the shared message;
-//! - D-121.4: the connect sync (`Outbound::Sync`) is one Text message of three parts: the
-//!   socket's head, the document's shared data and a static tail. Its frames never span two
-//!   parts, so every frame of the shared data is a zero-copy slice of the document's `Arc<str>`;
+//! - D-121.4: the connect sync (`Outbound::Sync`) is one Binary message of three parts: the
+//!   socket's head, the document's shared update and a tail. Its frames never span two parts, so
+//!   every frame of the shared update is a zero-copy slice of the document's `Bytes`;
 //! - the write-stall rule: while output is pending, at least `STALL_MIN_BYTES` must be written
 //!   per `STALL_WINDOW`, else the sink fails (and so does the stream: the connection is
 //!   dropped without a close frame).
@@ -81,7 +81,7 @@ impl Fragments {
     }
 
     /// One text made of `parts` (each valid UTF-8), in order.
-    pub(crate) fn parts(parts: Vec<Bytes>, max: usize) -> Fragments {
+    fn parts(parts: Vec<Bytes>, max: usize) -> Fragments {
         let mut parts: VecDeque<Bytes> = parts.into_iter().filter(|p| !p.is_empty()).collect();
         if parts.is_empty() {
             parts.push_back(Bytes::new());
@@ -132,53 +132,18 @@ impl Iterator for Fragments {
     }
 }
 
-/// D-121.4: protocol v2's connect sync as one text of three parts: the socket's head, the
-/// document's shared data (never copied) and a static tail.
-#[derive(Debug, Clone)]
-pub(crate) struct SyncText {
-    head: String,
-    shared: Arc<str>,
-    tail: &'static str,
-}
-
-impl SyncText {
-    pub(crate) fn new(head: String, shared: Arc<str>, tail: &'static str) -> SyncText {
-        SyncText { head, shared, tail }
-    }
-
-    /// The length of the whole text.
-    pub(crate) fn len(&self) -> usize {
-        self.head.len() + self.shared.len() + self.tail.len()
-    }
-
-    /// The whole text, copied (texts of at most one fragment, and sinks other than `WsSocket`).
-    pub(crate) fn joined(&self) -> String {
-        let mut s = String::with_capacity(self.len());
-        s.push_str(&self.head);
-        s.push_str(&self.shared);
-        s.push_str(self.tail);
-        s
-    }
-
-    /// The frames of the text: the head's, zero-copy slices of the shared data, the tail's.
-    pub(crate) fn fragments(self, max: usize) -> Fragments {
-        let shared = Bytes::from_owner(SharedText(self.shared));
-        Fragments::parts(vec![Bytes::from(self.head), shared, Bytes::from_static(self.tail.as_bytes())], max)
-    }
-}
-
-/// Protocol v3's connect sync as one binary message of three parts: the socket's head, the
+/// D-121.4: the connect sync as one binary message of three parts: the socket's head, the
 /// document's shared update (never copied) and a tail.
 #[derive(Debug, Clone)]
-pub(crate) struct SyncBinary {
+pub(crate) struct SyncFrame {
     head: Bytes,
     shared: Bytes,
     tail: Bytes,
 }
 
-impl SyncBinary {
-    pub(crate) fn new(head: Bytes, shared: Bytes, tail: Bytes) -> SyncBinary {
-        SyncBinary { head, shared, tail }
+impl SyncFrame {
+    pub(crate) fn new(head: Bytes, shared: Bytes, tail: Bytes) -> SyncFrame {
+        SyncFrame { head, shared, tail }
     }
 
     /// The length of the whole message.
@@ -205,19 +170,18 @@ impl SyncBinary {
 #[derive(Debug)]
 pub(crate) enum Outbound {
     Msg(Message),
-    Sync(SyncText),
-    SyncBin(SyncBinary),
+    Sync(SyncFrame),
 }
 
-impl From<SyncBinary> for Outbound {
-    fn from(s: SyncBinary) -> Outbound {
-        Outbound::SyncBin(s)
+impl From<SyncFrame> for Outbound {
+    fn from(s: SyncFrame) -> Outbound {
+        Outbound::Sync(s)
     }
 }
 
-/// A binary sync for a sink of plain messages (the socket layer's test sinks): the joined bytes.
-impl From<SyncBinary> for Message {
-    fn from(s: SyncBinary) -> Message {
+/// A sync for a sink of plain messages (the socket layer's test sinks): the joined bytes.
+impl From<SyncFrame> for Message {
+    fn from(s: SyncFrame) -> Message {
         Message::Binary(s.joined())
     }
 }
@@ -225,19 +189,6 @@ impl From<SyncBinary> for Message {
 impl From<Message> for Outbound {
     fn from(m: Message) -> Outbound {
         Outbound::Msg(m)
-    }
-}
-
-impl From<SyncText> for Outbound {
-    fn from(s: SyncText) -> Outbound {
-        Outbound::Sync(s)
-    }
-}
-
-/// A sync for a sink of plain messages (the socket layer's test sinks): the joined text.
-impl From<SyncText> for Message {
-    fn from(s: SyncText) -> Message {
-        Message::Text(s.joined().into())
     }
 }
 
@@ -384,9 +335,9 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Sink<Outbound> for WsSocket<T> {
             Outbound::Msg(Message::Text(t)) if t.len() > max => Fragments::new(Bytes::from(t), max),
             Outbound::Msg(Message::Binary(b)) if b.len() > max => Fragments::binary(vec![b], max),
             Outbound::Sync(s) if s.len() > max => s.fragments(max),
-            Outbound::SyncBin(s) if s.len() > max => s.fragments(max),
+            Outbound::Sync(s) if s.len() > max => s.fragments(max),
             Outbound::Sync(s) => return this.start(TsMessage::Text(s.joined().into())),
-            Outbound::SyncBin(s) => return this.start(TsMessage::Binary(s.joined())),
+            Outbound::Sync(s) => return this.start(TsMessage::Binary(s.joined())),
             Outbound::Msg(m) => return this.start(into_tungstenite(m)),
         };
         let first = frames.next();
@@ -513,7 +464,7 @@ mod tests {
         let base = shared.as_ptr() as usize;
         let (head, tail) = (Bytes::from_static(&[1, 0, 0, 0, 2, b'{', b'}', 0, 0]), Bytes::from_static(&[0, 0, 0, 1, 0, 7]));
         assert_eq!(head.len(), 9);
-        let sync = SyncBinary::new(head.clone(), shared.clone(), tail.clone());
+        let sync = SyncFrame::new(head.clone(), shared.clone(), tail.clone());
         assert_eq!(sync.len(), 9 + shared.len() + 6);
         let frames: Vec<Frame> = sync.fragments(FRAGMENT_BYTES).collect();
         assert_eq!(frames.len(), 1 + shared.len().div_ceil(FRAGMENT_BYTES) + 1);
@@ -567,8 +518,8 @@ mod tests {
         let (head, tail) = (Bytes::from_static(b"head"), Bytes::from_static(b"tail"));
         let shared = Bytes::from((0..300 * 1024).map(|i| (i % 241) as u8).collect::<Vec<u8>>());
         server.send(Outbound::Msg(Message::Binary(big.clone()))).await.unwrap();
-        server.send(Outbound::SyncBin(SyncBinary::new(head.clone(), Bytes::from_static(&[9, 8]), tail.clone()))).await.unwrap();
-        server.send(Outbound::SyncBin(SyncBinary::new(head.clone(), shared.clone(), tail.clone()))).await.unwrap();
+        server.send(Outbound::Sync(SyncFrame::new(head.clone(), Bytes::from_static(&[9, 8]), tail.clone()))).await.unwrap();
+        server.send(Outbound::Sync(SyncFrame::new(head.clone(), shared.clone(), tail.clone()))).await.unwrap();
         server.send(Outbound::Msg(Message::Text("after".into()))).await.unwrap();
         assert_eq!(client.next().await.unwrap().unwrap(), TsMessage::Binary(big));
         assert_eq!(client.next().await.unwrap().unwrap(), TsMessage::Binary(Bytes::from_static(b"head\x09\x08tail")));

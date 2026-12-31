@@ -51,7 +51,7 @@ describe("ws.ts", () => {
     const doc = syncDoc(await conn.next("sync"));
     const before = Y.encodeStateVector(doc);
     doc.getText("content").insert(11, "!");
-    conn.send(JSON.parse(updateFrame(Y.encodeStateAsUpdate(doc, before), { seq: 1 })));
+    conn.sendRaw(updateFrame(Y.encodeStateAsUpdate(doc, before), { seq: 1 }));
     const saved = await conn.next("saved", { ms: 5000 });
     expect(saved.diskHash).toBe(textHash("Hello world!"));
     expect(await serverText(server, projectId, "main.typ", { cookie })).toBe("Hello world!");

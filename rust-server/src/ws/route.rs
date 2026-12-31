@@ -31,9 +31,9 @@ use super::protocol::{
     SEND_BUFFER_FULL, SERVER_ERROR, SHUTTING_DOWN, SLOW_DOWN, UNAUTHORIZED,
 };
 use super::sessions::session_keys;
-use super::transport::sink::{shared_text, SyncBinary, SyncText};
+use super::transport::sink::{shared_text, SyncFrame};
 use super::types::{ConnInit, DocCmd, FramePermit, Out, Permission};
-use super::wire::{self, Resume, Wire};
+use super::wire::{self, Resume};
 use super::{canonical_path, Collab};
 use crate::http::cookies::get_cookie;
 use crate::security::paths::decode_path_tail;
@@ -64,9 +64,7 @@ pub(crate) struct Accepted {
     pub session: Option<String>,
     /// D-094: the client's IP (`client_ip`), for the reader connect bucket.
     pub client_ip: String,
-    /// D-211: the protocol the socket speaks (`?v=2` or `?v=3`).
-    pub wire: Wire,
-    /// A v3 resume request (`lineage` and `sv`); always None on v2.
+    /// A resume request (`lineage` and `sv`).
     pub resume: Option<Resume>,
     /// D-405: when authorization began, so a revoke that lands after it cancels the socket's join.
     pub authorized_at: std::time::Instant,
@@ -132,7 +130,9 @@ pub(crate) async fn prepare(
     peer: Option<SocketAddr>,
 ) -> Result<Accepted, Refusal> {
     let query = query.unwrap_or("");
-    let wire = wire::wire_version(query_param(query, "v").as_deref()).ok_or((CLOSE_POLICY, OUT_OF_DATE))?;
+    if query_param(query, "v").as_deref() != Some("3") {
+        return Err((CLOSE_POLICY, OUT_OF_DATE));
+    }
     let unauthorized = (CLOSE_POLICY, UNAUTHORIZED);
     let (project_raw, tail_raw) = split_target(path).ok_or(unauthorized)?;
     let project_id = decode_path_tail(project_raw).map_err(|_| unauthorized)?;
@@ -155,11 +155,8 @@ pub(crate) async fn prepare(
         Ok(Some(auth)) => {
             let file_path = canonical_path(&file_path);
             let client_ip = client_ip(headers, peer, &state.config.trusted_proxies);
-            let resume = match wire {
-                Wire::V3 => wire::parse_resume(query_param(query, "lineage").as_deref(), query_param(query, "sv").as_deref()),
-                Wire::V2 => None,
-            };
-            Ok(Accepted { project_id, file_path, auth, session: query_param(query, "session"), client_ip, authorized_at, wire, resume })
+            let resume = wire::parse_resume(query_param(query, "lineage").as_deref(), query_param(query, "sv").as_deref());
+            Ok(Accepted { project_id, file_path, auth, session: query_param(query, "session"), client_ip, authorized_at, resume })
         }
         Ok(None) => Err(unauthorized),
         Err(e) => {
@@ -177,7 +174,6 @@ struct Conn {
     id: u64,
     project_id: String,
     permission: Permission,
-    wire: Wire,
     doc: mpsc::UnboundedSender<DocCmd>,
     /// The socket's `SOCKET_INFLIGHT_FRAMES` frame permits, taken before any bytes (D-083.2).
     frames: Arc<Semaphore>,
@@ -232,7 +228,6 @@ async fn connect(
         seq_key,
         owner_sid,
         revoke: revoke.clone(),
-        wire: a.wire,
         resume: a.resume,
     };
     collab.settled(&a.project_id).await;
@@ -246,7 +241,7 @@ async fn connect(
     };
     let inflight = [socket, (doc.inflight, doc.inflight_cap), collab.ledger().inflight()];
     let frames = Arc::new(Semaphore::new(SOCKET_INFLIGHT_FRAMES));
-    Ok(Conn { id, project_id: a.project_id, permission: a.auth.permission, wire: a.wire, doc: doc.tx, frames, inflight, inflight_small, revoke, _slot: doc.slot })
+    Ok(Conn { id, project_id: a.project_id, permission: a.auth.permission, doc: doc.tx, frames, inflight, inflight_small, revoke, _slot: doc.slot })
 }
 
 /// D-071.1, D-083: one of the socket's frame permits first, then permits for a frame of `len`
@@ -349,7 +344,7 @@ pub(super) async fn write_loop<S, M>(
     close_at: watch::Sender<Option<Instant>>,
 ) where
     S: Sink<M> + Unpin,
-    M: From<Message> + From<SyncText> + From<SyncBinary>,
+    M: From<Message> + From<SyncFrame>,
 {
     let mut backlog = Backlog::default();
     let mut deadline: Option<Instant> = None;
@@ -378,9 +373,8 @@ pub(super) async fn write_loop<S, M>(
         let msg = match item {
             // D-102: the payload is the shared `Arc<str>` itself, never a copy.
             Out::Text(text) | Out::Saved(text) | Out::Applied(text) => M::from(Message::Text(shared_text(text))),
-            Out::Sync { head, shared, tail, .. } => M::from(SyncText::new(head, shared, tail)),
             Out::Binary(b) => M::from(Message::Binary(b)),
-            Out::SyncBin { head, shared, tail, .. } => M::from(SyncBinary::new(head, shared, tail)),
+            Out::Sync { head, shared, tail, .. } => M::from(SyncFrame::new(head, shared, tail)),
             Out::Close(code, reason) => M::from(Message::Close(Some(CloseFrame { code, reason: reason.into() }))),
         };
         let send = sink.send(msg);
@@ -414,7 +408,7 @@ fn is_capacity_error(e: &axum::Error) -> bool {
     e.to_string().starts_with("Space limit exceeded")
 }
 
-/// One message read from a socket, kept as text or (v3 binary) as bytes.
+/// One message read from a socket, kept as text or as bytes.
 enum Inbound {
     Text(String),
     Binary(Vec<u8>),
@@ -515,10 +509,8 @@ where
                 return too_big;
             }
             Some(Ok(Message::Text(t))) => Inbound::Text(t.as_str().to_owned()),
-            // v2 reads a binary message as UTF-8 text; v3 keeps the
-            // bytes, copied (a slice would pin tungstenite's read buffer, D-211 Q3).
-            Some(Ok(Message::Binary(b))) if conn.wire == Wire::V3 => Inbound::Binary(b.to_vec()),
-            Some(Ok(Message::Binary(b))) => Inbound::Text(String::from_utf8_lossy(&b).into_owned()),
+            // Copied: a slice would pin tungstenite's read buffer (D-211 Q3).
+            Some(Ok(Message::Binary(b))) => Inbound::Binary(b.to_vec()),
             Some(Ok(_)) => continue,
         };
         let len = frame.len();
@@ -581,7 +573,7 @@ pub(crate) async fn run_socket<S, M>(socket: S, collab: Collab, decision: Result
 where
     S: Stream<Item = Result<Message, axum::Error>> + Sink<M> + Send + 'static,
     <S as Sink<M>>::Error: Send,
-    M: From<Message> + From<SyncText> + From<SyncBinary> + Send + 'static,
+    M: From<Message> + From<SyncFrame> + Send + 'static,
 {
     let (sink, mut stream) = socket.split::<M>();
     let (out, rx) = mpsc::unbounded_channel();

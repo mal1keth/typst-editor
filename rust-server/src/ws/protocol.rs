@@ -1,4 +1,4 @@
-//! Protocol v2 frames and message builders. The builders print what `JSON.stringify` prints for
+//! The text messages of `/ws/yjs`; the binary ones are in `wire`. The builders print what `JSON.stringify` prints for
 //! the same values.
 
 use std::fmt::Write as _;
@@ -12,7 +12,8 @@ use super::types::WsUser;
 pub enum ClientFrame {
     /// Malformed, not an object, or an unknown type.
     Ignore,
-    Update { data: Vec<u8>, base: Option<Vec<u8>>, seq: Option<f64>, ref_: Option<String>, bad_bytes: bool },
+    /// An update as text, which is refused: updates are binary (D-211).
+    Update,
     /// The parsed object, relayed as `awareness_msg` prints it.
     Awareness(serde_json::Map<String, serde_json::Value>),
     /// An awareness frame over the size limit: dropped, never parsed into a `Value` (D-078).
@@ -79,16 +80,6 @@ pub const TOO_COSTLY_RESET: &str = "Update too costly to apply; document reset";
 pub const SIZE_LIMIT: &str = "Document too large; reconnect";
 pub const SERVER_BUSY: &str = "Server busy; reconnect";
 
-/// The `type` of a text frame when it is a JSON object whose `type` is a string (v3 uses it to
-/// refuse a text frame of type "update"). Same parse as `parse_client_frame`: a BOM, bad JSON
-/// or a non-object is `None`; duplicate keys: the last wins.
-pub fn frame_type(text: &str) -> Option<String> {
-    match parse_fields(text)?.kind {
-        Loose::Str(t) => Some(t),
-        _ => None,
-    }
-}
-
 /// The frame's top level as `JSON.parse(text)` reads it; `None` when it is not an object.
 fn parse_fields(text: &str) -> Option<Fields> {
     // JSON.parse refuses a byte order mark (it is not JSON whitespace).
@@ -109,32 +100,13 @@ fn parse_fields(text: &str) -> Option<Fields> {
 /// Parse one client frame.
 ///
 /// `JSON.parse(text)`; anything but an object whose `type` is "update" or "awareness" is
-/// `Ignore`. An update needs `data` to be an array and `base` absent or an array; their numbers
-/// become bytes as `new Uint8Array(array)` makes them (ToUint8), and any element that is not a
-/// number sets `bad_bytes` (D-056). `seq` is kept when it is a number, `ref` when it is
-/// a string. Duplicate keys: the last wins. Read-only senders are the caller's to drop. An awareness
+/// `Ignore`, but for "recovery". Duplicate keys: the last wins. Read-only senders are the caller's to drop. An awareness
 /// frame longer than `max_awareness` bytes is `AwarenessTooBig`, decided before any `Value` is built
 /// (D-071).
 pub fn parse_client_frame(text: &str, max_awareness: usize) -> ClientFrame {
     let Some(m) = parse_fields(text) else { return ClientFrame::Ignore };
     match m.kind {
-        Loose::Str(t) if t == "update" => {
-            let Some(Bytes::Array(data, bad_data)) = m.data else { return ClientFrame::Ignore };
-            let (base, bad_base) = match m.base {
-                None => (None, false),
-                Some(Bytes::Array(b, bad)) => (Some(b), bad),
-                Some(Bytes::NotArray) => return ClientFrame::Ignore,
-            };
-            let seq = match m.seq {
-                Loose::Num(n) => Some(n),
-                _ => None,
-            };
-            let ref_ = match m.ref_ {
-                Loose::Str(s) => Some(s),
-                _ => None,
-            };
-            ClientFrame::Update { data, base, seq, ref_, bad_bytes: bad_data || bad_base }
-        }
+        Loose::Str(t) if t == "update" => ClientFrame::Update,
         Loose::Str(t) if t == "awareness" && text.len() > max_awareness => {
             ClientFrame::AwarenessTooBig { len: text.len() }
         }
@@ -159,14 +131,6 @@ pub fn parse_client_frame(text: &str, max_awareness: usize) -> ClientFrame {
     }
 }
 
-/// JavaScript's ToUint8: NaN and ±Infinity are 0, else truncate and take the value mod 2⁸.
-pub fn to_uint8(n: f64) -> u8 {
-    if !n.is_finite() {
-        return 0;
-    }
-    n.trunc().rem_euclid(256.0) as u8
-}
-
 /// The frame's top level, as far as the protocol reads it.
 enum Top {
     NotObject,
@@ -176,10 +140,6 @@ enum Top {
 #[derive(Default)]
 struct Fields {
     kind: Loose,
-    data: Option<Bytes>,
-    base: Option<Bytes>,
-    seq: Loose,
-    ref_: Loose,
     op: Loose,
     at: Loose,
 }
@@ -191,18 +151,6 @@ enum Loose {
     Other,
     Num(f64),
     Str(String),
-}
-
-/// `data` or `base`: an array of bytes (and whether an element was not a number), or not an array.
-enum Bytes {
-    NotArray,
-    Array(Vec<u8>, bool),
-}
-
-/// One element of a byte array.
-enum Elem {
-    Num(f64),
-    Other,
 }
 
 /// Implements the visitor methods of every JSON value but the ones listed, as `$v`.
@@ -275,10 +223,6 @@ impl<'de> Visitor<'de> for TopV {
         while let Some(key) = a.next_key::<String>()? {
             match key.as_str() {
                 "type" => f.kind = a.next_value()?,
-                "data" => f.data = Some(a.next_value()?),
-                "base" => f.base = Some(a.next_value()?),
-                "seq" => f.seq = a.next_value()?,
-                "ref" => f.ref_ = a.next_value()?,
                 "op" => f.op = a.next_value()?,
                 "at" => f.at = a.next_value()?,
                 _ => {
@@ -314,56 +258,6 @@ impl<'de> Visitor<'de> for LooseV {
 impl<'de> Deserialize<'de> for Loose {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         d.deserialize_any(LooseV)
-    }
-}
-
-struct ElemV;
-impl<'de> Visitor<'de> for ElemV {
-    type Value = Elem;
-    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        f.write_str("JSON")
-    }
-    others!(Elem::Other);
-    not_container!(Elem::Other);
-    numbers!(Elem::Num);
-    fn visit_str<E>(self, _: &str) -> Result<Elem, E> {
-        Ok(Elem::Other)
-    }
-}
-impl<'de> Deserialize<'de> for Elem {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        d.deserialize_any(ElemV)
-    }
-}
-
-struct BytesV;
-impl<'de> Visitor<'de> for BytesV {
-    type Value = Bytes;
-    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        f.write_str("JSON")
-    }
-    not_num_str!(Bytes::NotArray);
-    fn visit_seq<A: SeqAccess<'de>>(self, mut a: A) -> Result<Bytes, A::Error> {
-        let (mut out, mut bad) = (Vec::new(), false);
-        while let Some(e) = a.next_element::<Elem>()? {
-            out.push(match e {
-                Elem::Num(n) => to_uint8(n),
-                Elem::Other => {
-                    bad = true;
-                    0
-                }
-            });
-        }
-        Ok(Bytes::Array(out, bad))
-    }
-    fn visit_map<A: MapAccess<'de>>(self, mut a: A) -> Result<Bytes, A::Error> {
-        while a.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
-        Ok(Bytes::NotArray)
-    }
-}
-impl<'de> Deserialize<'de> for Bytes {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        d.deserialize_any(BytesV)
     }
 }
 
@@ -441,13 +335,6 @@ fn write_js_value(out: &mut String, v: &serde_json::Value) {
     }
 }
 
-/// The bytes as a JSON array of numbers, like `JSON.stringify(Array.from(bytes))`.
-pub fn bytes_json(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(2 + bytes.len() * 4);
-    write_ints(&mut out, bytes);
-    out
-}
-
 fn write_ints(out: &mut String, ints: &[impl std::fmt::Display]) {
     out.push('[');
     for (i, n) in ints.iter().enumerate() {
@@ -459,7 +346,7 @@ fn write_ints(out: &mut String, ints: &[impl std::fmt::Display]) {
     out.push(']');
 }
 
-/// The fields after `lineage` that the v2 and v3 sync headers share, each only when it is set.
+/// The fields after `lineage` of a sync header, each only when it is set.
 /// `recovery` lists the recovery files' timestamps, newest first (D-202); `ack_applied` lets the
 /// client rely on `applied` frames on this socket (D-203).
 pub(crate) fn write_sync_fields(
@@ -488,74 +375,6 @@ pub(crate) fn write_sync_fields(
         out.push_str(r#","recovery":"#);
         write_ints(out, recovery);
     }
-}
-
-/// `{type: "sync", data, lineage, diskHash?, savedSeq?, missing?: true, readOnly?: true}`;
-/// `data_json` is `bytes_json` of the document's state. The whole message, as the reference the
-/// split form (`sync_head` + data + `SYNC_TAIL`) is checked against, key order aside.
-#[cfg(test)]
-pub fn sync_msg(
-    data_json: &str,
-    lineage: &str,
-    disk_hash: Option<&str>,
-    saved_seq: Option<f64>,
-    missing: bool,
-    read_only: bool,
-) -> String {
-    let mut out = String::with_capacity(data_json.len() + 128);
-    out.push_str(r#"{"type":"sync","data":"#);
-    out.push_str(data_json);
-    out.push_str(r#","lineage":"#);
-    write_js_str(&mut out, lineage);
-    if let Some(h) = disk_hash {
-        out.push_str(r#","diskHash":"#);
-        write_js_str(&mut out, h);
-    }
-    if let Some(n) = saved_seq {
-        out.push_str(r#","savedSeq":"#);
-        write_js_num(&mut out, n);
-    }
-    if missing {
-        out.push_str(r#","missing":true"#);
-    }
-    if read_only {
-        out.push_str(r#","readOnly":true"#);
-    }
-    out.push('}');
-    out
-}
-
-/// D-121.4: a sync split for a shared payload. The per-socket head holds every field but `data`,
-/// then `"data":`; the document's cached `bytes_json` follows (one shared `Arc<str>`), then
-/// `SYNC_TAIL`.
-pub fn sync_head(
-    lineage: &str,
-    disk_hash: Option<&str>,
-    saved_seq: Option<f64>,
-    missing: bool,
-    read_only: bool,
-    ack_applied: bool,
-    recovery: &[u64],
-) -> String {
-    let mut out = String::with_capacity(128);
-    out.push_str(r#"{"type":"sync","lineage":"#);
-    write_js_str(&mut out, lineage);
-    write_sync_fields(&mut out, disk_hash, saved_seq, missing, read_only, ack_applied, recovery);
-    out.push_str(r#","data":"#);
-    out
-}
-
-/// What closes a sync after its `data` (`sync_head`).
-pub const SYNC_TAIL: &str = "}";
-
-/// `{type: "update", data}`.
-pub fn update_msg(update: &[u8]) -> String {
-    format!(r#"{{"type":"update","data":{}}}"#, bytes_json(update))
-}
-
-/// D-204: the relay of what a restore integrated: `{type: "update", data, restore: true, replaced}`.
-pub fn restore_update_msg(update: &[u8], replaced: bool) -> String {
-    format!(r#"{{"type":"update","data":{},"restore":true,"replaced":{replaced}}}"#, bytes_json(update))
 }
 
 /// D-203: `{type: "applied", seq}`: a writer's update with this seq was applied (or changed nothing).

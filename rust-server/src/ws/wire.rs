@@ -1,6 +1,6 @@
-//! `/ws/yjs` protocol v3 byte layouts (D-211). Pure: no actor, no tokio.
+//! The byte layouts of `/ws/yjs` (D-211), which speaks one protocol, v3. Pure: no actor, no tokio.
 //!
-//! A v3 binary frame is `[tag][u32 BE len][section]...`. Tag 1 is a sync (header JSON, update,
+//! A binary frame is `[tag][u32 BE len][section]...`. Tag 1 is a sync (header JSON, update,
 //! state vector), tag 2 an update (header JSON, update, optional base state vector).
 
 use base64::alphabet;
@@ -19,27 +19,11 @@ pub const MAX_SV_CHARS: usize = 4096;
 /// (D-226): a private diff must fit the per-socket connect-sync charge (48 KiB, D-102).
 pub const DIFF_SYNC_MAX_BYTES: usize = 32 * 1024;
 
-/// Which protocol a socket speaks (`?v=2` or `?v=3`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Wire {
-    V2,
-    V3,
-}
-
 /// A resume request: the lineage the client last synced with and its decoded state vector.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Resume {
     pub lineage: String,
     pub sv: Vec<u8>,
-}
-
-/// The protocol of a `v` query value: "2" and "3" only, anything else is out of date.
-pub fn wire_version(v: Option<&str>) -> Option<Wire> {
-    match v {
-        Some("2") => Some(Wire::V2),
-        Some("3") => Some(Wire::V3),
-        _ => None,
-    }
 }
 
 fn url_safe(s: &str) -> bool {
@@ -119,9 +103,9 @@ pub fn section(bytes: &[u8]) -> Vec<u8> {
     out
 }
 
-/// A parsed v3 update frame from a writer.
+/// A parsed update frame from a writer.
 #[derive(Debug, PartialEq)]
-pub struct V3Update<'a> {
+pub struct UpdateFrame<'a> {
     /// The Yjs update.
     pub data: &'a [u8],
     /// The client's base state vector (third section), when present.
@@ -135,7 +119,7 @@ pub struct V3Update<'a> {
 /// Parse a writer's binary frame. `None` is unreadable (close 1008 MALFORMED): tag not 2, not 2 or
 /// 3 sections, a header that is not UTF-8 JSON object, or a `seq` that is missing or not a finite
 /// non-negative integer.
-pub fn parse_update_frame(bytes: &[u8]) -> Option<V3Update<'_>> {
+pub fn parse_update_frame(bytes: &[u8]) -> Option<UpdateFrame<'_>> {
     let (tag, sections) = split_frame(bytes, 3)?;
     if tag != TAG_UPDATE || !(2..=3).contains(&sections.len()) {
         return None;
@@ -149,10 +133,10 @@ pub fn parse_update_frame(bytes: &[u8]) -> Option<V3Update<'_>> {
         return None;
     }
     let ref_ = header.get("ref").and_then(|r| r.as_str()).map(str::to_owned);
-    Some(V3Update { data: sections[1], base: sections.get(2).copied(), seq, ref_ })
+    Some(UpdateFrame { data: sections[1], base: sections.get(2).copied(), seq, ref_ })
 }
 
-/// The fields of a v3 sync header.
+/// The fields of a sync header.
 pub struct SyncHeader<'a> {
     pub lineage: &'a str,
     pub full: bool,
@@ -326,14 +310,5 @@ mod tests {
         assert!(parse_resume(Some(&"a".repeat(65)), Some("AQID")).is_none());
         assert!(parse_resume(Some("l"), Some(&"A".repeat(4096))).is_some());
         assert!(parse_resume(Some("l"), Some(&"A".repeat(4097))).is_none());
-    }
-
-    #[test]
-    fn wire_versions() {
-        assert_eq!(wire_version(Some("2")), Some(Wire::V2));
-        assert_eq!(wire_version(Some("3")), Some(Wire::V3));
-        for v in [None, Some(""), Some("1"), Some("4"), Some("3.0"), Some("03"), Some("2.0")] {
-            assert_eq!(wire_version(v), None);
-        }
     }
 }

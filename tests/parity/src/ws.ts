@@ -1,4 +1,5 @@
-// A raw protocol-v2 client for /ws/yjs, shared by every WebSocket parity test.
+// A raw client for /ws/yjs, shared by most WebSocket parity tests. It reads and writes protocol v3's binary frames as flat
+// messages, `{type: "sync" | "update", data, ...header}`; src/ws3.ts gives the frames themselves.
 // It sends and records exactly what it is told to, with none of the web client's behaviour;
 // src/web-client.ts drives the real client.
 import { createHash } from "node:crypto";
@@ -6,10 +7,11 @@ import * as Y from "yjs";
 import type { TestServer } from "./server.js";
 import { openSocket, type Socket, socketPath } from "./socket.js";
 import { sleep } from "./util.js";
+import { split, updateV3 } from "./ws3.js";
 
 export type { CloseInfo } from "./socket.js";
 
-/** A JSON message from the server: `sync`, `update`, `saved`, `restored`, `presence`. */
+/** A message from the server: a flattened `sync` or `update` frame, or a JSON text (`saved`, `restored`, `presence`). */
 export interface ServerMsg {
   type: string;
   data?: number[];
@@ -31,7 +33,7 @@ export interface ConnectOptions {
   shareToken?: string;
   /** `?session=`. */
   session?: string;
-  /** `?v=`: "2" by default; null leaves it out. */
+  /** `?v=`: "3" by default; null leaves it out. */
   v?: string | null;
   /** `?token=` (a JWT in the query string). */
   token?: string;
@@ -47,7 +49,7 @@ export interface ConnectOptions {
 export interface WsConn extends Socket<ServerMsg> {
   /** How many messages of `type` arrived so far (every message if `type` is left out). */
   count(type?: string): number;
-  /** Sends a JSON message. */
+  /** Sends an update as a binary frame, anything else as JSON text. */
   send(msg: unknown): void;
   /** Sends text (a string) or a binary frame (a Buffer) as given. */
   sendRaw(data: string | Buffer): void;
@@ -59,8 +61,13 @@ export interface WsConn extends Socket<ServerMsg> {
 /** Opens a socket to the server's /ws/yjs route. Does not wait for the upgrade. */
 export function connect(server: TestServer, projectId: string, file: string, opts: ConnectOptions = {}): WsConn {
   const { session, shareToken, token, cookie, realIp } = opts;
-  const v = opts.v === undefined ? "2" : (opts.v ?? undefined);
-  const read = (data: Buffer): ServerMsg => {
+  const v = opts.v === undefined ? "3" : (opts.v ?? undefined);
+  const read = (data: Buffer, isBinary: boolean): ServerMsg => {
+    if (isBinary) {
+      const { tag, sections } = split(data)!;
+      const header = JSON.parse(Buffer.from(sections[0]!).toString("utf-8")) as Record<string, unknown>;
+      return { type: tag === 1 ? "sync" : "update", ...header, data: Array.from(sections[1]!) };
+    }
     const text = data.toString("utf-8");
     try {
       return JSON.parse(text) as ServerMsg;
@@ -73,7 +80,10 @@ export function connect(server: TestServer, projectId: string, file: string, opt
   return {
     ...s,
     count: (type) => (type === undefined ? s.messages.length : s.messages.filter((m) => m.type === type).length),
-    send: (msg) => s.ws.send(JSON.stringify(msg)),
+    send: (msg) => {
+      const u = msg as UpdateMsg;
+      s.ws.send(u.type === "update" && Array.isArray(u.data) ? updateFrame(u.data, u) : JSON.stringify(msg));
+    },
     sendRaw: (data) => (typeof data === "string" ? s.ws.send(data) : s.ws.send(data, { binary: true })),
     pause: () => s.ws.pause(),
     resume: () => s.ws.resume(),
@@ -97,16 +107,20 @@ export function textHash(text: string): string {
   return createHash("sha1").update(text, "utf8").digest("base64url");
 }
 
-/** An `update` frame as the web client sends it: `base` makes it a restore, `ref` is the disk hash it knew. */
+interface UpdateMsg {
+  type: string;
+  data?: number[];
+  seq?: number;
+  base?: number[];
+  ref?: string;
+}
+
+/** An update frame as the web client sends it: `base` makes it a restore, `ref` is the disk hash it knew. */
 export function updateFrame(
   update: Uint8Array | number[],
-  opts: { seq?: number; base?: Uint8Array | number[]; ref?: string } = {},
-): string {
-  const frame: Record<string, unknown> = { type: "update", data: Array.from(update) };
-  if (opts.seq !== undefined) frame.seq = opts.seq;
-  if (opts.base !== undefined) frame.base = Array.from(opts.base);
-  if (opts.ref !== undefined) frame.ref = opts.ref;
-  return JSON.stringify(frame);
+  { seq = 0, base, ref }: { seq?: number; base?: Uint8Array | number[]; ref?: string } = {},
+): Buffer {
+  return updateV3(Uint8Array.from(update), { seq, base: base && Uint8Array.from(base), ref });
 }
 
 /** Inserts `text` at `at` in the socket's doc and sends the change as one update frame. */

@@ -17,16 +17,13 @@ pub enum Out {
     Saved(Arc<str>),
     /// D-203: the `applied` ack, coalesced like `Saved` in its own slot.
     Applied(Arc<str>),
-    /// The connect sync as a shared payload (D-121.4): one text on the wire, `head` (this
-    /// socket's fields, then `"data":`), the document's cached `data` shared by every socket
-    /// attached to the same state (never copied), then `tail`. `fragment`: the most of `shared` that
-    /// counts as queued, one fragment in flight (its document counts the whole of it once).
-    Sync { head: String, shared: Arc<str>, tail: &'static str, fragment: usize },
-    /// One whole binary message (protocol v3).
+    /// One whole binary message.
     Binary(bytes::Bytes),
-    /// D-121.4 for protocol v3: the connect sync as one binary message of three parts, `head` (this
-    /// socket's bytes), the document's cached `shared` update (never copied) and `tail`.
-    SyncBin { head: bytes::Bytes, shared: bytes::Bytes, tail: bytes::Bytes, fragment: usize },
+    /// The connect sync as one binary message of three parts (D-121.4): `head` (this socket's bytes), the
+    /// document's cached `shared` update (shared by every socket attached to the same state, never copied) and
+    /// `tail`. `fragment`: the most of `shared` that counts as queued, one fragment in flight (its document
+    /// counts the whole of it once).
+    Sync { head: bytes::Bytes, shared: bytes::Bytes, tail: bytes::Bytes, fragment: usize },
 }
 
 impl Out {
@@ -36,7 +33,6 @@ impl Out {
             Out::Text(t) | Out::Saved(t) | Out::Applied(t) => t.len(),
             Out::Binary(b) => b.len(),
             Out::Sync { head, shared, tail, fragment } => head.len() + tail.len() + shared.len().min(*fragment),
-            Out::SyncBin { head, shared, tail, fragment } => head.len() + tail.len() + shared.len().min(*fragment),
             Out::Close(..) => 0,
         }
     }
@@ -76,9 +72,7 @@ pub struct ConnInit {
     pub owner_sid: String,
     /// Cancelled when the link that raised the permission is revoked (D-079/D-088).
     pub revoke: tokio_util::sync::CancellationToken,
-    /// D-211: the protocol the socket speaks.
-    pub wire: super::wire::Wire,
-    /// A v3 resume request (read by the connect sync).
+    /// A resume request (read by the connect sync).
     pub resume: Option<super::wire::Resume>,
 }
 
@@ -101,7 +95,7 @@ pub enum AttachReply {
 pub enum DocCmd {
     Attach { conn: ConnInit, missing: bool, reply: oneshot::Sender<AttachReply> },
     Frame { conn_id: u64, text: String, permit: FramePermit },
-    /// A v3 socket's binary message.
+    /// A socket's binary message.
     BinaryFrame { conn_id: u64, bytes: Vec<u8>, permit: FramePermit },
     Detach { conn_id: u64 },
     SaveTimer,
