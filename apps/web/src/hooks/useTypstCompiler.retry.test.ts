@@ -1,7 +1,8 @@
 // @vitest-environment jsdom
-import { act, createElement } from "react";
+import { act, createElement, useReducer } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import type { FileEntry } from "@/lib/api";
 
 const renderer = vi.hoisted(() => ({ init: vi.fn() }));
 vi.mock("@myriaddreamin/typst.ts", () => ({ createTypstRenderer: () => renderer }));
@@ -11,34 +12,40 @@ vi.mock("@/lib/render-doc", () => ({
 }));
 
 /** What each worker does with a compile, in the order they are made; the last one is used for all that follow. */
-let workers: ("script fails" | "compiler fails" | "files fail" | "document fails" | "works")[];
-let made: { sent: string[]; terminated: boolean }[];
+let workers: ("script fails" | "compiler fails" | "files fail" | "document fails" | "crashes" | "works")[];
+let made: { sent: string[]; mounts: boolean[]; terminated: boolean }[];
 let hook: ReturnType<typeof import("./useTypstCompiler").useTypstCompiler>;
 let root: Root;
-const files: never[] = [];
+let files: FileEntry[];
+let answerAfter: number;
+let refresh: () => void;
 const contentRef = { current: null };
 
 class FakeWorker {
   onmessage?: (e: { data: object }) => void;
   onerror?: (e: string) => void;
   sent: string[] = [];
+  /** Whether each compile asked for the files. */
+  mounts: boolean[] = [];
   terminated = false;
   plan = workers.length > 1 ? workers.shift()! : workers[0];
   constructor() {
     made.push(this);
     if (this.plan === "script fails") setTimeout(() => this.onerror?.("no script"), 5);
   }
-  postMessage({ id, type }: { id: number; type: string }) {
+  postMessage({ id, type, needsMount }: { id: number; type: string; needsMount: boolean }) {
     this.sent.push(type);
     if (type !== "compile" || this.plan === "script fails") return;
+    this.mounts.push(needsMount);
     const reply = {
       "compiler fails": { type: "error", error: "Importing a module script failed.", notLoaded: "compiler" },
       "files fail": { type: "error", error: "Could not load", notLoaded: "files" },
       "document fails": { type: "compiled", success: false, diagnostics: [{ path: "main.typ", severity: "error", range: "1:1", message: "oops" }] },
+      crashes: { type: "error", error: "unreachable" },
       works: { type: "compiled", success: true, result: new Uint8Array(1), kind: "full", generation: 1 },
     }[this.plan];
     if (this.plan === "files fail") this.plan = "works";
-    setTimeout(() => this.terminated || this.onmessage?.({ data: { id, ...reply } }));
+    setTimeout(() => this.terminated || this.onmessage?.({ data: { id, ...reply } }), answerAfter);
   }
   terminate() {
     this.terminated = true;
@@ -47,7 +54,7 @@ class FakeWorker {
 
 async function open(...args: [projectLoaded?: boolean, textSettled?: boolean]) {
   const { useTypstCompiler } = await import("./useTypstCompiler");
-  const Page = () => ((hook = useTypstCompiler("p", "main.typ", contentRef, files, "main.typ", undefined, undefined, ...args)), null);
+  const Page = () => ((refresh = useReducer((n: number) => n + 1, 0)[1]), (hook = useTypstCompiler("p", "main.typ", contentRef, files, "main.typ", undefined, undefined, ...args)), null);
   await act(async () => root.render(createElement(Page)));
   await wait(0);
 }
@@ -66,6 +73,8 @@ beforeEach(() => {
   vi.stubGlobal("Worker", FakeWorker);
   for (const method of ["error", "warn"] as const) vi.spyOn(console, method).mockImplementation(() => {});
   made = [];
+  files = [];
+  answerAfter = 0;
   renderer.init.mockReset().mockResolvedValue(undefined);
   root = createRoot(document.createElement("div"));
 });
@@ -119,6 +128,40 @@ it("shows an error in the document and doesn't try again", async () => {
   await wait(120_000);
   expect(state()).toEqual({ retrying: false, error: "main.typ:1:1: oops", diagnostics: 1, pages: 0 });
   expect(made[0].sent.filter((type) => type === "compile")).toHaveLength(1);
+});
+
+it("compiles again when a font is added, not for another file", async () => {
+  workers = ["works"];
+  await open();
+  const { mounts } = made.at(-1)!;
+  const before = mounts.length;
+  const add = async (path: string) => {
+    files = [...files, { path, isDirectory: false, sizeBytes: 1 }];
+    await act(async () => refresh());
+    await wait(300);
+  };
+  await add("b.typ");
+  expect(mounts).toHaveLength(before);
+  answerAfter = 1000;
+  await add("f/My.OTF");
+  expect(mounts.slice(before)).toEqual([true]);
+  // While the first one is still loading.
+  await add("f/Other.OTF");
+  await wait(1000);
+  await wait(2000);
+  expect(mounts.slice(before)).toEqual([true, true]);
+});
+
+it("compiles again when a font is deleted after the preview has given up on a crash", async () => {
+  workers = ["crashes"];
+  await open();
+  for (let i = 0; i < 5; i++) await wait(1000);
+  expect(state().error).toContain("unreachable");
+  workers = ["works"];
+  files = [{ path: "good.ttf", isDirectory: false, sizeBytes: 1 }];
+  await act(async () => refresh());
+  await wait(300);
+  expect(state()).toMatchObject({ error: null, pages: 1 });
 });
 
 it("stops when the editor closes", async () => {

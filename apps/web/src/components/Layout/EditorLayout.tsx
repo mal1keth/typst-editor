@@ -184,6 +184,7 @@ export function EditorLayout({
   const [exportingPdf, setExportingPdf] = useState(false);
   const [showExport, setShowExport] = useState(false);
   const [exportNote, setExportNote] = useState<{ tone: "warning" | "danger"; text: string } | null>(null);
+  const [seenFontProblems, setSeenFontProblems] = useState("");
   // The server's reason, possibly "", once it closed the document for being
   // too large (code 1009); null otherwise.
   const [docTooLarge, setDocTooLarge] = useState<string | null>(null);
@@ -307,7 +308,7 @@ export function EditorLayout({
 
   const activeBinary = !!activeFilePath && isBinaryPath(activeFilePath);
   const loadKey = `${projectId}|${shareToken ?? ""}|${templateSlug ?? ""}`;
-  const { error, compiling, retrying, diagnostics, clearDiagnostics, pages, doc, triggerCompile, jumpFromClick, locateCursor, textAt, otherReferences } =
+  const { error, compiling, retrying, diagnostics, clearDiagnostics, pages, doc, triggerCompile, jumpFromClick, locateCursor, textAt, otherReferences, fonts } =
     useTypstCompiler(
       projectId,
       activeBinary ? null : activeFilePath,
@@ -319,6 +320,7 @@ export function EditorLayout({
       !loadingProject && loadedKey === loadKey,
       textLoaded || !activeFilePath || openFailures > 0,
     );
+  const fontProblems = fonts.problems.join("\n");
 
   // Persist compile mode
   useEffect(() => {
@@ -1051,6 +1053,14 @@ export function EditorLayout({
           </NoticeButton>
         </Notice>
       )}
+      {!readOnly && fontProblems && fontProblems !== seenFontProblems && (
+        <Notice tone="warning" className={noticeBar}>
+          <span className="whitespace-pre-wrap">{fontProblems}</span>{" "}
+          <NoticeButton onClick={() => setSeenFontProblems(fontProblems)}>
+            Dismiss
+          </NoticeButton>
+        </Notice>
+      )}
       {restoredOverPath !== null && restoredOverPath === activeFilePath && (
         <Notice tone="warning" className={noticeBar}>
           {shareToken
@@ -1332,6 +1342,7 @@ export function EditorLayout({
                     onCursorActivity={sourceJump.onCursorActivity}
                     onShowInPreview={handleShowInPreview}
                     otherReferences={otherReferences}
+                    projectFonts={fonts.families}
                     onPasteFiles={!readOnly && !shareToken && !templateSlug ? handlePasteFiles : undefined}
                   />
                   )}
