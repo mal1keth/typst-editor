@@ -36,11 +36,16 @@
   show quote.where(block: true): set block(above: 1em, below: 1em)
   show raw.where(block: true): set block(above: 1em, below: 1em)
   show math.equation.where(block: true): set block(above: 0.9em, below: 0.9em)
-  set table(stroke: 0.5pt, inset: (x: 5pt, y: 3pt))
+  set table(stroke: 0.5pt, inset: (x: 0.5em, y: 0.3em))
   show link: it => if type(it.dest) == str { text(fill: rgb("#1a4f8b"), it) } else { it }
   show figure: set block(breakable: true, above: 1.5em, below: 1.5em)
   show figure.where(kind: table): set figure.caption(position: top)
   show figure.caption: set text(size: 0.9em)
+  // A formula wider than its column gets smaller.
+  show math.equation.where(block: true): it => layout(space => {
+    let width = measure(it).width
+    if width <= space.width { it } else { text(size: 1em * (space.width / width), it) }
+  })
   set heading(numbering: section-numbering)
   show ref: it => {
     let el = it.element

@@ -172,9 +172,10 @@ impl Writer<'_> {
             Blk::Steps(v) => self.steps(v),
             Blk::Mini { width: Some(_), .. } | Blk::Part { width: Some(_), .. } if self.share > 1 => {
                 // Its pictures are sized by its own width.
-                let outer = std::mem::replace(&mut self.share, 1);
+                let outer = (self.share, self.column);
+                (self.share, self.column) = (1, self.column / self.share as f64);
                 let s = self.unit(u, alone);
-                self.share = outer;
+                (self.share, self.column) = outer;
                 s
             }
             Blk::Mini { body, .. } if body.iter().any(prose) => {
@@ -210,6 +211,12 @@ impl Writer<'_> {
         // Pictures sized by the line, side by side in a table: equal columns, and widths within them.
         let sized = |i: &Inl| matches!(i, Inl::Image(im) if im.width.as_ref().is_some_and(|w| w.ends_with('%')));
         let pictures = t.rows.iter().flatten().flat_map(|c| &c.body).any(|b| matches!(b, Blk::Par(v) if v.iter().any(sized)));
+        // A table in a cell gets the size of the one around it.
+        let column = std::mem::replace(&mut self.column, f64::INFINITY);
+        let room = column / self.share as f64;
+        let (own, others) = t.widths(room);
+        // Smaller text doesn't help much when most of it is in columns that stay as they are.
+        let fit = if own < 0.7 * room { (room - own) / others } else { 1.0 };
         let outer = self.share;
         if pictures {
             self.share = (self.share * n).min(1000);
@@ -261,7 +268,7 @@ impl Writer<'_> {
             }
             lines.push(line);
         }
-        self.share = outer;
+        (self.share, self.column) = (outer, column);
         // With every line drawn, Typst's own strokes do.
         let ruled: HashSet<usize> = t.rules.iter().filter(|r| r.from == 0 && r.to >= n).map(|r| r.y).collect();
         let all_lines = height > 1 && (0..=n).all(|x| t.cols.lines.contains(&x)) && (0..=height).all(|y| ruled.contains(&y));
@@ -302,9 +309,10 @@ impl Writer<'_> {
             out.extend(lines.get(y).filter(|l| !l.is_empty()).cloned());
         }
         let s = format!("table(\n{},\n)", indent(&out.join(",\n"), 2));
-        match t.size {
-            Some(z) => format!("text(size: {z}, {s})"),
-            None => s,
+        let own: f64 = t.size.and_then(|z| z.strip_suffix("em")?.parse().ok()).unwrap_or(1.0);
+        match own.min((fit * 20.0).floor() / 20.0).max(own.min(0.7)) {
+            1.0 => s,
+            size => format!("text(size: {size}em, {s})"),
         }
     }
 }

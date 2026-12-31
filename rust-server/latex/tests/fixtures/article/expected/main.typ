@@ -29,7 +29,9 @@ Müller, Erdős, Ørsted and François agree.#footnote[In a letter, with
 a #smallcaps[Tool], and half#emph[way] emphasis. Visit #link("https://example.org/a_b?c=d")
 or #link("https://example.org")[the site].
 
-#heading(level: 2, numbering: none)[A heading without a number]
+#heading(level: 2, numbering: none)[A heading with $ a = b $ and no number] <eq:head>
+
+See #link(<eq:head>)[A heading with and no number].
 
 2024\. This line starts with a number and a dot.
 

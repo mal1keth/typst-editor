@@ -709,6 +709,56 @@ fn lone_captions_in_lists_and_statements() {
         let t = text(&run(&format!("\\newtheorem{{definition}}{{Definition}}{body} \\ref{{x}}"), &[]));
         assert!(t.contains("caption: [Cap],") && t.contains(") <x>") && t.ends_with("@x[]"), "{t}");
     }
+    let list = "\\begin{itemize}\\item Text\n\n\\begin{tabular}{l}A\\end{tabular}\\captionof{table}{Cap}\\label{x}\\end{itemize}";
+    for around in ["quote", "mdframed", "center", "minipage}{4cm"] {
+        let end = around.split('}').next().unwrap();
+        let t = text(&run(&format!("\\begin{{{around}}}{list}\\end{{{end}}} \\ref{{x}}"), &[]));
+        assert!(t.contains("caption: [Cap],") && t.ends_with("@x[]"), "{t}");
+    }
+}
+
+/// The label of a list item stands before its figure, not in it.
+#[test]
+fn a_labelled_item_that_starts_with_a_picture() {
+    let item = "\\begin{enumerate}\\item\\label{i} \\includegraphics{a.png}\\captionof{figure}{Cap}\\end{enumerate}\\ref{i}";
+    let png = "\u{89}PNG";
+    let t = text(&run(item, &[("a.png", png)]));
+    assert_eq!(t, "+ #metadata(none) <i>\n\n  #figure(\n    kind: image,\n    unconverted(\"Image: a.png\"),\n    caption: [Cap],\n  )\n\n#link(<i>)[1]");
+}
+
+/// A table gets smaller text when it is wide for its column, but not for a cell that wraps.
+#[test]
+fn wide_tables_are_smaller() {
+    let row = |cell: &str, n| vec![cell; n].join("&") + "\\\\";
+    let table = |cols: &str, rows: String| {
+        let t = text(&run(&format!("\\documentclass{{article}}\\begin{{tabular}}{{{cols}}}{rows}\\end{{tabular}}"), &[]));
+        t.split("text(size: ").skip(1).map(|s| s.split(',').next().unwrap().to_owned()).collect::<Vec<_>>()
+    };
+    let numbers = |n| table(&"l".repeat(n), row("0.1234", n));
+    assert_eq!([numbers(8), numbers(10), numbers(16)].concat(), ["0.85em", "0.7em"]);
+    let note = "\\multicolumn{3}{l}{".to_owned() + &"A long note. ".repeat(20) + "}\\\\";
+    let words = format!("a & {}", "words ".repeat(40));
+    let formulas = table("llllll", row("$1.23^{+0.11}_{-0.12}$", 6) + &row("$\\mathbf{0.91}$", 6) + &row("$\\frac{a+b}{c+d}$", 6));
+    assert_eq!(formulas, [""; 0]);
+    assert_eq!([table("lll", row("0.1234", 3) + &note), table("lp{5cm}", words.clone()), table("ll", words)].concat(), [""; 0]);
+    // Two beside each other have half the width each.
+    let half = format!("\\begin{{minipage}}{{0.48\\linewidth}}\\begin{{tabular}}{{lllll}}{}\\end{{tabular}}\\end{{minipage}}", row("0.1234", 5));
+    let t = text(&run(&format!("\\documentclass{{article}}\\begin{{table}}{half} {half}\\end{{table}}"), &[]));
+    assert_eq!(t.matches("text(size: 0.85em, table(").count(), 2, "{t}");
+    // One in a cell is made smaller with the table around it.
+    let inner = format!("\\begin{{tabular}}{{llll}}{}\\end{{tabular}}", row("0.1234", 4));
+    assert_eq!(table("llllllll", row(&inner, 8)), ["0.7em"]);
+}
+
+/// The table of contents repeats a heading, so no label may stand in it.
+#[test]
+fn numbered_formulas_in_headings() {
+    let title = "{A \\begin{equation}\\label{e} x \\end{equation} B} \\eqref{e}";
+    check(&[
+        (&format!("\\section{title}"), "= A $ x $ B <e>\n\n@e"),
+        ("\\section{A \\begin{equation}\\label{e} x \\end{equation}} By Eq.~\\eqref{e}.", "= A $ x $ <e>\n\nBy @e."),
+        (&format!("\\section*{title}"), "#heading(numbering: none)[A $ x $ B] <e>\n\n#link(<e>)[A B]"),
+    ]);
 }
 
 /// In a box, `\captionof` is the caption of the figure around it, or else of a figure of its own.
