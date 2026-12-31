@@ -312,7 +312,7 @@ export function EditorLayout({
 
   const activeBinary = !!activeFilePath && isBinaryPath(activeFilePath);
   const loadKey = `${projectId}|${shareToken ?? ""}|${templateSlug ?? ""}`;
-  const { error, compiling, retrying, diagnostics, clearDiagnostics, pages, doc, triggerCompile, jumpFromClick, locateCursor, textAt, otherReferences, fonts } =
+  const { error, compiling, retrying, diagnostics, clearDiagnostics, pages, doc, triggerCompile, held, compileNow, jumpFromClick, locateCursor, textAt, otherReferences, fonts } =
     useTypstCompiler(
       projectId,
       activeBinary ? null : activeFilePath,
@@ -336,12 +336,12 @@ export function EditorLayout({
     const handler = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
         e.preventDefault();
-        triggerCompile();
+        compileNow();
       }
     };
     window.addEventListener('keydown', handler);
     return () => window.removeEventListener('keydown', handler);
-  }, [triggerCompile]);
+  }, [compileNow]);
 
   const [autoPullStatus, setAutoPullStatus] = useState<{ text: string; ms: number } | null>(null);
 
@@ -1019,6 +1019,7 @@ export function EditorLayout({
       error={error}
       compiling={compiling}
       retrying={retrying}
+      onCompile={held ? compileNow : undefined}
       pages={pages}
       doc={doc}
       onPageClick={
@@ -1064,7 +1065,7 @@ export function EditorLayout({
         onGitHub={handleToggleGitHub}
         onCompilerOutput={handleErrorsButton}
         onCompileModeChange={setCompileMode}
-        onCompile={triggerCompile}
+        onCompile={compileNow}
         onHistory={!readOnly ? handleToggleHistory : undefined}
         onComments={mayComment ? handleToggleComments : undefined}
         showingComments={showComments && !sidebarCollapsed}

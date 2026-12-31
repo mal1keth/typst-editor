@@ -50,6 +50,8 @@ vi.mock("@/hooks/useTypstCompiler", () => ({
     pages: [],
     doc: null,
     triggerCompile: () => child.compile(),
+    held: false,
+    compileNow: () => child.compile(),
     jumpFromClick: async () => null,
     locateCursor: async () => [],
     textAt: () => null,
