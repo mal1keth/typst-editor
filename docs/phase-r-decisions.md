@@ -2517,7 +2517,7 @@ Decision:
    server noticed that its old connection was lost. That old connection counts as nobody and its cursor messages are
    dropped.
 4. v2 sockets get the relay only, with the sender on it, and can still send. A tab from before this change ignores both messages.
-Known limit: the server does not ping, so the cursor of a computer that vanished (sleep, lost network) and does not come
+Known limit, until D-551: the server does not ping, so the cursor of a computer that vanished (sleep, lost network) and does not come
 back stays until the proxy or the kernel gives up on the connection, as its avatar does.
 Why: a client could show a cursor under someone else's name, and a client cannot tell from `presence`, which covers the
 whole project and lists each person once, whether anybody else is in this file.
@@ -2840,3 +2840,64 @@ Measured in Chromium with an empty cache, with a proxy that lets through 700 kB/
 The text to edit shows at the same time as before, and a later visit is no slower.
 Limits: offline, a document that starts to use a font this browser hasn't loaded keeps its old page until the connection is back: New Computer
 Modern as text, Noto Sans, math in bold text, and signs like ✓, which come from a math font.
+
+## D-540: Comments on text, on the server
+Decision:
+1. One table, `comments`. A row without `thread_id` starts a thread and has its file, its place and its words; the others are replies.
+   Rows go with the project. Ids are never used again.
+2. The place is an anchor, `{lineage, start, end}`: the Yjs ids of the first and last character, in the document of that lineage (D-512). An
+   anchor is good only as long as that document's state is, so the words are stored too, with up to 64 characters on each side. The browser sets
+   both, and the server checks only their form: who can send a wrong anchor can also change the text. A tab that finds a passage elsewhere, or
+   finds it changed, stores its new anchor and words (`PATCH` with both). How it finds one is the app's decision, D-541.
+3. Who could open an editing socket may read and write comments, by the same function (`authorize_ws`): a write link is enough, a view link, an
+   invitation and somebody removed get 403. Only the author changes a comment. The author deletes it, but a thread with replies of others only an
+   owner or admin can delete. Visitors without an account can't be told apart, so theirs can only be deleted by an owner or admin.
+4. The socket says only which thread changed, `{"type":"comments","thread":id|null}` (null: any), and only to sockets that may edit. The tab then
+   reads it over HTTP, and reads all after each sync. So rights are checked at every read, and a tab that was away misses nothing.
+5. A reply reopens its thread. Resolving names the last comment the person has seen; if there is a newer one the answer is 409 `new_reply`.
+   So resolving never hides an unread reply, whichever comes first. Deleting doesn't ask: an owner or admin can delete a thread with a new reply.
+6. Limits: 2,000 characters a comment, 2,000 for its words, 1,000 comments a project and 500 of one author, all guests and
+   visitors without an account being one. Each write is charged to the write budget (D-322). The bytes count towards the owner's storage. They also count
+   when a file is saved to a guest's project, though a project that is full still takes comments.
+7. A moved file takes its comments along. Those of a deleted file stay, and are there when it is put back under the same name. A copied file or project, a project
+   made from a template and the zip have none. A guest who signs in keeps theirs; a deleted account's stay without a name.
+Limits: an older server ignores the table; a file moved while one runs leaves its comments under the old name. What replaces a deleted file
+under the same name gets that file's comments in its list.
+
+## D-541: Comments on text, in the app
+Decision:
+1. A passage is found by its anchor while the document has the anchor's lineage: from its first to its last character, or what is left between them.
+   Text typed inside belongs to it, text typed at its edges doesn't. With nothing left there is no mark, and the thread stays in the list.
+2. When its first character is gone, what somebody put in that place would count as inside. So then only the end of it that is also in the stored words
+   is marked. With 2,000 characters more than its words it isn't taken from the anchor at all: an outside change can put a chapter between two characters.
+3. Under another lineage, or with nothing left, it is found by its words: only where they stand together with the text that was around them, once in the
+   file, and with at least 64 characters of such text (or if it is the whole file). Anything less certain gets no mark: none is better than one on the wrong text.
+4. A tab stores a new anchor when the old one doesn't lead there for everybody. That is so for a new lineage, and after an undo of a deletion: Yjs
+   gives the text new ids, and only the tab that undid it knows which. Only a tab that has edited the document does it. Until then the words lead there as
+   well, and a document nobody changes has a new lineage each time it is opened, which would be a write for every comment.
+5. A tab that opens a file and finds a whole passage that reads differently than its stored words stores the new ones. So they are as fresh as the last opening.
+6. All threads are found in one walk over the document's pieces, half a second after typing stops. Until then the marks move with the text. The list is in the
+   file pane, as GitHub is, with the open file's threads first and in the order of its text. Comments are shown as plain text.
+Limits: a passage whose first word is replaced keeps its mark only from the next word on. If the text of a passage or near it was changed since the file was
+last opened, and the document then gets a new lineage, the mark is lost for good. So it is when, right after a new lineage, the one who changes a passage
+leaves the file within half a second. What is being written stays when the list is closed, but is lost with the page, and a reply when somebody deletes
+its thread. A comment covers at most 2,000 characters of a longer selection. On Windows with a German keyboard Ctrl+Alt+M types µ; the button in the
+format bar does the same as the shortcut.
+
+## D-551: The cursor of a lost connection goes within a minute
+Decision (ends D-502's known limit):
+1. A socket whose cursor others can see is pinged every 15 s. Browsers answer by themselves, unless the system has suspended the tab. Any message
+   counts as an answer. After three pings without one the others are told that the cursor left, and the socket is closed 1013
+   "Connection lost; reconnect". So a cursor goes 45 to 60 s after the last sign of life; the avatar once the closed connection is dropped, up to 30 s later.
+2. A poor line that is silent for less than 45 s changes nothing, so cursors don't flicker. After a longer silence the tab reconnects, merges as after
+   any drop, and its cursor is back.
+3. Only sockets with a cursor are pinged: a tab that is alone, one that is still loading a large document and a reader cost nothing and are never cut.
+   A socket that has a ping to answer is asked on without its cursor too: its tab may be back on a new connection, and the ping would keep the old one.
+Before, nothing asked: with somebody else typing, the unsent data was tried again for about 15 minutes (Linux's `tcp_retries2`); in a quiet
+file the proxy's TCP keepalive ended it after some 2.5 minutes. Both are the defaults of Linux and Go, not measured on the live site.
+Limits: the avatar of a vanished tab without a cursor stays as long as before. A tab that needs more than 45 s for one message, up or down, is cut once.
+Why closing and not only hiding the cursor: a ping nobody acknowledges is unsent data as well, and would keep a quiet connection for 15 minutes instead of 2.5.
+
+## D-552: A log line that can't be written is dropped
+The logger runs with `log_internal_errors(false)`. Its default is to report such a line on stderr, and that panics when stderr is closed
+too: any task that logged then ended, the one that handles signals among them, so SIGTERM did nothing.

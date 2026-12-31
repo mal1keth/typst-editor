@@ -68,7 +68,8 @@ relief with no sockets), reset (see Refusals) or discard (the file was deleted, 
    `YJS_DOC_INFLIGHT_BYTES`, `YJS_PROCESS_INFLIGHT_BYTES`).
 7. **Awareness** (D-056, D-078): frames over 64 KiB are dropped (not closed); relay is limited by a per-identity
    byte bucket (`YJS_AWARENESS_BURST_BYTES` 8 MiB, `YJS_AWARENESS_REFILL_BYTES` 65,536/s). The relay says who sent it,
-   and v3 sockets are told who else is in the file (`peers`, D-502).
+   and v3 sockets are told who else is in the file (`peers`, D-502). A socket whose cursor others see is
+   pinged every 15 s and closed 1013 "Connection lost; reconnect" after three pings without an answer (D-551).
 8. **Send rules**: a socket that has not read what it was sent is closed 1013 "Too much data waiting to be sent;
    reconnect" past `YJS_SYNC_BUFFER_BYTES` (8 MiB); a presence broadcast allows a member its own connect backlog on
    top (D-087).

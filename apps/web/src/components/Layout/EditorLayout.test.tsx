@@ -65,7 +65,7 @@ vi.mock("@/lib/collaboration/yjs-setup", () => ({
   },
   collaborationOwnsFile: (c: unknown) => c !== null && collab.owns,
   collaborationDiskHash: () => null,
-  textSource: () => ({ synced: () => collab.owns, onSync: () => () => {} }),
+  textSource: () => ({ synced: () => collab.owns, onSync: () => () => {}, onComments: () => () => {} }),
   whenProjectSaved: async () => collab.saved,
   releaseCollaboration: () => void collab.released++,
   flushCollaboration: () => {},
@@ -125,6 +125,7 @@ beforeEach(() => {
   } as never);
   vi.spyOn(api.files, "get").mockResolvedValue({ content: "disk" } as never);
   vi.spyOn(api.files, "put").mockResolvedValue({ ok: true } as never);
+  vi.spyOn(api.comments, "list").mockResolvedValue({ threads: [], admin: false });
   host = document.body.appendChild(document.createElement("div"));
   root = createRoot(host);
 });
@@ -135,6 +136,25 @@ afterEach(async () => {
   vi.useRealTimers();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
+});
+
+it("has comments for those who may edit only, and shows them although the file pane is folded", async () => {
+  collab.owns = true;
+  await open();
+  await act(async () => child.toolbar.onToggleFilePane());
+  await act(async () => child.toolbar.onComments());
+  expect(host.querySelector('[aria-label="Comments"]')).not.toBeNull();
+  await act(async () => child.toolbar.onGitHub());
+  expect(host.querySelector('[aria-label="Comments"]')).toBeNull();
+
+  vi.mocked(api.comments.list).mockClear();
+  vi.spyOn(api.shared, "project").mockResolvedValue({ id: "p", name: "Doc", mainFile: "main.typ", files: files("main.typ"), permission: "read" } as never);
+  vi.spyOn(api.shared, "fileGet").mockResolvedValue({ content: "disk" } as never);
+  await act(async () => root.render(<MemoryRouter><EditorLayout projectId="p" shareToken="view" onBack={() => {}} /></MemoryRouter>));
+  await wait(0);
+  expect(child.toolbar.onComments).toBeUndefined();
+  expect(child.editor.comments).toBeUndefined();
+  expect(api.comments.list).not.toHaveBeenCalled();
 });
 
 it("says which fonts can't be used, until it is dismissed", async () => {

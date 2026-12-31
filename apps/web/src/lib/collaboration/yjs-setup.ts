@@ -210,6 +210,7 @@ export function setupCollaboration(
   const createdAt = Date.now();
   // Called after each handled sync (see textSource); cleared on destroy.
   const syncListeners = new Set<() => void>();
+  const commentListeners = new Set<(thread: number | null) => void>();
   // The id of the server's in-memory document this tab last synced with;
   // null before the first sync, or from a server that sends none. A sync
   // with another id comes from a document rebuilt from disk, which shares no
@@ -302,6 +303,7 @@ export function setupCollaboration(
       flushSend();
       destroyed = true;
       syncListeners.clear();
+      commentListeners.clear();
       if (reconnectTimer) clearTimeout(reconnectTimer);
       reconnectTimer = null;
       clearRestoreTimer();
@@ -479,6 +481,11 @@ export function setupCollaboration(
         syncListeners.delete(listener);
       };
     },
+    onComments(listener) {
+      commentListeners.add(listener);
+      return () => void commentListeners.delete(listener);
+    },
+    lineage: () => lineage,
     saves: () => hasSynced && (!stopped || costStopped) && !destroyed,
     diskHash: () => (diskRef !== null ? { hash: diskRef, at: diskRefAt } : null),
     owns: () =>
@@ -898,6 +905,8 @@ export function setupCollaboration(
           ui.onPresenceChange?.(users);
         } else if (msg.type === "awareness" || msg.type === "peers") {
           cursors.receive(msg);
+        } else if (msg.type === "comments") {
+          for (const listener of commentListeners) listener(msg.thread);
         } else if (msg.type === "recovery") {
           if (recoveryPending && msg.at === recoveryPending.at) {
             if (msg.text !== undefined) settleRecovery({ text: msg.text });

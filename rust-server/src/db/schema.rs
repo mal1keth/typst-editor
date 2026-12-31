@@ -25,6 +25,7 @@ pub const MIGRATIONS: &[Migration] = &[
     Migration { version: 3, name: "deleted_templates", up: deleted_templates },
     Migration { version: 4, name: "pdf_links", up: pdf_links },
     Migration { version: 5, name: "history_texts", up: history_texts },
+    Migration { version: 6, name: "comments", up: comments },
     Migration { version: 7, name: "github_imports", up: github_imports },
 ];
 
@@ -274,6 +275,29 @@ fn history_texts(conn: &Connection) -> rusqlite::Result<()> {
     )
 }
 
+/// D-540: comments on text. A row without `thread_id` starts a thread and says where that stands. Ids are never
+/// used again, so a tab that is behind can't reply to another thread than the one it shows.
+fn comments(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE comments (
+           id INTEGER PRIMARY KEY AUTOINCREMENT,
+           project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+           thread_id INTEGER REFERENCES comments(id) ON DELETE CASCADE,
+           user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+           body TEXT NOT NULL,
+           created_at TEXT NOT NULL,
+           edited_at TEXT,
+           path TEXT,
+           anchor TEXT,
+           words TEXT,
+           resolved_at TEXT
+         );
+         CREATE INDEX comments_project_idx ON comments(project_id);
+         CREATE INDEX comments_thread_idx ON comments(thread_id);
+         CREATE INDEX comments_user_idx ON comments(user_id);",
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -355,7 +379,7 @@ mod tests {
         assert_eq!(
             tables,
             [
-                "collaborator_removals", "collaborators", "deleted_templates", "edit_history", "edit_history_files", "github_imports", "history_texts", "pdf_links", "project_files", "projects", "schema_version",
+                "collaborator_removals", "collaborators", "comments", "deleted_templates", "edit_history", "edit_history_files", "github_imports", "history_texts", "pdf_links", "project_files", "projects", "schema_version",
                 "share_links", "users"
             ]
         );
@@ -427,7 +451,7 @@ mod tests {
         baseline(&conn).unwrap();
         let before: Vec<_> = objects(&conn).into_iter().filter(|o| !o.1.starts_with("edit_history")).collect();
         migrate(&conn).unwrap();
-        let after: Vec<_> = objects(&conn).into_iter().filter(|o| !["schema_version", "collaborator_removals", "deleted_templates", "pdf_links", "history_texts", "github_imports"].contains(&o.1.as_str()) && !o.1.starts_with("edit_history")).collect();
+        let after: Vec<_> = objects(&conn).into_iter().filter(|o| !["schema_version", "collaborator_removals", "deleted_templates", "pdf_links", "history_texts", "github_imports"].contains(&o.1.as_str()) && !o.1.starts_with("edit_history") && !o.1.starts_with("comments")).collect();
         assert_eq!(after, before);
         assert_eq!(current_version(&conn).unwrap(), latest());
     }

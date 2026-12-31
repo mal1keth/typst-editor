@@ -135,6 +135,7 @@ impl Actor {
                 if !c.superseded && self.env.budgets.admit_awareness(&c.identity, json.len() as u64) {
                     if json.len() <= MAX_KEPT_CURSOR && self.tabs_here().len() > 1 {
                         self.conns[i].cursor = Some(json.clone());
+                        self.arm_ping();
                     }
                     self.broadcast(i, &json);
                 }
