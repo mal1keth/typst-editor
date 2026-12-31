@@ -16,13 +16,12 @@ use super::github::{
     PullRequest, Repo,
 };
 use crate::error::AppError;
-use crate::github::push_line_endings::{is_text_path, match_remote_line_endings, PushFile};
+use crate::github::push_line_endings::{is_crlf_of, is_text_path, match_remote_line_endings, PushFile};
 use crate::github::staging::decode_blob_content;
 use crate::github::sync::{full_import, merge_pull, on_disk, plan_push, unpushed_before_pull, MergePull};
 use crate::github::{str_of, tree_blobs, tree_entries, GithubClient, GithubError};
 use crate::history::{record_edit, text_diffs, EditSource, FileChange, RecordEdit};
 use crate::http::json::{js_trim, opt_str};
-use crate::line_endings::{apply_eol, detect_eol};
 use crate::state::AppState;
 
 /// Run `f` to completion on its own task; a JoinError (panic) is a 500.
@@ -101,7 +100,8 @@ pub(super) async fn run_pull(
         // written; the reservation is held until the import has finished. A refusal writes nothing.
         let tree = gh.get_tree(&r.owner, repo, &sha, "true").await?;
         let reservation = check_pull_quota(&state, &project_id, &tree).await?;
-        let imported = full_import(&state, &gh, &r.owner, repo, &sha, &project_id).await;
+        let save_open = state.collab.flush_locked(&guard, &project_id, None);
+        let imported = full_import(&state, &gh, &r.owner, repo, &sha, &project_id, save_open).await;
         drop(reservation);
         settle_open_documents(&state, &guard, &project_id, imported.is_ok()).await;
         let (file_count, changes) = imported?;
@@ -190,7 +190,8 @@ async fn auto_pull_inner(
     };
     state.collab.flush_locked(&guard, project_id, None).await;
     // D-446.3: merge_pull reserves the quota from its merge plan.
-    let pulled = merge_pull(state, gh, &r.owner, repo, old, &remote, project_id).await;
+    let save_open = state.collab.flush_locked(&guard, project_id, None);
+    let pulled = merge_pull(state, gh, &r.owner, repo, old, &remote, project_id, save_open).await;
     settle_open_documents(state, &guard, project_id, pulled.is_ok()).await;
     let MergePull { file_count, changes, conflicts } = pulled.map_err(am)?;
     state.thumbnails.notify_project_changed(project_id);
@@ -270,10 +271,11 @@ pub(super) async fn run_push(
     .await
 }
 
-/// How many files the preview of a push compares, and how large each side may be: the old text of each is a request
-/// to GitHub.
+/// How many files the preview of a push compares, and how large each side and all of them may be: the old text of
+/// each is a request to GitHub.
 const COMPARED_FILES: usize = 100;
 const COMPARED_BYTES: u64 = 256 * 1024;
+const COMPARED_TOTAL: u64 = 8 * 1024 * 1024;
 
 /// A file of a push's preview. A side is None when it isn't compared: too large, not text, or past the first files.
 struct PushedFile {
@@ -313,63 +315,78 @@ async fn push_preview(state: &AppState, gh: &GithubClient, project_id: &str, lin
         Some(sha) => sha.clone(),
         None => gh.branch_head(owner, repo, &link.branch).await?,
     };
-    let tree = gh.get_tree(owner, repo, &base, "1").await?;
-    let sizes: HashMap<&str, u64> =
-        tree_entries(&tree).filter_map(|e| Some((str_of(e, "path")?, e.get("size")?.as_u64()?))).collect();
-    let is_large = |path: &str| sizes.get(path).is_some_and(|size| *size > COMPARED_BYTES);
+    let tree = gh.get_tree(owner, repo, &base, "1").await.map_err(|e| match e.status {
+        Some(404) => AppError::internal("the last synced commit is gone from GitHub. Pull first."),
+        _ => e.into(),
+    })?;
+    let sizes: HashMap<String, u64> =
+        tree_entries(&tree).filter_map(|e| Some((str_of(e, "path")?.to_string(), e.get("size")?.as_u64()?))).collect();
     let remote: HashMap<String, String> = tree_blobs(&tree).into_iter().collect();
 
     let shas = remote.clone();
-    let (files, skipped) = on_disk(state, project_id, move |st, pid| {
+    let (mut files, skipped) = on_disk(state, project_id, move |st, pid| {
         let plan = plan_push(st, pid, &shas)?;
         let mut files = Vec::new();
+        let mut room = COMPARED_TOTAL;
+        // Whether the file is too large to compare, and whether it is among those that are compared.
+        let mut look = |before: usize, path: &str, local: u64| {
+            let old = sizes.get(path).copied().unwrap_or(0);
+            let large = local.max(old) > COMPARED_BYTES || local + old > room;
+            let compare = !large && before < COMPARED_FILES;
+            if compare {
+                room -= local + old;
+            }
+            (large, compare)
+        };
         for f in plan.changed {
-            let large = f.size_bytes > COMPARED_BYTES;
-            let compare = !large && files.len() < COMPARED_FILES;
+            let sha = shas.get(&f.path);
+            if let Some(sha) = sha.filter(|_| is_text_path(&f.path)) {
+                // A push leaves this one out (D-905).
+                if st.read_bytes(pid, &f.path)?.is_some_and(|bytes| is_crlf_of(&bytes, sha)) {
+                    continue;
+                }
+            }
+            let (large, compare) = look(files.len(), &f.path, f.size_bytes);
             let new = if compare { st.read_bytes(pid, &f.path)?.and_then(text_of) } else { None };
-            let kind = if shas.contains_key(&f.path) { "modify" } else { "create" };
+            let kind = if sha.is_some() { "modify" } else { "create" };
             files.push(PushedFile { path: f.path, kind, large, old: None, new });
         }
         for path in plan.deleted {
-            let new = (files.len() < COMPARED_FILES).then(String::new);
-            files.push(PushedFile { path, kind: "delete", large: false, old: None, new });
+            let (large, compare) = look(files.len(), &path, 0);
+            files.push(PushedFile { path, kind: "delete", large, old: None, new: compare.then(String::new) });
         }
         Ok((files, plan.skipped))
     })
     .await?;
 
-    let (remote, is_large) = (&remote, &is_large);
-    let mut files: Vec<PushedFile> = futures_util::stream::iter(files)
-        .map(|mut f| async move {
-            f.large |= is_large(&f.path);
+    let remote = &remote;
+    let compared = files.iter_mut().filter(|f| f.new.is_some());
+    futures_util::stream::iter(compared.map(Ok::<_, AppError>))
+        .try_for_each_concurrent(5, |f| async move {
             f.old = match remote.get(&f.path) {
                 None => Some(String::new()),
-                Some(sha) if f.new.is_some() && !f.large => {
-                    let blob = gh.get_blob(owner, repo, sha).await?;
-                    text_of(decode_blob_content(str_of(&blob, "content").unwrap_or(""))?)
-                }
-                Some(_) => None,
+                Some(sha) => match gh.get_blob(owner, repo, sha).await {
+                    Ok(blob) => decode_blob_content(str_of(&blob, "content").unwrap_or("")).ok().and_then(text_of),
+                    Err(e) if e.refused().is_some() => return Err(AppError::from(e)),
+                    // The push does without it as well; the file is listed without a diff.
+                    Err(_) => None,
+                },
             };
-            Ok::<_, AppError>(f)
+            Ok(())
         })
-        .buffered(5)
-        .try_collect()
         .await?;
-    // A push leaves out a file whose remote copy differs only in having CRLF (D-905).
-    files.retain(|f| match (&f.old, &f.new) {
-        (Some(old), Some(new)) if f.kind == "modify" && is_text_path(&f.path) && !new.contains('\r') => {
-            apply_eol(new, detect_eol(old)) != *old
-        }
-        _ => true,
-    });
 
-    let lf = |side: &Option<String>| side.as_ref().map(|text| text.replace("\r\n", "\n"));
-    let diffs = text_diffs(files.iter().map(|f| Some((f.path.clone(), lf(&f.old)?, lf(&f.new)?))).collect()).await?;
+    let lf = |side: &mut Option<String>| side.take().map(|text| if text.contains('\r') { text.replace("\r\n", "\n") } else { text });
+    let texts: Vec<_> = files.iter_mut().map(|f| Some((f.path.clone(), lf(&mut f.old)?, lf(&mut f.new)?))).collect();
+    let compared: Vec<bool> = texts.iter().map(Option::is_some).collect();
+    // A busy server shows the list without diffs.
+    let diffs = text_diffs(texts).await.ok();
     let files: Vec<Value> = files
         .iter()
-        .zip(diffs)
-        .map(|(f, diff)| {
-            let too_large = f.large || diff.is_none() && f.old.is_some() && f.new.is_some();
+        .enumerate()
+        .map(|(i, f)| {
+            let diff = diffs.as_ref().and_then(|d| d[i].as_ref());
+            let too_large = f.large || compared[i] && diffs.is_some() && diff.is_none();
             json!({ "path": f.path, "diffType": f.kind, "unifiedDiff": diff, "tooLarge": too_large })
         })
         .collect();
@@ -840,13 +857,14 @@ pub(super) mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let state = push_state(&fake, tmp.path()).await;
         let big = vec![b'x'; COMPARED_BYTES as usize + 1];
+        let (lf, crlf) = ("x\n".repeat(200_000), "x\r\n".repeat(200_000));
         let sync = fake.commit("main", &[
-            ("same.typ", b"same\n"), ("a.typ", b"one\ntwo\n"), ("crlf.typ", b"1\r\n2\r\n"), ("eol.typ", b"1\r\n2\r\n"),
+            ("eol.csv", crlf.as_bytes()), ("same.typ", b"same\n"), ("a.typ", b"one\ntwo\n"), ("crlf.typ", b"1\r\n2\r\n"), ("eol.typ", b"1\r\n2\r\n"),
             ("gone/x.tex", b"gone\n"), ("pic.png", b"\0one"), ("big.csv", &big),
         ]);
         fake.commit("main", &[("a.typ", b"moved on\n")]);
         for (path, bytes) in [
-            ("same.typ", &b"same\n"[..]), ("a.typ", b"one\n2\n"), ("crlf.typ", b"1\n3\n"), ("eol.typ", b"1\n2\n"),
+            ("eol.csv", lf.as_bytes()), ("same.typ", b"same\n"), ("a.typ", b"one\n2\n"), ("crlf.typ", b"1\n3\n"), ("eol.typ", b"1\n2\n"),
             ("pic.png", b"\0two"), ("big.csv", b"small\n"), ("n\u{fc}/new.typ", b"new\n"), ("huge.csv", &big), ("empty.typ", b""),
         ] {
             state.storage.write_file("p1", path, bytes).unwrap();
@@ -871,6 +889,14 @@ pub(super) mod tests {
         assert!(diff("n\u{fc}/new.typ").unwrap().ends_with("+new\n"));
         assert_eq!((diff("pic.png"), diff("big.csv"), diff("huge.csv")), (None, None, None));
         assert!(!fake.log().iter().any(|l| !l.starts_with("GET")), "nothing was sent");
+
+        // A file GitHub doesn't send is listed without its difference.
+        fake.fail("GET", &format!("/git/blobs/{}", crate::github::sync::git_blob_sha(b"one\ntwo\n")), 500, "boom");
+        let again = run_push_preview(state.clone(), "p1".into(), link(), "tok".into()).await.unwrap();
+        assert_eq!(again["files"].as_array().unwrap().iter().filter(|f| f["unifiedDiff"].is_null()).count(), 4);
+        fake.clear_failures();
+        let gone = run_push_preview(state.clone(), "p1".into(), self::link("main", Some("gone")), "tok".into()).await;
+        assert!(app_msg(&gone.unwrap_err()).ends_with("gone from GitHub. Pull first."));
 
         // The push sends exactly these.
         let push = run_push(state.clone(), "u1".into(), "p1".into(), link(), req(Some("b"), false)).await.unwrap();

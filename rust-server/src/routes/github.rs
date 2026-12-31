@@ -121,11 +121,13 @@ pub(super) async fn lock_linked(
     let guard = state.lock_project(project_id).await?;
     match linked_repo(state, project_id).await? {
         Some(now) if now.full == link.full && now.branch == link.branch => Ok((guard, now)),
-        _ => Err(AppError::json(
-            StatusCode::PRECONDITION_FAILED,
-            "The project was switched to another branch or repository meanwhile. Nothing was changed.",
-        )),
+        _ => Err(switched()),
     }
+}
+
+fn switched() -> AppError {
+    let msg = "The project was switched to another branch or repository meanwhile. Nothing was changed.";
+    AppError::json(StatusCode::PRECONDITION_FAILED, msg)
 }
 
 async fn linked_repo(state: &AppState, project_id: &str) -> Result<Option<Linked>, AppError> {
@@ -267,6 +269,7 @@ async fn unlink(
     Path(project_id): Path<String>,
 ) -> Result<Json<Value>, AppError> {
     authed_for(&state, &headers, &project_id, Permission::Owner).await?;
+    let _guard = state.lock_project(&project_id).await?;
     let sql = "UPDATE projects SET github_repo_full_name = NULL, github_branch = NULL, github_last_sync_sha = NULL, updated_at = ?1 WHERE id = ?2";
     state.db.execute(sql, (now_iso(), project_id)).await?;
     Ok(Json(json!({ "ok": true })))
@@ -322,6 +325,10 @@ async fn pull(
 ) -> Result<Json<Value>, AppError> {
     let (s, link, token) = ready_to_pull(&state, &headers, &project_id).await?;
     let req = pull_request(&raw)?;
+    if req.branch.as_ref().is_some_and(|b| *b != link.branch) {
+        // Like linking.
+        authed_for(&state, &headers, &project_id, Permission::Owner).await?;
+    }
     Ok(Json(run_pull(state, s.user_id, project_id, link, token, req).await?))
 }
 
@@ -371,6 +378,10 @@ async fn push(
     github_sync_limit(&state, &s.user_id)?;
     if new_branch.as_deref().is_some_and(|nb| !valid_branch_name(nb)) {
         return Err(AppError::json(StatusCode::BAD_REQUEST, "Invalid branch name"));
+    }
+    // `branch`: the one the person pushing was shown.
+    if opt_str(&body, "branch")?.is_some_and(|b| b != link.branch) {
+        return Err(switched());
     }
     let req = PushRequest { message, new_branch, open_pull_request };
     Ok(Json(run_push(state, s.user_id, project_id, link, req).await?))
