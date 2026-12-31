@@ -113,6 +113,7 @@ export const HistoryTimeline = memo(function HistoryTimeline({
             {entries.map((group) => {
               const badge = sourceLabel(group.source);
               const isSelected = selectedGroupId === group.groupId;
+              const names = [group.displayName, ...(group.others ?? [])].join(", ");
 
               return (
                 <div
@@ -134,8 +135,8 @@ export const HistoryTimeline = memo(function HistoryTimeline({
                         {group.displayName.charAt(0).toUpperCase()}
                       </div>
                     )}
-                    <span className="flex-1 truncate text-sm text-ink">
-                      {group.displayName}
+                    <span title={names} className={`min-w-0 flex-1 text-sm text-ink ${isSelected ? "break-words" : "truncate"}`}>
+                      {names}
                     </span>
                     <span className="flex-shrink-0 text-[10px] text-muted">
                       {timeAgo(group.lastEditAt || group.createdAt)}

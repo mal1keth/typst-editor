@@ -12,7 +12,7 @@ use super::super::journal::FOLD_BYTES;
 use super::super::persist::{self, LockMode, PersistDeps, PersistJob, PersistResult};
 use super::super::protocol::{self as proto, CLOSE_INTERNAL, CLOSE_TOO_BIG};
 use super::super::types::{DocCmd, Out};
-use super::{stop_timer, Actor, Ending, FlushWaiter, InFlight, Phase};
+use super::{stop_timer, Actor, Editor, Ending, FlushWaiter, InFlight, Phase};
 use crate::history::{DiffType, EditSource, FileChange, RecordEdit};
 
 impl Actor {
@@ -146,7 +146,7 @@ impl Actor {
             epoch: self.epoch,
             text,
             seqs: self.applied_seqs.clone(),
-            first_editor: self.recent_editors.first().cloned(),
+            editors: self.recent_editors.clone(),
             edited_after: Vec::new(),
             lock,
             cancel: Some(cancel_tx),
@@ -223,8 +223,8 @@ impl Actor {
         self.acknowledge(&acked);
         // A restore while this save ran recorded the unsaved text itself (record_restore).
         if f.epoch == self.epoch {
-            if let Some(editor) = f.first_editor.clone().filter(|_| f.old != f.text) {
-                self.history.save(self.edit(editor, &f.old, &f.text, None, false));
+            if !f.editors.is_empty() && f.old != f.text {
+                self.history.save(self.edit(&f.editors, &f.old, &f.text, None, false));
             }
             self.previous_content = f.text.clone();
         }
@@ -320,11 +320,12 @@ impl Actor {
         self.start_persist(vec![(held, reply)]);
     }
 
-    /// A history entry for this file by `user_id`, or by a visitor with the share link (None).
-    pub(super) fn edit(&self, user_id: Option<String>, old: &str, new: &str, summary: Option<&str>, new_group: bool) -> RecordEdit {
+    /// A history entry for this file, which belongs to the first of `editors` (nobody known: a visitor with the share link).
+    pub(super) fn edit(&self, editors: &[Editor], old: &str, new: &str, summary: Option<&str>, new_group: bool) -> RecordEdit {
         RecordEdit {
             project_id: self.env.project_id.clone(),
-            user_id,
+            user_id: editors.first().cloned().flatten(),
+            others: editors.iter().skip(1).cloned().collect(),
             source: EditSource::Edit,
             files: vec![FileChange {
                 path: self.env.file_path.clone(),

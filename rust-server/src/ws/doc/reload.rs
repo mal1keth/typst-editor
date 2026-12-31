@@ -67,8 +67,7 @@ impl Actor {
         }
         // D-315.3: edits no completed save recorded stay in History (the outside write wins).
         if self.previous_content != cur {
-            let first = self.recent_editors.first().cloned().flatten();
-            let entry = self.edit(first, &self.previous_content, &cur, None, false);
+            let entry = self.edit(&self.recent_editors, &self.previous_content, &cur, None, false);
             self.history.save(entry);
         }
         // Step 3: the disk holds `new` (in `self.eol`'s style): the document is clean against it.
@@ -131,11 +130,10 @@ impl Actor {
             self.dirty = true;
             return self.schedule_save();
         }
-        let first = self.recent_editors.first().cloned().flatten();
-        self.recent_editors.clear();
+        let editors = std::mem::take(&mut self.recent_editors);
         let unrecorded = cur != kept.recorded_text;
         if unrecorded {
-            self.history.save(self.edit(first, &kept.recorded_text, &cur, None, false));
+            self.history.save(self.edit(&editors, &kept.recorded_text, &cur, None, false));
             // The file has the only other copy.
             let (written, wait) = oneshot::channel();
             self.history.then(written);

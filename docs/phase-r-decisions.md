@@ -2612,6 +2612,7 @@ Decision:
    in, a guest account too, who uses the link counts as an account: their entries carry their name, and D-511.3 says whose go first.
 Limits: when several people type between two saves, the entry names the first of them, visitors now included; so a
 visitor's words can stand under an account's name, or the other way round.
+(D-550 names them all; whose words are whose, the entry still doesn't say.)
 Why: the owner could not see, or put back, what a link had let somebody change.
 
 ## D-508: A load that failed is tried again, and is not an error in the document
@@ -2883,6 +2884,18 @@ last opened, and the document then gets a new lineage, the mark is lost for good
 leaves the file within half a second. What is being written stays when the list is closed, but is lost with the page, and a reply when somebody deletes
 its thread. A comment covers at most 2,000 characters of a longer selection. On Windows with a German keyboard Ctrl+Alt+M types µ; the button in the
 format bar does the same as the shortcut.
+
+## D-550: A history entry names everybody who typed in it
+Decision (amends D-507's limits):
+1. When several people type between two saves, the entry stays the first one's: grouping (D-504.3), whose entries are pruned first
+   (D-507.4, D-511.3) and the byte count work as before. The others are in a table of their own, `edit_history_editors` (migration 8),
+   and the history's lists give their names as `others`. The panel shows "Ann, Bo". A visitor is "Someone with the share link" once, however many there were.
+2. Signing in moves a guest's name along (D-507.3). An account that is gone before its typing is recorded counts as a visitor; before,
+   the whole entry was lost. So what a guest typed in the last seconds before signing in, or goes on typing in a tab opened before it, is a visitor's.
+3. An older server ignores the table; the foreign keys empty it when that server deletes entries or accounts.
+Limits: the entry doesn't say who typed which words. Entries from before name the first only. The rows, some 50 bytes per
+further person and entry, are not in the byte count.
+Why: words stood under the name of somebody who had not written them.
 
 ## D-551: The cursor of a lost connection goes within a minute
 Decision (ends D-502's known limit):

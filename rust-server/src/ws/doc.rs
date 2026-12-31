@@ -249,7 +249,7 @@ struct InFlight {
     old: String,
     epoch: u64,
     seqs: Vec<(String, f64)>,
-    first_editor: Option<Editor>,
+    editors: Vec<Editor>,
     /// Whose edits landed while this save ran, in order; they stay recent editors after the write.
     edited_after: Vec<Editor>,
     lock: LockMode,
