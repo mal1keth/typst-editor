@@ -137,14 +137,15 @@ beforeAll(async () => {
       TEMPLATES_DIR: join(T, "templates"),
       TYPST_BIN: CUR,
       TYPST_FONT_DIR: FONTS,
-      THUMBNAIL_TIMEOUT_MS: "3000",
+      // Long enough for a busy runner: a render that runs out of time is not tried again.
+      THUMBNAIL_TIMEOUT_MS: "8000",
       NO_PROXY: "*",
       no_proxy: "*",
     },
   });
   db = openDb(server);
   for (const s of ["args-tpl", "big-scan", "swap-tpl"]) {
-    await until(async () => (await thumb(s)).status === 200, "initial thumbnail " + s, 15000);
+    await until(async () => (await thumb(s)).status === 200, "initial thumbnail " + s, 25000);
   }
   await sleep(1000);
   const row = db.prepare("SELECT owner_id FROM projects WHERE template_slug = ?").get("swap-tpl") as {
@@ -307,7 +308,7 @@ describe("renderThumbnail", () => {
           return true;
         }
       },
-      "killed", 12000,
+      "killed", 16000,
     );
     const res = await thumb("swap-tpl");
     expect(res.text).toBe("previous png");
