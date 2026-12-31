@@ -2885,3 +2885,9 @@ Why closing and not only hiding the cursor: a ping nobody acknowledges is unsent
 ## D-552: A log line that can't be written is dropped
 The logger runs with `log_internal_errors(false)`. Its default is to report such a line on stderr, and that panics when stderr is closed
 too: any task that logged then ended, the one that handles signals among them, so SIGTERM did nothing.
+
+## D-554: A thumbnail that ran out of time is tried again twice
+After one minute, then after ten, through the same debounce as a change; a change whose debounce is running takes the retry's place.
+Before, a template whose first render hit `THUMBNAIL_TIMEOUT_MS` on a busy machine had no picture until its files changed or the server started again.
+Only a timeout is retried, as any other error would come again. Two tries, as a template that is simply too slow holds up the queue for the whole timeout each time.
+Not a setting. A restart forgets the pending retry; start-up schedules missing pictures itself, an outdated one waits for the next change.
