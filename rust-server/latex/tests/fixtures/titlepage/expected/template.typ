@@ -41,9 +41,9 @@
   show figure: set block(breakable: true, above: 1.5em, below: 1.5em)
   show figure.where(kind: table): set figure.caption(position: top)
   show figure.caption: set text(size: 0.9em)
-  // A table wider than its column gets smaller, but not under 7pt.
+  // A table wider than its column gets smaller, but not under 7pt. A cell over half as wide wraps instead.
   show table: it => layout(space => {
-    let width = measure(it).width
+    let width = measure({ show table.cell: c => context if measure(c.body).width < space.width / 2 { c }; it }).width
     if width <= space.width { it } else { text(size: calc.min(text.size, calc.max(7pt, text.size * (space.width / width))), it) }
   })
   // A formula wider than its column gets smaller.

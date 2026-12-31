@@ -731,7 +731,8 @@ fn a_labelled_item_that_starts_with_a_picture() {
 fn numbered_formulas_in_headings() {
     let title = "{A \\begin{equation}\\label{e} x \\end{equation} B} \\eqref{e}";
     check(&[
-        (&format!("\\section{title}"), "= A $ x $ B <e>\n\n@e[]"),
+        (&format!("\\section{title}"), "= A $ x $ B <e>\n\n@e"),
+        ("\\section{A \\begin{equation}\\label{e} x \\end{equation}} By Eq.~\\eqref{e}.", "= A $ x $ <e>\n\nBy @e."),
         (&format!("\\section*{title}"), "#heading(numbering: none)[A $ x $ B] <e>\n\n#link(<e>)[A B]"),
     ]);
 }

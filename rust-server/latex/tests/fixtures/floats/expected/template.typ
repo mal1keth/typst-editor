@@ -71,9 +71,9 @@
       if look == (1em, 100%) { it } else { place(it.placement, scope: it.scope, float: true, shown(look)) }
     }
   }
-  // A table wider than its column gets smaller, but not under 7pt.
+  // A table wider than its column gets smaller, but not under 7pt. A cell over half as wide wraps instead.
   show table: it => layout(space => {
-    let width = measure(it).width
+    let width = measure({ show table.cell: c => context if measure(c.body).width < space.width / 2 { c }; it }).width
     if width <= space.width { it } else { text(size: calc.min(text.size, calc.max(7pt, text.size * (space.width / width))), it) }
   })
   set heading(numbering: section-numbering)

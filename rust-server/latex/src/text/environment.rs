@@ -83,15 +83,16 @@ pub(super) fn loose_captions(blocks: Vec<Blk>, targets: &[Target]) -> Vec<Blk> {
             Blk::Boxed { title, body } => out.push(Blk::Boxed { title, body: inside(body) }),
             Blk::Mini { body, width } => out.push(Blk::Mini { body: inside(body), width }),
             Blk::Caption { .. } => {
+                let picture = |v: &[Inl]| v.iter().all(|i| matches!(i, Inl::Image(_) | Inl::Space(_) | Inl::Break));
                 // The label of a list item stays outside.
-                if let Some(Blk::Par(v)) = out.last_mut().filter(|b| matches!(b, Blk::Par(v) if v.len() > 1)) {
-                    if matches!(v[0], Inl::Anchor(_)) {
+                if let Some(Blk::Par(v)) = out.last_mut() {
+                    if matches!(&v[..], [Inl::Anchor(_), rest @ ..] if !rest.is_empty() && picture(rest)) {
                         let rest = v.split_off(1);
                         out.push(Blk::Par(rest));
                     }
                 }
                 let shown = |b: &Blk| match b {
-                    Blk::Par(v) => v.iter().all(|i| matches!(i, Inl::Image(_) | Inl::Space(_) | Inl::Break)),
+                    Blk::Par(v) => picture(v),
                     b => matches!(b, Blk::Table(_) | Blk::Mini { .. } | Blk::Part { .. } | Blk::Boxed { .. }) && !has_float(b),
                 };
                 // `\input{table}\captionof{table}{...}`
@@ -140,7 +141,7 @@ impl Parser<'_> {
         let mut out = Vec::new();
         for mut e in eqs {
             // The table of contents repeats a heading, and a label can't be there twice: the heading takes it.
-            if let Some(t) = self.cur.filter(|_| self.in_heading && (e.numbered || !e.labels.is_empty())) {
+            if let Some(t) = self.in_heading.filter(|_| e.numbered || !e.labels.is_empty()) {
                 for (l, pos) in std::mem::take(&mut e.labels) {
                     self.label_for(l.trim(), t, pos);
                 }

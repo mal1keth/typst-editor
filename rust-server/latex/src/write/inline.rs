@@ -473,7 +473,7 @@ impl Writer<'_> {
                     continue;
                 }
                 TargetKind::Text(s) => Some(&s[..]),
-                TargetKind::Section { numbered, title } if !numbered || kind == RefKind::Name => Some(&title[..]),
+                TargetKind::Section { numbered, title } if !numbered || kind == RefKind::Name => Some(if title.is_empty() { &l[..] } else { &title[..] }),
                 TargetKind::Theorem(env) => doc.theorems.get(env).filter(|t| !t.numbered).map(|t| &t.name[..]),
                 TargetKind::Nothing => Some(&l[..]),
                 _ => None,
@@ -505,7 +505,8 @@ impl Writer<'_> {
             // `Figure~\ref{x}`: the word becomes the reference's own.
             let word = word_before(out).filter(|_| i == 0 && matches!(kind, RefKind::Number | RefKind::Equation));
             parts.push(match word {
-                Some((from, w)) if w == own => {
+                // `Eq.~\eqref{x}` of a formula in a heading names the section.
+                Some((from, w)) if w == own || w.starts_with("Eq") && !equation => {
                     out.truncate(from);
                     bare
                 }
@@ -513,7 +514,7 @@ impl Writer<'_> {
                     out.truncate(from);
                     format!("@{name}[{w}]")
                 }
-                _ if equation || kind == RefKind::Named => bare,
+                _ if equation || matches!(kind, RefKind::Named | RefKind::Equation) => bare,
                 _ => format!("@{name}[]"),
             });
         }

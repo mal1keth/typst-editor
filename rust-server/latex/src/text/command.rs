@@ -117,9 +117,9 @@ impl Parser<'_> {
         // `\section{Title\label{x}}`
         let t = self.new_target(TargetKind::Nothing);
         self.cur = Some(t);
-        self.in_heading = true;
+        self.in_heading = Some(t);
         let title = self.inlines_from(&a);
-        self.in_heading = false;
+        self.in_heading = None;
         self.targets[t].kind = TargetKind::Section { numbered: !star && level <= 3, title: plain_text(&title) };
         if !title.is_empty() {
             f.block(Blk::Head { level, title, target: t });
