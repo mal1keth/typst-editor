@@ -1,6 +1,8 @@
 //! GitHub routes (routes/github.ts:262-867). Router-level auth then noGuest (:25-27).
 
-use axum::extract::{Path, State};
+use std::collections::HashMap;
+
+use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -52,8 +54,11 @@ fn not_linked() -> AppError {
     AppError::json(StatusCode::BAD_REQUEST, "Project not linked to GitHub")
 }
 
-pub(super) fn no_repo_access() -> AppError {
-    AppError::json(StatusCode::FORBIDDEN, "Cannot access repository")
+pub(super) fn no_repo_access(e: GithubError) -> AppError {
+    match e.refused() {
+        Some(_) => e.into(),
+        None => AppError::json(StatusCode::FORBIDDEN, "Cannot access repository"),
+    }
 }
 
 /// users.github_access_token; empty or NULL is `None`.
@@ -166,10 +171,19 @@ pub(super) async fn check_pull_quota(
     Ok(crate::quota::reserve_project(&state.db, &state.storage, project_id, tree_blob_bytes(tree), removed).await??)
 }
 
-async fn list_repos(State(state): State<AppState>, headers: HeaderMap) -> Result<Json<Value>, AppError> {
+/// `?page=`, from 1.
+fn page_of(q: &HashMap<String, String>) -> u32 {
+    q.get("page").and_then(|p| p.parse().ok()).unwrap_or(1).max(1)
+}
+
+async fn list_repos(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+) -> Result<Json<Value>, AppError> {
     let s = authed(&state, &headers).await?;
     let token = connected_token(&state, &s.user_id).await?;
-    let data = client(&state, &token).list_repos().await?;
+    let data = client(&state, &token).list_repos(page_of(&q)).await?;
     let out: Vec<Value> = data
         .as_array()
         .ok_or_else(|| AppError::internal("repos is not an array"))?
@@ -201,13 +215,7 @@ async fn link(
     let branch = text_or(&body, "branch", "main")?;
     let r = Repo::parse(&full);
     let gh = client(&state, &token);
-    let accessible = match r.repo() {
-        Ok(repo) => gh.get_repo(&r.owner, repo).await.is_ok(),
-        Err(_) => false,
-    };
-    if !accessible {
-        return Err(no_repo_access());
-    }
+    async { gh.get_repo(&r.owner, r.repo()?).await }.await.map_err(no_repo_access)?;
     let sql = "UPDATE projects SET github_last_sync_sha = CASE WHEN github_repo_full_name IS ?1 AND github_branch IS ?2 THEN github_last_sync_sha ELSE NULL END, \
                github_repo_full_name = ?1, github_branch = ?2, updated_at = ?3 WHERE id = ?4";
     state.db.execute(sql, (full.clone(), branch.clone(), now_iso(), project_id)).await?;
@@ -247,7 +255,10 @@ async fn status(
             "remoteSha": remote_sha,
             "inSync": local.as_ref() == Some(&remote_sha),
         }),
-        Err(_) => json!({ "linked": true, "repoFullName": full, "branch": branch, "error": "Cannot reach repository" }),
+        Err(e) => {
+            let error = e.refused().unwrap_or("Cannot reach repository");
+            json!({ "linked": true, "repoFullName": full, "branch": branch, "error": error })
+        }
     }))
 }
 
@@ -366,7 +377,7 @@ async fn check(
         }))
     }
     .await;
-    result.map(Json).map_err(|_| no_repo_access())
+    result.map(Json).map_err(no_repo_access)
 }
 
 async fn import(
