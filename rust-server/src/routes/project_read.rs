@@ -18,8 +18,8 @@ use crate::storage::{blocking, Storage};
 const VFS_MAX_BINARY_BYTES: u64 = 5 * 1024 * 1024;
 
 /// Extensions of the images, fonts, plugins and CBOR data Typst reads. The file routes serve them as raw bytes.
-const BINARY_EXTS: [&str; 13] =
-    [".png", ".jpg", ".jpeg", ".gif", ".webp", ".pdf", ".svg", ".ttf", ".otf", ".woff", ".woff2", ".wasm", ".cbor"];
+const BINARY_EXTS: [&str; 14] =
+    [".png", ".jpg", ".jpeg", ".gif", ".webp", ".pdf", ".svg", ".ttf", ".otf", ".ttc", ".woff", ".woff2", ".wasm", ".cbor"];
 
 pub(crate) fn file_not_found() -> AppError {
     AppError::json(StatusCode::NOT_FOUND, "File not found")

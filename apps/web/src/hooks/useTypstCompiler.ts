@@ -9,6 +9,7 @@ import type { FileEntry } from "@/lib/api";
 import { perf } from "@/lib/perf";
 import { rendererWasmUrl } from "@/lib/typst-wasm";
 import { compileDelay, trapAction } from "@/lib/compile-schedule";
+import { isFontPath } from "@/lib/fileKinds";
 import { retryLater } from "@/lib/retryLater";
 import type { JumpTarget, PreviewPosition, TextBox } from "@/lib/jump";
 import { openLiveDoc, runOnRenderer, type LiveDoc, type RenderDoc } from "@/lib/render-doc";
@@ -79,6 +80,13 @@ interface WorkerReply {
   unsupported?: boolean;
   names?: string[];
   offline?: boolean;
+  fonts?: ProjectFonts;
+}
+
+/** The families in the project's font files, and what to say about the files that can't be used. */
+interface ProjectFonts {
+  families: string[];
+  problems: string[];
 }
 
 /** Ids for snapshots when perf is off: unique and increasing across LiveDocs (the preview decides which pages are current by artifactId). */
@@ -201,6 +209,7 @@ export function useTypstCompiler(
   const [diagnostics, setDiagnostics] = useState<CompilerDiagnostic[]>([]);
   const [pages, setPages] = useState<PageInfo[]>([]);
   const [doc, setDoc] = useState<RenderDoc | null>(null);
+  const [fonts, setFonts] = useState<ProjectFonts>({ families: [], problems: [] });
   const liveRef = useRef<LiveDoc | null>(null);
   const forceFullRef = useRef(true);
   const aliveRef = useRef(true);
@@ -288,6 +297,12 @@ export function useTypstCompiler(
     needsMountRef.current = true;
   }, [allFiles]);
 
+  // A font that is added, replaced or removed shows at once, in Manual mode too.
+  const fontFiles = allFiles.filter((f) => isFontPath(f.path)).map((f) => `${f.path}:${f.sizeBytes}`).join("\n");
+  useEffect(() => {
+    if (compiledSinceResetRef.current) triggerCompile();
+  }, [fontFiles, triggerCompile]);
+
   // Recompile when mainFile changes; fully reset compiler + renderer
   useEffect(() => {
     const first = mainFileRunsRef.current++ === 0;
@@ -371,6 +386,8 @@ export function useTypstCompiler(
         });
 
         lastCompileMsRef.current = performance.now() - t0;
+        const { fonts: found } = result;
+        if (found) setFonts((prev) => (JSON.stringify(prev) === JSON.stringify(found) ? prev : found));
 
         if (needsMount) needsMountRef.current = false;
         const allLoaded = () => {
@@ -567,6 +584,7 @@ export function useTypstCompiler(
 
   return {
     otherReferences,
+    fonts,
     error,
     compiling: compiling || !projectReady,
     retrying: loadFailures > 0,

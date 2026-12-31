@@ -9,6 +9,8 @@ import {
 } from "@myriaddreamin/typst.ts";
 import { compilerWasmUrl } from "@/lib/typst-wasm";
 import { BUNDLED_FONT_FILES, TEXT_FONT_FILES, TEXT_FONT_URLS, bundledFontUrl } from "./textFonts";
+import { addAppFonts, fontList, loadedProjectFonts, setProjectFonts } from "./projectFonts";
+import { isFontPath } from "@/lib/fileKinds";
 import { createJumpState, type RawJump } from "./jumpState";
 import type { WorkerPerf, WorkerResource } from "@/lib/perf";
 import { findReferences } from "@/lib/references";
@@ -184,14 +186,14 @@ function fetchTextFonts(): Promise<Uint8Array[]> {
 
 /** beforeBuild step that adds the text fonts fetched by fetchTextFonts. */
 function loadTextFonts(fonts: Promise<Uint8Array[]>): initOptions.BeforeBuildFn {
-  const step: initOptions.BeforeBuildFn = async (stage, ctx) => {
+  const step: initOptions.BeforeBuildFn = async (_stage, ctx) => {
     let bytes: Uint8Array[];
     try {
       bytes = await fonts;
     } catch (err) {
       throw new Error(`Default fonts did not load: ${err instanceof Error ? err.message : String(err)}`, { cause: err });
     }
-    await initOptions.loadFonts(bytes, { assets: false })(stage, ctx);
+    await addAppFonts(ctx.builder, bytes);
   };
   // typst.ts appends its own jsDelivr font loader unless a step carries the markers loadFonts sets.
   return Object.assign(step, { _preloadRemoteFontOptions: { assets: false }, _kind: "fontLoader" });
@@ -199,11 +201,11 @@ function loadTextFonts(fonts: Promise<Uint8Array[]>): initOptions.BeforeBuildFn 
 
 /** beforeBuild step that adds whichever bundled faces arrived. */
 function loadBundledFonts(fonts: Promise<Uint8Array[]>): initOptions.BeforeBuildFn {
-  return async (stage, ctx) => {
+  return async (_stage, ctx) => {
     const bytes = await fonts;
     if (bytes.length === 0) return;
     try {
-      await initOptions.loadFonts(bytes)(stage, ctx);
+      await addAppFonts(ctx.builder, bytes);
     } catch (err) {
       console.warn("Noto Sans could not be added; compiling with the default fonts instead.", err);
     }
@@ -331,11 +333,14 @@ async function doMount(
 
   jump.mount(rawCompiler(c));
   const vfsAdd = perf?.begin("tp:worker:vfs-add");
+  const fonts: { path: string; bytes: Uint8Array }[] = [];
   // One entry per path, the last one (guards against server dupes)
   for (const file of new Map(data.files.map((f) => [f.path, f])).values()) {
     const vfsPath = "/" + file.path;
     if (file.binary) {
-      c.mapShadow(vfsPath, await base64ToBytes(file.content));
+      const bytes = await base64ToBytes(file.content);
+      c.mapShadow(vfsPath, bytes);
+      if (isFontPath(file.path)) fonts.push({ path: file.path, bytes });
     } else {
       c.addSource(vfsPath, file.content);
       jump.setSource(file.path, file.content);
@@ -347,6 +352,7 @@ async function doMount(
   for (const path of tooLarge) c.unmapShadow("/" + path);
   const limit = `${maxBinaryBytes / 2 ** 20} MB`;
   leftOut = tooLarge.length ? `failed to load file: it doesn't exist, or is one of those over ${limit}, which are left out: ${tooLarge.join(", ")}` : "";
+  await setProjectFonts(c, fonts, tooLarge.filter(isFontPath).map((path) => `${path} is over ${limit}, so it is left out.`));
   vfsAdd?.end();
   mount?.end(mountStats(data.files));
 
@@ -452,6 +458,7 @@ async function handleMessage(e: MessageEvent) {
             ? []
             : (diagnostics ?? []).map((d) => (leftOut && d.message.startsWith(NO_FILE) ? { ...d, message: leftOut } : d)),
           ...preview,
+          fonts: fontList(),
           offline,
           ...(perf && { perf: perf.report() }),
         },
@@ -481,8 +488,13 @@ async function handleMessage(e: MessageEvent) {
     // Extract human-readable messages from that format.
     const err = caught as { message?: string } | null;
     let errorMsg = err?.message || String(err);
-    const rawMessages = [...errorMsg.matchAll(/message:\s*"([^"]+)"/g)].map(m => m[1]);
+    const rawMessages = [...errorMsg.matchAll(/message:\s*"((?:[^"\\]|\\.)+)"/g)].map((m) => m[1].replace(/\\(.)/g, "$1"));
     if (rawMessages.length > 0) errorMsg = rawMessages.join("\n");
+    const fonts = loadedProjectFonts();
+    // The preview draws many damaged fonts; making a PDF is stricter, and doesn't say which file it was.
+    if (msg.pdf && fonts.length && /process font|unreachable/.test(errorMsg)) {
+      errorMsg = `${errorMsg}. A font of the project may be damaged: ${fonts.join(", ")}`;
+    }
     const notLoaded = caught instanceof LoadError ? caught.what : undefined;
     self.postMessage({ id: msg.id, type: "error", error: errorMsg, notLoaded, ...(perf && { perf: perf.report() }) });
   }

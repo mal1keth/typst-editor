@@ -53,6 +53,7 @@ vi.mock("@/hooks/useTypstCompiler", () => ({
     jumpFromClick: async () => null,
     locateCursor: async () => [],
     textAt: () => null,
+    fonts: child.fonts,
   }),
 }));
 vi.mock("@/lib/collaboration/yjs-setup", () => ({
@@ -112,7 +113,7 @@ beforeEach(() => {
   window.alert = vi.fn();
   useProjectStore.setState(useProjectStore.getInitialState(), true);
   Object.assign(collab, { owns: false, saved: true, released: 0 });
-  Object.assign(child, { notices: [], notePresyncSave: vi.fn(), insertText: vi.fn(), downloadText: vi.fn(), downloadBlob: vi.fn(), makePdf: vi.fn(), compile: vi.fn() });
+  Object.assign(child, { fonts: { families: [], problems: [] }, notices: [], notePresyncSave: vi.fn(), insertText: vi.fn(), downloadText: vi.fn(), downloadBlob: vi.fn(), makePdf: vi.fn(), compile: vi.fn() });
   vi.spyOn(api.projects, "get").mockResolvedValue({
     id: "p",
     name: "Doc",
@@ -131,6 +132,14 @@ afterEach(async () => {
   vi.useRealTimers();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
+});
+
+it("says which fonts can't be used, until it is dismissed", async () => {
+  child.fonts = { families: [], problems: ["a.ttf can't be read"] };
+  await open();
+  expect(host.textContent).toContain("a.ttf can't be read");
+  await act(async () => [...host.querySelectorAll("button")].find((b) => b.textContent === "Dismiss")!.click());
+  expect(host.textContent).not.toContain("a.ttf");
 });
 
 describe("EditorLayout: Download PDF", () => {

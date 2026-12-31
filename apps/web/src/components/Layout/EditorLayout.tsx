@@ -184,6 +184,7 @@ export function EditorLayout({
   const [exportingPdf, setExportingPdf] = useState(false);
   const [showExport, setShowExport] = useState(false);
   const [exportError, setExportError] = useState<string | null>(null);
+  const [seenFontProblems, setSeenFontProblems] = useState<string[] | null>(null);
   // The server's reason, possibly "", once it closed the document for being
   // too large (code 1009); null otherwise.
   const [docTooLarge, setDocTooLarge] = useState<string | null>(null);
@@ -307,7 +308,7 @@ export function EditorLayout({
 
   const activeBinary = !!activeFilePath && isBinaryPath(activeFilePath);
   const loadKey = `${projectId}|${shareToken ?? ""}|${templateSlug ?? ""}`;
-  const { error, compiling, retrying, diagnostics, clearDiagnostics, pages, doc, triggerCompile, jumpFromClick, locateCursor, textAt, otherReferences } =
+  const { error, compiling, retrying, diagnostics, clearDiagnostics, pages, doc, triggerCompile, jumpFromClick, locateCursor, textAt, otherReferences, fonts } =
     useTypstCompiler(
       projectId,
       activeBinary ? null : activeFilePath,
@@ -1045,6 +1046,14 @@ export function EditorLayout({
           </NoticeButton>
         </Notice>
       )}
+      {!readOnly && fonts.problems.length > 0 && fonts.problems !== seenFontProblems && (
+        <Notice tone="warning" className={noticeBar}>
+          <span className="whitespace-pre-wrap">{fonts.problems.join("\n")}</span>{" "}
+          <NoticeButton onClick={() => setSeenFontProblems(fonts.problems)}>
+            Dismiss
+          </NoticeButton>
+        </Notice>
+      )}
       {restoredOverPath !== null && restoredOverPath === activeFilePath && (
         <Notice tone="warning" className={noticeBar}>
           {shareToken
@@ -1326,6 +1335,7 @@ export function EditorLayout({
                     onCursorActivity={sourceJump.onCursorActivity}
                     onShowInPreview={handleShowInPreview}
                     otherReferences={otherReferences}
+                    projectFonts={fonts.families}
                     onPasteFiles={!readOnly && !shareToken && !templateSlug ? handlePasteFiles : undefined}
                   />
                   )}

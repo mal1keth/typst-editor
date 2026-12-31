@@ -2,6 +2,7 @@
 import { act, createElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import type { FileEntry } from "@/lib/api";
 
 const renderer = vi.hoisted(() => ({ init: vi.fn() }));
 vi.mock("@myriaddreamin/typst.ts", () => ({ createTypstRenderer: () => renderer }));
@@ -15,7 +16,7 @@ let workers: ("script fails" | "compiler fails" | "files fail" | "document fails
 let made: { sent: string[]; terminated: boolean }[];
 let hook: ReturnType<typeof import("./useTypstCompiler").useTypstCompiler>;
 let root: Root;
-const files: never[] = [];
+let files: FileEntry[];
 const contentRef = { current: null };
 
 class FakeWorker {
@@ -66,6 +67,7 @@ beforeEach(() => {
   vi.stubGlobal("Worker", FakeWorker);
   for (const method of ["error", "warn"] as const) vi.spyOn(console, method).mockImplementation(() => {});
   made = [];
+  files = [];
   renderer.init.mockReset().mockResolvedValue(undefined);
   root = createRoot(document.createElement("div"));
 });
@@ -119,6 +121,19 @@ it("shows an error in the document and doesn't try again", async () => {
   await wait(120_000);
   expect(state()).toEqual({ retrying: false, error: "main.typ:1:1: oops", diagnostics: 1, pages: 0 });
   expect(made[0].sent.filter((type) => type === "compile")).toHaveLength(1);
+});
+
+it("compiles again when a font is added, not for another file", async () => {
+  workers = ["works"];
+  await open();
+  const compiles = () => made.at(-1)!.sent.filter((type) => type === "compile").length;
+  const before = compiles();
+  files = [{ path: "b.typ", isDirectory: false, sizeBytes: 1 }];
+  await open();
+  expect(compiles()).toBe(before);
+  files = [...files, { path: "f/My.OTF", isDirectory: false, sizeBytes: 1 }];
+  await open();
+  expect(compiles()).toBe(before + 1);
 });
 
 it("stops when the editor closes", async () => {
