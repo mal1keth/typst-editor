@@ -117,10 +117,10 @@
     }
   }
 //? tables
-  // A table wider than its column gets smaller, but not under seven tenths.
+  // A table wider than its column gets smaller, but not under 7pt.
   show table: it => layout(space => {
     let width = measure(it).width
-    if width <= space.width { it } else { text(size: 1em * calc.max(0.7, space.width / width), it) }
+    if width <= space.width { it } else { text(size: calc.min(text.size, calc.max(7pt, text.size * (space.width / width))), it) }
   })
 //? formulas
   // A formula wider than its column gets smaller.
