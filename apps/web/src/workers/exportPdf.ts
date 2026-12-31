@@ -23,6 +23,8 @@ interface RawPdf {
   };
 }
 
+const refused = (message: string): Made => ({ diagnostics: [{ path: "", range: "", severity: "error", message }] });
+
 /** PDF/UA and the "a" levels of PDF/A. */
 const NEEDS_TAGS = /^(ua-|a-\da)/;
 
@@ -30,17 +32,17 @@ export function exportPdf(c: TypstCompiler, mainFilePath: string, { pages = "", 
   const world = (c as unknown as { compiler: RawPdf }).compiler.snapshot("/", mainFilePath);
   const count = world.page_count();
   const chosen = count ? parsePages(pages, count) : [];
-  if (!chosen) throw new Error(pagesHelp(count));
+  if (!chosen) return refused(pagesHelp(count));
   const numbers = Uint32Array.from(chosen.length < count ? chosen : [], (page) => page + 1);
   const needsTags = !!standard && NEEDS_TAGS.test(standard);
   if (numbers.length && needsTags) {
-    throw new Error("This standard needs the whole document: Typst can't tag a part of one for screen readers. Leave Pages empty, or choose another standard.");
+    return refused("This standard needs the whole document: Typst can't tag a part of one for screen readers. Leave Pages empty, or choose another standard.");
   }
   const made = world.get_pdf(numbers, standard, true);
   // A fault of Typst 0.14 in some documents with floating figures and tables.
   if (!made.diagnostics?.some((d) => d.message.includes("internal error: parent group"))) return made;
   if (needsTags) {
-    throw new Error("Typst 0.14 can't tag this document for screen readers, which this standard needs. A table or figure that breaks over pages or columns is the usual cause.");
+    return refused("Typst 0.14 can't tag this document for screen readers, which this standard needs. A table or figure that breaks over pages or columns is the usual cause.");
   }
   return world.get_pdf(numbers, standard, false);
 }

@@ -41,6 +41,8 @@ function made(text: string, options?: PdfOptions) {
 }
 /** The PDF as text. */
 const pdf = (text: string, options?: PdfOptions) => new TextDecoder("latin1").decode(made(text, options).result);
+/** Why there is no PDF. */
+const refusal = (text: string, options: PdfOptions) => made(text, options).diagnostics?.[0]?.message;
 const pages = (text: string) => Number(/\/Count (\d+)/.exec(text)?.[1]);
 
 it("takes the pages asked for, all of them with tags", () => {
@@ -56,12 +58,12 @@ it("takes the pages asked for, all of them with tags", () => {
 
 it("says which pages there are when others are asked for", () => {
   for (const outside of ["4", "2-9", "0", "x"]) {
-    expect(() => made(THREE_PAGES, { pages: outside })).toThrow("Write pages between 1 and 3, for example 1-3.");
+    expect(refusal(THREE_PAGES, { pages: outside })).toBe("Write pages between 1 and 3, for example 1-3.");
   }
 });
 
 it("makes a PDF to each standard the dialog offers, with the project's own font", () => {
-  const offered = ["a-2u", ...standards.flatMap(({ options }) => Object.keys(options))];
+  const offered = standards.flatMap(({ options }) => Object.keys(options));
   expect(offered).toHaveLength(16);
   for (const standard of offered) {
     const { result } = made(THREE_PAGES, { standard });
@@ -85,12 +87,12 @@ it("says where and why a document breaks a standard", () => {
 
 it("needs the whole document for a standard with tags", () => {
   for (const standard of ["ua-1", "a-1a", "a-2a", "a-3a"]) {
-    expect(() => made(THREE_PAGES, { pages: "1", standard })).toThrow("needs the whole document");
+    expect(refusal(THREE_PAGES, { pages: "1", standard })).toContain("needs the whole document");
   }
   expect(pages(pdf(THREE_PAGES, { pages: "1", standard: "a-2u" }))).toBe(1);
 });
 
 it("leaves the tags out when Typst can't make them, unless the standard needs them", () => {
   for (const standard of [undefined, "a-2u"]) expect(pdf(UNTAGGABLE, { standard })).not.toContain("/StructTreeRoot");
-  for (const standard of ["ua-1", "a-2a"]) expect(() => made(UNTAGGABLE, { standard })).toThrow("can't tag this document");
+  for (const standard of ["ua-1", "a-2a"]) expect(refusal(UNTAGGABLE, { standard })).toContain("can't tag this document");
 });

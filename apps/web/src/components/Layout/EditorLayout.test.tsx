@@ -32,6 +32,7 @@ vi.mock("@/components/Layout/Toolbar", () => ({
     return <p id="status">{props.autoPullStatus}</p>;
   },
 }));
+vi.mock("./ExportDialog", () => ({ ExportDialog: (props: any) => ((child.export = props), null) }));
 vi.mock("@/components/History/HistoryView", () => ({ HistoryView: (props: any) => ((child.history = props), null) }));
 vi.mock("@/components/Share/ShareDialog", () => ({ ShareDialog: (props: any) => ((child.share = props), null) }));
 vi.mock("@/lib/textHash", () => ({ textHash: async (text: string) => `hash of ${text}` }));
@@ -48,7 +49,7 @@ vi.mock("@/hooks/useTypstCompiler", () => ({
     diagnostics: [],
     clearDiagnostics: () => {},
     pages: [],
-    doc: null,
+    doc: child.doc,
     triggerCompile: () => child.compile(),
     jumpFromClick: async () => null,
     locateCursor: async () => [],
@@ -115,7 +116,7 @@ beforeEach(() => {
   window.alert = vi.fn();
   useProjectStore.setState(useProjectStore.getInitialState(), true);
   Object.assign(collab, { owns: false, saved: true, released: 0 });
-  Object.assign(child, { fonts: { families: [], problems: [] }, notices: [], notePresyncSave: vi.fn(), insertText: vi.fn(), downloadText: vi.fn(), downloadBlob: vi.fn(), makePdf: vi.fn(), compile: vi.fn() });
+  Object.assign(child, { doc: null, export: undefined, fonts: { families: [], problems: [] }, notices: [], notePresyncSave: vi.fn(), insertText: vi.fn(), downloadText: vi.fn(), downloadBlob: vi.fn(), makePdf: vi.fn(), compile: vi.fn() });
   vi.spyOn(api.projects, "get").mockResolvedValue({
     id: "p",
     name: "Doc",
@@ -178,6 +179,18 @@ describe("EditorLayout: Download PDF", () => {
     expect(child.downloadBlob).toHaveBeenCalledWith(pdf, "doc.pdf");
     expect(notice("Offline: recent changes in other files may be missing")).toContain("border-warning");
   });
+});
+
+it("EditorLayout: the export dialog's choices reach the PDF", async () => {
+  child.doc = { pages: [{}] };
+  await open();
+  await act(async () => child.toolbar.onExport());
+  await vi.waitFor(() => act(async () => expect(child.export).toBeDefined()));
+  const pdf = new Blob(["%PDF-1.7"]);
+  child.makePdf.mockResolvedValue(pdf);
+  const options = { pages: "2", standard: "a-2u" };
+  await act(async () => expect(await child.export.makePdf(options)).toBe(pdf));
+  expect(child.makePdf.mock.lastCall[6]).toEqual(options);
 });
 
 describe("EditorLayout: saving", () => {

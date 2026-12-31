@@ -16,6 +16,7 @@ const formats = [
 
 /** What Typst can hold a PDF to, by the name it has for it. */
 export const standards: { group: string; options: Record<string, string> }[] = [
+  { group: "For archives (recommended)", options: { "a-2u": "PDF/A-2u: fixed look, searchable text" } },
   {
     group: "Other standards for archives",
     options: {
@@ -23,11 +24,11 @@ export const standards: { group: string; options: Record<string, string> }[] = [
       "a-2a": "PDF/A-2a: as 2u, and for screen readers",
       "a-1b": "PDF/A-1b: for software from before 2006",
       "a-1a": "PDF/A-1a: as 1b, and for screen readers",
-      "a-3b": "PDF/A-3b: as 2b, with files attached",
-      "a-3u": "PDF/A-3u: as 2u, with files attached",
-      "a-3a": "PDF/A-3a: as 2a, with files attached",
+      "a-3b": "PDF/A-3b: as 2b, may have files attached",
+      "a-3u": "PDF/A-3u: as 2u, may have files attached",
+      "a-3a": "PDF/A-3a: as 2a, may have files attached",
       "a-4": "PDF/A-4: the newest, a PDF 2.0",
-      "a-4f": "PDF/A-4f: as 4, with files attached",
+      "a-4f": "PDF/A-4f: as 4, may have files attached",
       "a-4e": "PDF/A-4e: as 4, for engineering",
     },
   },
@@ -49,6 +50,7 @@ export function ExportDialog({ doc, name, makePdf, onClose }: Props) {
   const [range, setRange] = useState("");
   const [standard, setStandard] = useState("");
   const standardId = useId();
+  const errorId = useId();
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const count = doc.pages.length;
@@ -95,6 +97,7 @@ export function ExportDialog({ doc, name, makePdf, onClose }: Props) {
         <Field
           label="Pages"
           size="sm"
+          aria-describedby={error ? errorId : undefined}
           value={range}
           placeholder={count > 1 ? `1-${count}` : "1"}
           hint={`Counted from the first page, whatever number is printed on it.${format !== "pdf" && count > 1 ? " Several pages come as a .zip." : ""}`}
@@ -116,7 +119,6 @@ export function ExportDialog({ doc, name, makePdf, onClose }: Props) {
               className="h-10 w-full rounded-control border border-control bg-surface px-2 text-base text-ink sm:text-sm"
             >
               <option value="">None (PDF 1.7)</option>
-              <option value="a-2u">PDF/A-2u: for archives (recommended)</option>
               {standards.map(({ group, options }) => (
                 <optgroup key={group} label={group}>
                   {Object.entries(options).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
@@ -126,7 +128,7 @@ export function ExportDialog({ doc, name, makePdf, onClose }: Props) {
           </div>
         )}
         {error && (
-          <p role="alert" className="max-h-60 overflow-y-auto text-[13px] break-words whitespace-pre-wrap text-danger">{error}</p>
+          <p id={errorId} role="alert" className="max-h-60 overflow-y-auto text-[13px] break-words whitespace-pre-wrap text-danger">{error}</p>
         )}
         <div className="flex justify-end gap-2">
           <Button variant="ghost" onClick={onClose}>Cancel</Button>

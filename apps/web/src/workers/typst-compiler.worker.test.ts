@@ -19,6 +19,10 @@ vi.mock("@myriaddreamin/typst.ts", async (original) => ({
     function made() {
         if ("/crashes.typ" in files) for (const font of usedFonts) font();
         if ("/crashes.typ" in files) throw new WebAssembly.RuntimeError("Unreachable code should not be executed");
+        if ("/badfont.typ" in files) {
+          for (const font of usedFonts) font();
+          return { diagnostics: [{ path: "", severity: "error", range: "", message: "failed to process font Two (bad table), hints: make sure the font is valid" }] };
+        }
         try {
           if ("/noto.typ" in files) usedFonts.at(-4)!();
         } catch {
@@ -263,12 +267,15 @@ it("gives the compiler the project's fonts as they are now, for the preview and 
   server = withFonts({ "b.OTF": "Three" });
   expect((await preview()).families).toEqual(["Three"]);
   expect(projectFonts).toEqual(["Three"]);
-  // Compiled with a font that makes the compiler crash.
+  // Compiled with a font that can't go into a PDF, then with one that makes the compiler crash.
   const fine = server;
-  server = async (...args) => {
+  const also = (path: string): typeof server => async (...args) => {
     const all = await (await fine(...args)).json();
-    return Response.json({ ...all, files: [...all.files, { path: "crashes.typ", content: "", binary: false }] });
+    return Response.json({ ...all, files: [...all.files, { path, content: "", binary: false }] });
   };
+  server = also("badfont.typ");
+  expect(await pdf()).toBe("failed to process font Two (bad table). A font of the project may be damaged: b.OTF");
+  server = also("crashes.typ");
   expect(await pdf()).toBe("A font of the project may be damaged: b.OTF");
   server = withFonts({ "c.ttf": "damaged" }, ["b.OTF", "big.png"]);
   expect(await preview()).toEqual({
