@@ -13,7 +13,7 @@ use tokio::sync::OwnedMutexGuard;
 use crate::auth::session::{forbid_guest, require_auth, require_project_access, Session};
 use crate::db::models::Permission;
 use crate::error::AppError;
-use super::github_sync_routes::{push_message, run_auto_pull, run_import, run_pull, run_pull_preview, run_push, valid_branch_name, PushRequest};
+use super::github_sync_routes::{push_message, run_auto_pull, run_import, run_pull, run_pull_preview, run_push, run_push_preview, valid_branch_name, PushRequest};
 use crate::github::{str_of, tree_entries, GithubClient, GithubError};
 use crate::http::json::{field, js_trim, opt_str, parse_body, truthy, JsonBody, RawBody};
 use crate::security::rate_limit::github_sync_limit;
@@ -28,6 +28,7 @@ pub fn router() -> Router<AppState> {
         .route("/api/github/projects/{project_id}/github/pull", post(pull))
         .route("/api/github/projects/{project_id}/github/pull/preview", get(pull_preview))
         .route("/api/github/projects/{project_id}/github/push", post(push))
+        .route("/api/github/projects/{project_id}/github/push/preview", get(push_preview))
         .route("/api/github/projects/{project_id}/github/status", get(status))
         .route("/api/github/projects/{project_id}/github/auto-pull", post(auto_pull))
         .route("/api/github/repos/{owner}/{repo}/check", get(check))
@@ -300,7 +301,7 @@ async fn status(
     }))
 }
 
-/// What a pull and its preview check first.
+/// What a pull and the two previews check first.
 async fn ready_to_pull(
     state: &AppState,
     headers: &HeaderMap,
@@ -381,6 +382,15 @@ async fn push(
     }
     let req = PushRequest { message, new_branch, open_pull_request };
     Ok(Json(run_push(state, s.user_id, project_id, link, req).await?))
+}
+
+async fn push_preview(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(project_id): Path<String>,
+) -> Result<Json<Value>, AppError> {
+    let (_, link, token) = ready_to_pull(&state, &headers, &project_id).await?;
+    Ok(Json(run_push_preview(state, project_id, link, token).await?))
 }
 
 async fn auto_pull(

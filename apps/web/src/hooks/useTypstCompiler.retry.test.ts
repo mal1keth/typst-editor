@@ -12,7 +12,7 @@ vi.mock("@/lib/render-doc", () => ({
 }));
 
 /** What each worker does with a compile, in the order they are made; the last one is used for all that follow. */
-let workers: ("script fails" | "compiler fails" | "files fail" | "document fails" | "crashes" | "works")[];
+let workers: ("script fails" | "compiler fails" | "files fail" | "document fails" | "font fails" | "crashes" | "works")[];
 let made: { sent: string[]; mounts: boolean[]; terminated: boolean }[];
 let hook: ReturnType<typeof import("./useTypstCompiler").useTypstCompiler>;
 let root: Root;
@@ -41,10 +41,11 @@ class FakeWorker {
       "compiler fails": { type: "error", error: "Importing a module script failed.", notLoaded: "compiler" },
       "files fail": { type: "error", error: "Could not load", notLoaded: "files" },
       "document fails": { type: "compiled", success: false, diagnostics: [{ path: "main.typ", severity: "error", range: "1:1", message: "oops" }] },
+      "font fails": { type: "error", error: "Could not load the font", notLoaded: "font" },
       crashes: { type: "error", error: "unreachable" },
       works: { type: "compiled", success: true, result: new Uint8Array(1), kind: "full", generation: 1 },
     }[this.plan];
-    if (this.plan === "files fail") this.plan = "works";
+    if (this.plan === "files fail" || this.plan === "font fails") this.plan = "works";
     setTimeout(() => this.terminated || this.onmessage?.({ data: { id, ...reply } }), answerAfter);
   }
   terminate() {
@@ -119,6 +120,22 @@ it("keeps the worker when only the project's files or the renderer didn't load",
   renderer.init.mockResolvedValue(undefined);
   await wait(4000);
   expect(state()).toEqual(DRAWN);
+  expect(made).toHaveLength(1);
+});
+
+it("tries again without the files when only a font didn't load, and takes back an error in an earlier text", async () => {
+  workers = ["document fails"];
+  await open();
+  expect(state().error).toContain("oops");
+  const [worker] = made as FakeWorker[];
+  worker.plan = "font fails";
+  files = [{ path: "a.ttf", isDirectory: false, sizeBytes: 1 }];
+  await act(async () => refresh());
+  await wait(300);
+  expect(state()).toMatchObject({ retrying: true, error: null });
+  await wait(4000);
+  expect(state()).toMatchObject({ retrying: false, error: null, pages: 1 });
+  expect(worker.mounts).toEqual([true, true, false]);
   expect(made).toHaveLength(1);
 });
 

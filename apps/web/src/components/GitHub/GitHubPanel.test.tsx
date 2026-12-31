@@ -10,6 +10,7 @@ const mocks = vi.hoisted(() => ({
   pullPreview: vi.fn(),
   pull: vi.fn(),
   push: vi.fn(),
+  pushPreview: vi.fn(),
   link: vi.fn(),
   unlink: vi.fn(),
 }));
@@ -23,6 +24,7 @@ vi.mock("@/lib/api", () => ({
       pullPreview: mocks.pullPreview,
       pull: mocks.pull,
       push: mocks.push,
+      pushPreview: mocks.pushPreview,
       link: mocks.link,
       unlink: mocks.unlink,
     },
@@ -66,7 +68,17 @@ async function setInput(el: HTMLInputElement, value: string) {
   });
 }
 
+const message = () => dialog()!.querySelector("input")!;
+const dialog = () => container.querySelector("dialog");
+
+/** Opens the push dialog and writes the message. */
+async function review(text: string) {
+  await click("Push…");
+  await setInput(message(), text);
+}
+
 beforeEach(() => {
+  window.HTMLDialogElement.prototype.showModal = vi.fn();
   container = document.createElement("div");
   document.body.appendChild(container);
   root = createRoot(container);
@@ -81,6 +93,7 @@ beforeEach(() => {
     inSync: false,
   });
   mocks.pull.mockResolvedValue({ ok: true, commitSha: "sha2", fileCount: 2 });
+  mocks.pushPreview.mockResolvedValue({ files: [{ path: "a.typ", diffType: "modify", unifiedDiff: "@@ -1 +1 @@\n-old\n+new\n", tooLarge: false }], skipped: [] });
 });
 
 afterEach(() => {
@@ -220,8 +233,9 @@ describe("GitHubPanel push", () => {
         pullRequestNumber: 3,
       });
     await mount();
-    await setInput(container.querySelector('input[placeholder="Commit message…"]')!, "msg");
+    await review("msg");
     await click("Push");
+    expect(dialog()).toBeNull();
     const branch = container.querySelector<HTMLInputElement>('input[aria-label="New branch name"]')!;
     expect(branch.value).toMatch(/^typst-editor\/\d{4}-\d{2}-\d{2}-\d{4}$/);
     await setInput(branch, "typst-editor/x");
@@ -235,36 +249,99 @@ describe("GitHubPanel push", () => {
 
   it("pushes on Enter, clears the message and leaves the form usable after a failure", async () => {
     await mount();
-    const input = container.querySelector<HTMLInputElement>('input[placeholder="Commit message…"]')!;
+    await click("Push…");
     expect(button("Push").disabled).toBe(true);
-    await setInput(input, " msg ");
+    const enter = () => act(async () => void dialog()!.querySelector("form")!.dispatchEvent(new window.Event("submit", { bubbles: true, cancelable: true })));
+    await enter();
+    expect(mocks.push).not.toHaveBeenCalled();
+    await setInput(message(), " msg ");
     mocks.push.mockRejectedValueOnce(new Error("GitHub is down"));
     await click("Push");
     expect(container.textContent).toContain("GitHub is down");
     let finish!: (result: object) => void;
     mocks.push.mockReturnValueOnce(new Promise((resolve) => (finish = resolve)));
-    await act(async () => void input.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Enter", bubbles: true })));
+    await enter();
+    await enter();
     expect(container.textContent).not.toContain("GitHub is down");
-    expect(button("Pushing…").disabled).toBe(true);
+    expect(button("Push…").getAttribute("aria-busy")).toBe("true");
+    expect(button("Cancel").disabled).toBe(true);
+    const escape = new window.Event("cancel", { cancelable: true });
+    await act(async () => void dialog()!.dispatchEvent(escape));
+    expect(escape.defaultPrevented).toBe(true);
     expect(button("Pull").disabled).toBe(true);
     await act(async () => finish({}));
     const pushed = mocks.push.mock.calls.map(([project, branch, message, options]) => [project, branch, message, options]);
     expect(pushed).toEqual([["p1", "main", "msg", undefined], ["p1", "main", "msg", undefined]]);
-    expect(onBeforePush).toHaveBeenCalledTimes(2);
+    // Once more before the comparison.
+    expect(onBeforePush).toHaveBeenCalledTimes(3);
     expect(mocks.status).toHaveBeenCalledTimes(3);
-    expect(container.querySelector<HTMLInputElement>('input[placeholder="Commit message…"]')!.value).toBe("");
+    expect(dialog()).toBeNull();
+    await click("Push…");
+    expect(message().value).toBe("");
+  });
+
+  it("shows what is new, changed and deleted, each with its difference", async () => {
+    const file = (path: string, diffType: string, unifiedDiff: string | null, tooLarge = false) => ({ path, diffType, unifiedDiff, tooLarge });
+    mocks.pushPreview.mockResolvedValueOnce({
+      files: [
+        file("a.typ", "modify", "@@ -1 +1 @@\n-old\n+new\n"),
+        file("b/pic.png", "create", null),
+        file("c.csv", "create", null, true),
+        file("d.typ", "delete", "@@ -1 +0,0 @@\n-gone\n"),
+        file("e.typ", "modify", "--- e.typ\n+++ e.typ\n"),
+      ],
+      skipped: ["video.mp4"],
+    });
+    await mount();
+    await click("Push…");
+    const text = () => dialog()!.textContent!;
+    const pick = (path: string) =>
+      act(async () => [...dialog()!.querySelectorAll("li button")].find((b) => b.textContent!.startsWith(path))!.dispatchEvent(new MouseEvent("click", { bubbles: true })));
+    expect([...dialog()!.querySelectorAll("li")].map((li) => li.textContent)).toEqual(["a.typchanged", "b/pic.pngnew", "c.csvnew", "d.typdeleted", "e.typchanged"]);
+    expect(text()).toContain("Push 5 files to main");
+    expect(text()).toContain("not pushed: video.mp4");
+    expect(text()).toContain("-old");
+    await pick("b/pic.png");
+    expect(text()).toContain("No diff available");
+    await pick("c.csv");
+    expect(text()).toContain("This change is too large to show");
+    await pick("d.typ");
+    expect(text()).toContain("-gone");
+    expect(text()).not.toContain("Only the line endings");
+    await pick("e.typ");
+    expect(text()).toContain("Only the line endings of this file change.");
+    await click("Cancel");
+    expect(dialog()).toBeNull();
+    expect(mocks.push).not.toHaveBeenCalled();
+  });
+
+  it("says when there is nothing to push, and why the changes can't be listed", async () => {
+    mocks.pushPreview.mockResolvedValueOnce({ files: [], skipped: [] });
+    await mount();
+    await click("Push…");
+    expect(container.textContent).toContain("Nothing to push");
+    mocks.pushPreview.mockResolvedValueOnce({ files: [], skipped: ["video.mp4"] });
+    await click("Push…");
+    expect(container.textContent).toContain("Too large for GitHub: video.mp4");
+    mocks.pushPreview.mockRejectedValueOnce(new Error("Could not list the changes: boom"));
+    await click("Push…");
+    expect(container.textContent).toContain("Could not list the changes: boom");
+    expect(container.textContent).not.toContain("Nothing to push");
+    expect(dialog()).toBeNull();
   });
 
   it("closes the new-branch form on Cancel, and when pulling first", async () => {
     mocks.push.mockRejectedValue(Object.assign(new Error(""), { status: 409 }));
     mocks.pullPreview.mockResolvedValue({ remoteSha: "s", localToken: "t", unpushed: [{ path: "a.typ", action: "replace" }] });
     await mount();
-    await setInput(container.querySelector('input[placeholder="Commit message…"]')!, "msg");
+    await review("msg");
     await click("Push");
+    expect(dialog()).toBeNull();
     expect(container.textContent).toContain("GitHub has new commits since your last pull.");
     expect(container.textContent).toContain("Open a pull request into main");
     await click("Cancel");
     expect(container.querySelector('input[aria-label="New branch name"]')).toBeNull();
+    await click("Push…");
     await click("Push");
     await click("Pull first");
     expect(container.querySelector('input[aria-label="New branch name"]')).toBeNull();
