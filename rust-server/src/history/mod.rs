@@ -606,6 +606,26 @@ pub async fn group_files(db: &Db, project_id: String, group_id: String, path: Op
     .await
 }
 
+/// The diffs of (path, old text, new text), cut off as the history's are. None for one that is too large, or came
+/// after the time or the room for all of them ran out.
+pub async fn text_diffs(files: Vec<Option<(String, String, String)>>) -> Result<Vec<Option<String>>, AppError> {
+    let slot = tokio::time::timeout(SLOT_WAIT, DIFF_SLOTS.acquire()).await.ok().and_then(Result::ok);
+    let busy = || AppError::json(StatusCode::SERVICE_UNAVAILABLE, "The server is busy. Try again shortly.");
+    let slot = slot.ok_or_else(busy)?;
+    crate::storage::blocking(move || {
+        let _slot = slot;
+        let (started, mut room) = (Instant::now(), 16 * MAX_DIFF_BYTES);
+        let diff = |file: Option<(String, String, String)>| {
+            let (path, old, new) = file.filter(|_| started.elapsed() < GROUP_DIFFS_MAX)?;
+            let diff = bounded(diff::create_patch(&path, &old, &new)).0?;
+            room = room.checked_sub(diff.len())?;
+            Some(diff)
+        };
+        Ok(files.into_iter().map(diff).collect())
+    })
+    .await
+}
+
 /// The text of the project's history with this hash (hex), if it is still kept.
 pub async fn kept_text(db: &Db, project_id: &str, hash: &str) -> Result<Option<String>, AppError> {
     let ids = (project_id.to_owned(), hash.to_owned());

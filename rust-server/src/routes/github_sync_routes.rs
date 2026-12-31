@@ -20,9 +20,10 @@ use crate::error::AppError;
 use crate::github::push_line_endings::{is_text_path, match_remote_line_endings, PushFile};
 use crate::github::staging::decode_blob_content;
 use crate::github::sync::{full_import, merge_pull, on_disk, plan_push, unpushed_before_pull, MergePull};
-use crate::github::{str_of, tree_blobs, GithubClient, GithubError};
-use crate::history::{record_edit, EditSource, FileChange, RecordEdit};
+use crate::github::{str_of, tree_blobs, tree_entries, GithubClient, GithubError};
+use crate::history::{record_edit, text_diffs, EditSource, FileChange, RecordEdit};
 use crate::http::json::{js_trim, opt_str};
+use crate::line_endings::{apply_eol, detect_eol};
 use crate::new_project::{check_project_limits, remove_new_project};
 use crate::state::AppState;
 
@@ -269,6 +270,112 @@ pub(super) async fn run_push(
         }
     })
     .await
+}
+
+/// How many files the preview of a push compares, and how large each side may be: the old text of each is a request
+/// to GitHub.
+const COMPARED_FILES: usize = 100;
+const COMPARED_BYTES: u64 = 256 * 1024;
+
+/// A file of a push's preview. A side is None when it isn't compared: too large, not text, or past the first files.
+struct PushedFile {
+    path: String,
+    kind: &'static str,
+    large: bool,
+    old: Option<String>,
+    new: Option<String>,
+}
+
+fn text_of(bytes: Vec<u8>) -> Option<String> {
+    String::from_utf8(bytes).ok().filter(|t| !t.contains('\0'))
+}
+
+/// D-522: what a push would send, against the commit it would be based on.
+pub(super) async fn run_push_preview(
+    state: AppState,
+    project_id: String,
+    link: Linked,
+    token: String,
+) -> Result<Value, AppError> {
+    spawned(async move {
+        state.collab.flush_project(&project_id).await;
+        let gh = client(&state, &token);
+        let failed = |e: AppError| {
+            AppError::json(StatusCode::INTERNAL_SERVER_ERROR, format!("Could not list the changes: {}", app_msg(&e)))
+        };
+        push_preview(&state, &gh, &project_id, &link).await.map_err(failed)
+    })
+    .await
+}
+
+async fn push_preview(state: &AppState, gh: &GithubClient, project_id: &str, link: &Linked) -> Result<Value, AppError> {
+    let r = Repo::parse(&link.full);
+    let (owner, repo) = (r.owner.as_str(), r.repo()?);
+    let base = match &link.last_sync {
+        Some(sha) => sha.clone(),
+        None => gh.branch_head(owner, repo, &link.branch).await?,
+    };
+    let tree = gh.get_tree(owner, repo, &base, "1").await?;
+    let sizes: HashMap<&str, u64> =
+        tree_entries(&tree).filter_map(|e| Some((str_of(e, "path")?, e.get("size")?.as_u64()?))).collect();
+    let is_large = |path: &str| sizes.get(path).is_some_and(|size| *size > COMPARED_BYTES);
+    let remote: HashMap<String, String> = tree_blobs(&tree).into_iter().collect();
+
+    let shas = remote.clone();
+    let (files, skipped) = on_disk(state, project_id, move |st, pid| {
+        let plan = plan_push(st, pid, &shas)?;
+        let mut files = Vec::new();
+        for f in plan.changed {
+            let large = f.size_bytes > COMPARED_BYTES;
+            let compare = !large && files.len() < COMPARED_FILES;
+            let new = if compare { st.read_bytes(pid, &f.path)?.and_then(text_of) } else { None };
+            let kind = if shas.contains_key(&f.path) { "modify" } else { "create" };
+            files.push(PushedFile { path: f.path, kind, large, old: None, new });
+        }
+        for path in plan.deleted {
+            let new = (files.len() < COMPARED_FILES).then(String::new);
+            files.push(PushedFile { path, kind: "delete", large: false, old: None, new });
+        }
+        Ok((files, plan.skipped))
+    })
+    .await?;
+
+    let (remote, is_large) = (&remote, &is_large);
+    let mut files: Vec<PushedFile> = futures_util::stream::iter(files)
+        .map(|mut f| async move {
+            f.large |= is_large(&f.path);
+            f.old = match remote.get(&f.path) {
+                None => Some(String::new()),
+                Some(sha) if f.new.is_some() && !f.large => {
+                    let blob = gh.get_blob(owner, repo, sha).await?;
+                    text_of(decode_blob_content(str_of(&blob, "content").unwrap_or(""))?)
+                }
+                Some(_) => None,
+            };
+            Ok::<_, AppError>(f)
+        })
+        .buffered(5)
+        .try_collect()
+        .await?;
+    // A push leaves out a file whose remote copy differs only in having CRLF (D-905).
+    files.retain(|f| match (&f.old, &f.new) {
+        (Some(old), Some(new)) if f.kind == "modify" && is_text_path(&f.path) && !new.contains('\r') => {
+            apply_eol(new, detect_eol(old)) != *old
+        }
+        _ => true,
+    });
+
+    let lf = |side: &Option<String>| side.as_ref().map(|text| text.replace("\r\n", "\n"));
+    let diffs = text_diffs(files.iter().map(|f| Some((f.path.clone(), lf(&f.old)?, lf(&f.new)?))).collect()).await?;
+    let files: Vec<Value> = files
+        .iter()
+        .zip(diffs)
+        .map(|(f, diff)| {
+            let too_large = f.large || diff.is_none() && f.old.is_some() && f.new.is_some();
+            json!({ "path": f.path, "diffType": f.kind, "unifiedDiff": diff, "tooLarge": too_large })
+        })
+        .collect();
+    Ok(json!({ "files": files, "skipped": skipped }))
 }
 
 /// The commit message of a push body, trimmed; empty is a 400.
@@ -886,6 +993,66 @@ mod tests {
         let body = push(&state, req(Some("feat/n"), false)).await.unwrap();
         assert_eq!(body["branch"], "feat/n");
         assert_eq!(fake.created_commits()[0]["parents"], json!([head]));
+    }
+
+    #[tokio::test]
+    async fn the_preview_lists_what_a_push_sends() {
+        let fake = crate::github::fake::FakeGithub::start().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let state = push_state(&fake, tmp.path()).await;
+        let big = vec![b'x'; COMPARED_BYTES as usize + 1];
+        let sync = fake.commit("main", &[
+            ("same.typ", b"same\n"), ("a.typ", b"one\ntwo\n"), ("crlf.typ", b"1\r\n2\r\n"), ("eol.typ", b"1\r\n2\r\n"),
+            ("gone/x.tex", b"gone\n"), ("pic.png", b"\0one"), ("big.csv", &big),
+        ]);
+        fake.commit("main", &[("a.typ", b"moved on\n")]);
+        for (path, bytes) in [
+            ("same.typ", &b"same\n"[..]), ("a.typ", b"one\n2\n"), ("crlf.typ", b"1\n3\n"), ("eol.typ", b"1\n2\n"),
+            ("pic.png", b"\0two"), ("big.csv", b"small\n"), ("n\u{fc}/new.typ", b"new\n"), ("huge.csv", &big), ("empty.typ", b""),
+        ] {
+            state.storage.write_file("p1", path, bytes).unwrap();
+        }
+        let link = || link("main", Some(&sync));
+        let preview = run_push_preview(state.clone(), "p1".into(), link(), "tok".into()).await.unwrap();
+        let files = preview["files"].as_array().unwrap();
+        let mut shown: Vec<(&str, &str, bool)> = files
+            .iter()
+            .map(|f| (f["path"].as_str().unwrap(), f["diffType"].as_str().unwrap(), f["tooLarge"].as_bool().unwrap()))
+            .collect();
+        shown.sort();
+        let expected = [
+            ("a.typ", "modify", false), ("big.csv", "modify", true), ("crlf.typ", "modify", false), ("empty.typ", "create", false),
+            ("gone/x.tex", "delete", false), ("huge.csv", "create", true), ("n\u{fc}/new.typ", "create", false), ("pic.png", "modify", false),
+        ];
+        assert_eq!(shown, expected);
+        let diff = |path: &str| files.iter().find(|f| f["path"] == path).unwrap()["unifiedDiff"].as_str();
+        assert!(diff("a.typ").unwrap().ends_with("@@ -1,2 +1,2 @@\n one\n-two\n+2\n"));
+        assert!(diff("crlf.typ").unwrap().ends_with(" 1\n-2\n+3\n"));
+        assert!(diff("gone/x.tex").unwrap().ends_with("-gone\n"));
+        assert!(diff("n\u{fc}/new.typ").unwrap().ends_with("+new\n"));
+        assert_eq!((diff("pic.png"), diff("big.csv"), diff("huge.csv")), (None, None, None));
+        assert!(!fake.log().iter().any(|l| !l.starts_with("GET")), "nothing was sent");
+
+        // The push sends exactly these.
+        let push = run_push(state.clone(), "u1".into(), "p1".into(), link(), req(Some("b"), false)).await.unwrap();
+        assert_eq!((push["changedFiles"].as_u64(), push["deletedFiles"].as_u64()), (Some(7), Some(1)));
+    }
+
+    #[tokio::test]
+    async fn the_preview_compares_only_the_first_files() {
+        let fake = crate::github::fake::FakeGithub::start().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let state = push_state(&fake, tmp.path()).await;
+        let paths: Vec<String> = (0..COMPARED_FILES + 20).map(|i| format!("f{i:03}.typ")).collect();
+        let sync = fake.commit("main", &paths.iter().map(|p| (p.as_str(), &b"old\n"[..])).collect::<Vec<_>>());
+        for p in &paths[..COMPARED_FILES - 10] {
+            state.storage.write_file("p1", p, b"new\n").unwrap();
+        }
+        let preview = run_push_preview(state.clone(), "p1".into(), link("main", Some(&sync)), "tok".into()).await.unwrap();
+        let files = preview["files"].as_array().unwrap();
+        assert_eq!(files.len(), paths.len());
+        assert_eq!(files.iter().filter(|f| f["unifiedDiff"].is_string()).count(), COMPARED_FILES);
+        assert_eq!(fake.log().iter().filter(|l| l.contains("/git/blobs/")).count(), COMPARED_FILES);
     }
 
     async fn preview_token(state: &AppState, last_sync: Option<String>) -> String {
