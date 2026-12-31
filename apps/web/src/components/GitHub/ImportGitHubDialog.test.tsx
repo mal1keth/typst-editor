@@ -7,7 +7,7 @@ import { ImportGitHubDialog } from "./ImportGitHubDialog";
 
 let root: Root;
 let host: HTMLElement;
-const onImported = vi.fn();
+const onStarted = vi.fn();
 const text = () => host.textContent!;
 const button = (label: string) => [...host.querySelectorAll("button")].find((b) => b.textContent!.includes(label))!;
 const click = (label: string) => act(async () => button(label).click());
@@ -26,15 +26,15 @@ beforeEach(async () => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   vi.spyOn(api.github, "repos").mockResolvedValue([repo("Thesis", true), repo("site", false)] as never);
   vi.spyOn(api.github, "checkRepo").mockResolvedValue({ hasTypFiles: true, typFiles: ["a.typ", "b.typ"], totalFiles: 5, defaultBranch: "trunk" });
-  vi.spyOn(api.github, "import").mockResolvedValue({ projectId: "p9" } as never);
+  vi.spyOn(api.github, "import").mockResolvedValue({ projectId: "p9", projectName: "My thesis" } as never);
   host = document.body.appendChild(document.createElement("div"));
   root = createRoot(host);
-  await act(async () => root.render(<ImportGitHubDialog onClose={() => {}} onImported={onImported} />));
+  await act(async () => root.render(<ImportGitHubDialog onClose={() => {}} onStarted={onStarted} />));
 });
 afterEach(async () => {
   await act(async () => root.unmount());
   host.remove();
-  onImported.mockReset();
+  onStarted.mockReset();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
@@ -61,7 +61,7 @@ describe("ImportGitHubDialog", () => {
     await fill("My thesis");
     await click("Import Repository");
     expect(vi.mocked(api.github.import).mock.calls).toEqual([["Org/Thesis", "trunk", "My thesis"]]);
-    expect(onImported).toHaveBeenCalledWith("p9");
+    expect(onStarted).toHaveBeenCalledWith({ id: "p9", name: "My thesis", repo: "Org/Thesis", error: null });
   });
 
   it("checks and imports another branch when one is chosen", async () => {

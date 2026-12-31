@@ -6,7 +6,7 @@ import { addCollaborator, createProject, createUser, openDb, projectDir, type Db
 import { startGithubMock, type GithubMock } from '../../src/github-mock.js';
 import { request } from '../../src/http.js';
 import { startServer, type TestServer } from '../../src/server.js';
-import { checkAuth, decodedRef, FakeGithub, type FakeRequest } from "./fake-github.js";
+import { checkAuth, decodedRef, FakeGithub, type FakeRequest, importsDone } from "./fake-github.js";
 import { filesUnder, sleep } from "../../src/util.js";
 import { waitForHistory, patch } from "../../src/history.js";
 
@@ -70,8 +70,11 @@ interface ImportBody {
   mainFile: string;
 }
 
-function doImport(cookie: string, json: unknown) {
-  return request(server, 'POST', '/api/github/import', { cookie, json });
+/** Starts an import and waits for its end. */
+async function doImport(cookie: string, json: unknown) {
+  const res = await request(server, 'POST', '/api/github/import', { cookie, json });
+  if (res.status === 202) expect(await importsDone(server, cookie)).toEqual([]);
+  return res;
 }
 
 function doPull(cookie: string, projectId: string) {
@@ -89,7 +92,7 @@ describe('import', () => {
     });
     const start = fake.log.length;
     const res = await doImport(oCookie, { repoFullName: 'octo/paper' });
-    expect(res.status).toBe(201);
+    expect(res.status).toBe(202);
     expect(res.json()).toEqual({
       ok: true,
       projectId: expect.any(String),
@@ -174,7 +177,7 @@ describe('import', () => {
       branch: 'dev',
       projectName: 'My Import',
     });
-    expect(res.status).toBe(201);
+    expect(res.status).toBe(202);
     expect(res.json()).toEqual({
       ok: true,
       projectId: expect.any(String),
@@ -206,7 +209,7 @@ describe('import', () => {
 
     const start = fake.log.length;
     const r1 = await doImport(oCookie, { repoFullName: 'octo/nomain' });
-    expect(r1.status).toBe(201);
+    expect(r1.status).toBe(202);
     expect(r1.json()).toEqual({
       ok: true,
       projectId: expect.any(String),
@@ -217,7 +220,7 @@ describe('import', () => {
     });
 
     const r2 = await doImport(oCookie, { repoFullName: 'octo/notyp' });
-    expect(r2.status).toBe(201);
+    expect(r2.status).toBe(202);
     expect(r2.json()).toEqual({
       ok: true,
       projectId: expect.any(String),
@@ -228,7 +231,7 @@ describe('import', () => {
     });
 
     const r3 = await doImport(oCookie, { repoFullName: 'octo/upper' });
-    expect(r3.status).toBe(201);
+    expect(r3.status).toBe(202);
     expect(r3.json()).toEqual({
       ok: true,
       projectId: expect.any(String),
@@ -264,6 +267,37 @@ describe('import', () => {
     expect(projectCount(O)).toBe(oBefore);
     expect(projectCount(N)).toBe(nBefore);
     checkAuth(fake.log.slice(start), OWNER_TOKEN);
+  });
+});
+
+describe('imports', () => {
+  it('shows a failed import with its error until it is dismissed or the next one starts', async () => {
+    fake.addRepo('octo/fails');
+    fake.commit('octo/fails', 'main', { 'main.typ': 'x\n' });
+    const before = projectCount(O);
+    const start = () => request(server, 'POST', '/api/github/import', { cookie: oCookie, json: { repoFullName: 'octo/fails', projectName: 'N' } });
+    const list = async (cookie = oCookie) => (await request(server, 'GET', '/api/github/imports', { cookie })).json<object[]>();
+    fake.failOn('GET', /\/git\/blobs\//, 500, 'boom');
+    try {
+      const id = (await start()).json<ImportBody>().projectId;
+      expect(await importsDone(server, oCookie)).toEqual([expect.stringContaining('boom')]);
+      expect(await list()).toEqual([{ id, name: 'N', repo: 'octo/fails', error: expect.any(String) }]);
+      expect(await list(wCookie)).toEqual([]);
+      expect(projectCount(O)).toBe(before);
+      const dismiss = (cookie: string) => request(server, 'DELETE', `/api/github/imports/${id}`, { cookie });
+      await dismiss(wCookie);
+      expect(await list()).toHaveLength(1);
+      expect((await dismiss(oCookie)).json()).toEqual({ ok: true });
+      expect(await list()).toEqual([]);
+      await start();
+      await importsDone(server, oCookie);
+    } finally {
+      fake.clearFailures();
+    }
+    expect((await start()).status).toBe(202);
+    expect(await importsDone(server, oCookie)).toEqual([]);
+    expect(projectCount(O)).toBe(before + 1);
+    expect((await request(server, 'GET', '/api/github/imports')).status).toBe(401);
   });
 });
 

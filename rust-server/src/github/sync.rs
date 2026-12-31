@@ -31,7 +31,7 @@ pub fn git_blob_sha(bytes: &[u8]) -> String {
 /// The files and the folder paths of a git tree response.
 ///
 /// A `"truncated": true` answer is refused (D-415.4): acting on a partial list would delete files.
-fn tree_items(tree: &Value) -> Result<(Vec<Blob>, Vec<String>), AppError> {
+pub fn tree_items(tree: &Value) -> Result<(Vec<Blob>, Vec<String>), AppError> {
     if tree.get("truncated").and_then(|t| t.as_bool()) == Some(true) {
         return Err(AppError::json(
             StatusCode::BAD_GATEWAY,
@@ -55,6 +55,15 @@ pub async fn on_disk<T: Send + 'static>(
     blocking(move || f(&storage, &project_id)).await
 }
 
+/// The `project_files` rows of a downloaded commit.
+pub fn file_rows(blobs: &[Blob], dirs: &[String], sizes: &HashMap<String, u64>) -> Vec<FileRow> {
+    blobs
+        .iter()
+        .map(|(path, _)| (path.clone(), false, Some(sizes.get(path).copied().unwrap_or(0) as i64)))
+        .chain(dirs.iter().map(|d| (d.clone(), true, Some(0))))
+        .collect()
+}
+
 pub async fn full_import(
     state: &AppState,
     gh: &GithubClient,
@@ -72,11 +81,7 @@ pub async fn full_import(
     let unsynced = "UPDATE projects SET github_last_sync_sha = NULL WHERE id = ?1";
     state.db.execute(unsynced, [project_id.to_string()]).await?;
     let file_count = blobs.len();
-    let rows: Vec<FileRow> = blobs
-        .iter()
-        .map(|(path, _)| (path.clone(), false, Some(sizes.get(path).copied().unwrap_or(0) as i64)))
-        .chain(dirs.iter().map(|d| (d.clone(), true, Some(0))))
-        .collect();
+    let rows = file_rows(&blobs, &dirs, &sizes);
 
     let changes = on_disk(state, project_id, move |st, pid| {
         let mut unchanged: HashSet<String> = HashSet::new();

@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use serde_json::{json, Value};
 use tokio::sync::OwnedMutexGuard;
@@ -13,7 +13,8 @@ use tokio::sync::OwnedMutexGuard;
 use crate::auth::session::{forbid_guest, require_auth, require_project_access, Session};
 use crate::db::models::Permission;
 use crate::error::AppError;
-use super::github_sync_routes::{push_message, run_auto_pull, run_import, run_pull, run_pull_preview, run_push, run_push_preview, valid_branch_name, PushRequest};
+use super::github_import;
+use super::github_sync_routes::{push_message, spawned, run_auto_pull, run_pull, run_pull_preview, run_push, run_push_preview, valid_branch_name, PushRequest};
 use crate::github::{str_of, tree_entries, GithubClient, GithubError};
 use crate::http::json::{field, js_trim, opt_str, parse_body, truthy, JsonBody, RawBody};
 use crate::security::rate_limit::github_sync_limit;
@@ -34,6 +35,8 @@ pub fn router() -> Router<AppState> {
         .route("/api/github/repos/{owner}/{repo}/check", get(check))
         .route("/api/github/repos/{owner}/{repo}/branches", get(list_branches))
         .route("/api/github/import", post(import))
+        .route("/api/github/imports", get(imports))
+        .route("/api/github/imports/{id}", delete(dismiss_import))
 }
 
 /// require_auth then forbid_guest, the router-level chain.
@@ -442,7 +445,24 @@ async fn import(
         return Err(AppError::json(StatusCode::BAD_REQUEST, "Repository full name is required"));
     }
     let token = connected_token(&state, &s.user_id).await?;
-    Ok((StatusCode::CREATED, Json(run_import(state, s.user_id, token, body).await?)))
+    // On a task of its own: a client that goes away must not leave a row that nothing works on.
+    let answer = spawned(github_import::start(state, s.user_id, token, body)).await?;
+    Ok((StatusCode::ACCEPTED, Json(answer)))
+}
+
+async fn imports(State(state): State<AppState>, headers: HeaderMap) -> Result<Json<Vec<Value>>, AppError> {
+    let s = authed(&state, &headers).await?;
+    Ok(Json(github_import::list(&state, s.user_id).await?))
+}
+
+async fn dismiss_import(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, AppError> {
+    let s = authed(&state, &headers).await?;
+    github_import::dismiss(&state, s.user_id, id).await?;
+    Ok(Json(json!({ "ok": true })))
 }
 
 #[cfg(test)]

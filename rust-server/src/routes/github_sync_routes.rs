@@ -1,4 +1,4 @@
-//! The GitHub flows that write project files (import, pull, auto-pull, push). Each runs in its own
+//! The GitHub flows that write a project's files (pull, auto-pull, push). Each runs in its own
 //! spawned task so a dropped HTTP handler never cancels a half-done sync (disk and DB stay in step).
 
 use std::collections::HashMap;
@@ -8,12 +8,11 @@ use std::sync::Arc;
 use axum::http::StatusCode;
 use base64::Engine;
 use futures_util::stream::{StreamExt, TryStreamExt};
-use rusqlite::params;
 use serde_json::{json, Value};
 use tokio::sync::OwnedMutexGuard;
 
 use super::github::{
-    app_msg, check_pull_quota, client, connected_token, lock_linked, no_repo_access, set_sync, text_or, tree_blob_bytes, Linked,
+    app_msg, check_pull_quota, client, connected_token, lock_linked, set_sync, Linked,
     PullRequest, Repo,
 };
 use crate::error::AppError;
@@ -24,11 +23,10 @@ use crate::github::{str_of, tree_blobs, tree_entries, GithubClient, GithubError}
 use crate::history::{record_edit, text_diffs, EditSource, FileChange, RecordEdit};
 use crate::http::json::{js_trim, opt_str};
 use crate::line_endings::{apply_eol, detect_eol};
-use crate::new_project::{check_project_limits, remove_new_project};
 use crate::state::AppState;
 
 /// Run `f` to completion on its own task; a JoinError (panic) is a 500.
-async fn spawned<T, F>(f: F) -> Result<T, AppError>
+pub(super) async fn spawned<T, F>(f: F) -> Result<T, AppError>
 where
     T: Send + 'static,
     F: Future<Output = Result<T, AppError>> + Send + 'static,
@@ -522,142 +520,13 @@ async fn push_inner(
     Ok(out)
 }
 
-/// POST /import after the auth, input and token checks. Returns the 201 body.
-pub(super) async fn run_import(state: AppState, user_id: String, token: String, body: Value) -> Result<Value, AppError> {
-    spawned(async move {
-        let full = opt_str(&body, "repoFullName")?.unwrap_or("").to_string();
-        let r = Repo::parse(&full);
-        let gh = client(&state, &token);
-        let repo_data = async { gh.get_repo(&r.owner, r.repo()?).await }.await.map_err(no_repo_access)?;
-        let repo = r.repo()?;
-        let default_branch = str_of(&repo_data, "default_branch").filter(|b| !b.is_empty()).unwrap_or("main");
-        let branch = text_or(&body, "branch", default_branch)?;
-        let sha = gh.branch_head(&r.owner, repo, &branch).await?;
-        let tree = gh.get_tree(&r.owner, repo, &sha, "true").await?;
-        let typ: Vec<String> = tree_blobs(&tree).into_iter().map(|(p, _)| p).filter(|p| p.ends_with(".typ")).collect();
-        let main_file =
-            if typ.is_empty() || typ.iter().any(|p| p == "main.typ") { "main.typ".to_string() } else { typ[0].clone() };
-        let reservation = crate::quota::reserve(&state.db, &state.storage, &user_id, tree_blob_bytes(&tree)).await??;
-        let project_id = nanoid::nanoid!();
-        let project_name = text_or(&body, "projectName", repo)?;
-        let (pid, name, uid, mf, f, b) =
-            (project_id.clone(), project_name.clone(), user_id, main_file.clone(), full, branch);
-        let max_projects = state.storage.quota().max_projects();
-        // Taken before the project is in the list, so deleting it waits for its files.
-        let _guard = state.project_locks.lock(&project_id).await;
-        state
-            .db
-            .call(move |c| {
-                // D-444.9: the project count runs in the transaction that inserts the row.
-                let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-                check_project_limits(&tx, &uid, false, max_projects)?;
-                tx.execute(
-                    "INSERT INTO projects (id, name, owner_id, main_file, github_repo_full_name, github_branch) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                    params![pid, name, uid, mf, f, b],
-                )?;
-                tx.commit()?;
-                Ok(())
-            })
-            .await?;
-        // No history for the initial import: it is the baseline.
-        let imported = full_import(&state, &gh, &r.owner, repo, &sha, &project_id).await;
-        if imported.is_err() {
-            remove_new_project(&state, project_id.clone()).await;
-        }
-        let (file_count, _) = imported?;
-        drop(reservation);
-        let sql = "UPDATE projects SET github_last_sync_sha = ?1 WHERE id = ?2";
-        state.db.execute(sql, (sha, project_id.clone())).await?;
-        Ok(json!({
-            "ok": true,
-            "projectId": project_id,
-            "projectName": project_name,
-            "fileCount": file_count,
-            "typFileCount": typ.len(),
-            "mainFile": main_file,
-        }))
-    })
-    .await
-}
-
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::config::Config;
-    use axum::{http::Uri, Router};
-    use base64::engine::general_purpose::STANDARD;
     use std::time::Duration;
 
-    async fn mock() -> String {
-        let app = Router::new().fallback(|uri: Uri| async move {
-            let p = uri.path().to_string();
-            if p.contains("/git/blobs/") {
-                if p.ends_with("/b1") {
-                    tokio::time::sleep(Duration::from_millis(500)).await;
-                }
-                let body = if p.ends_with("/a1") { "A" } else { "B" };
-                axum::Json(json!({"content": STANDARD.encode(body), "encoding": "base64"}))
-            } else if p.contains("/git/trees/") {
-                axum::Json(json!({"tree": [
-                    {"path":"a.typ","type":"blob","sha":"a1"},
-                    {"path":"b.typ","type":"blob","sha":"b1"},
-                ]}))
-            } else if p.contains("/git/ref/") {
-                axum::Json(json!({"object": {"sha": "c1"}}))
-            } else {
-                axum::Json(json!({"default_branch": "main"}))
-            }
-        });
-        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = l.local_addr().unwrap();
-        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
-        format!("http://{addr}")
-    }
-
-    #[tokio::test]
-    async fn import_survives_a_dropped_handler() {
-        let tmp = tempfile::tempdir().unwrap();
-        let api = mock().await;
-        let cfg = Config::from_lookup(|k| match k {
-            "DATA_DIR" => Some(tmp.path().to_string_lossy().into_owned()),
-            "GITHUB_API_URL" => Some(api.clone()),
-            _ => None,
-        })
-        .unwrap();
-        let state = AppState::new(cfg).unwrap();
-        state
-            .db
-            .call(|c| {
-                c.execute(
-                    "INSERT INTO users (id, auth_provider_id, display_name) VALUES ('u1', 'p', 'U')",
-                    [],
-                )?;
-                Ok(())
-            })
-            .await
-            .unwrap();
-        let body = json!({ "repoFullName": "o/r" });
-        // The "handler" is dropped by the timeout while the slow second file is still in flight.
-        let res = tokio::time::timeout(
-            Duration::from_millis(200),
-            run_import(state.clone(), "u1".into(), "tok".into(), body),
-        )
-        .await;
-        assert!(res.is_err(), "the call must still be running when it is dropped");
-        tokio::time::sleep(Duration::from_millis(1200)).await;
-        let (pid, sha): (String, Option<String>) = state
-            .db
-            .call(|c| {
-                Ok(c.query_row("SELECT id, github_last_sync_sha FROM projects", [], |r| Ok((r.get(0)?, r.get(1)?)))?)
-            })
-            .await
-            .unwrap();
-        assert_eq!(sha.as_deref(), Some("c1"));
-        assert_eq!(state.storage.read_text(&pid, "a.typ").unwrap().as_deref(), Some("A"));
-        assert_eq!(state.storage.read_text(&pid, "b.typ").unwrap().as_deref(), Some("B"));
-    }
-
-    async fn push_state(fake: &crate::github::fake::FakeGithub, tmp: &std::path::Path) -> AppState {
+    pub(crate) async fn push_state(fake: &crate::github::fake::FakeGithub, tmp: &std::path::Path) -> AppState {
         let cfg = Config::from_lookup(|k| match k {
             "DATA_DIR" => Some(tmp.to_string_lossy().into_owned()),
             "GITHUB_API_URL" => Some(fake.url.clone()),
@@ -681,36 +550,6 @@ mod tests {
             .await
             .unwrap();
         state
-    }
-
-    #[tokio::test]
-    async fn a_failed_import_leaves_no_project() {
-        let tmp = tempfile::tempdir().unwrap();
-        let fake = crate::github::fake::FakeGithub::start().await;
-        let state = push_state(&fake, tmp.path()).await;
-        fake.commit("main", &[("a.typ", b"A"), ("b.typ", b"B")]);
-        let import = || run_import(state.clone(), "u1".into(), "tok".into(), json!({ "repoFullName": "o/r" }));
-        let projects = || async {
-            state.db.call(|c| Ok(c.query_row("SELECT count(*) FROM projects", [], |r| r.get::<_, i64>(0))?)).await.unwrap()
-        };
-        let folders = || std::fs::read_dir(state.storage.projects_dir()).unwrap().count();
-        let sql = |sql: &'static str| state.db.execute(sql, []);
-
-        let sha_b = crate::github::sync::git_blob_sha(b"B");
-        fake.fail("GET", &format!("/git/blobs/{sha_b}"), 404, "Blob gone");
-        assert!(import().await.is_err(), "a download fails");
-        assert_eq!((projects().await, folders()), (1, 0), "only the row that was there before");
-        fake.clear_failures();
-
-        // The files are on disk when their rows fail.
-        sql("CREATE TRIGGER no_rows BEFORE INSERT ON project_files BEGIN SELECT RAISE(ABORT, 'no'); END").await.unwrap();
-        assert!(import().await.is_err(), "the file rows fail");
-        assert_eq!((projects().await, folders()), (1, 0));
-        sql("DROP TRIGGER no_rows").await.unwrap();
-
-        import().await.unwrap();
-        assert_eq!(folders(), 1);
-        assert_eq!(projects().await, 2);
     }
 
     /// The project is deleted while a pull, an auto-pull and a push wait for its lock.

@@ -2698,3 +2698,18 @@ Decision:
    old text, which is a request to GitHub per changed or deleted file, and most of these the push itself makes for the line endings (D-905). A file that
    isn't text, is larger or comes later is listed without a diff.
 Limits: a push sends the files as they are when "Push" is clicked, so what somebody else typed while the dialog was open goes with it.
+
+## D-523: Imports from GitHub run in the background
+Decision:
+1. `POST /api/github/import` checks what it did before (access, quota, project limit), then answers 202 with the project's id and fetches the files on
+   a task of its own. A running import is a row of `github_imports` (migration 6). `GET /api/github/imports` lists the account's; the documents page
+   shows them and asks every 1.5 s while one runs.
+2. The project does not exist until it is whole: its row, its file rows, its last sync and the removal of the import's row are one transaction,
+   after the files are in place. So no route needs to know about unfinished projects, and nobody can type in one. The storage reservation is held until then.
+3. A failed import removes its files and keeps its row with the error, until it is dismissed or the next import starts.
+4. At start, an import that was running counts as failed. Its folder is removed only when no project has its id. The clean-up never deletes a project.
+5. Running imports count towards the project limit, and an account runs at most three at a time.
+6. The page opens the document of the import that was started on it, when it is still open by then.
+Why not a mark on `projects`: every route and the live connection would have to refuse projects that have it.
+Limits: a running import can't be cancelled, and one that failed starts from the beginning. Each file is a request to GitHub, of the 5,000 an hour
+an account has.

@@ -54,6 +54,8 @@ const requests: [() => Promise<unknown>, string, unknown?][] = [
   [() => api.github.status("p"), "GET /github/projects/p/github/status"],
   [() => api.github.autoPull("p"), "POST /github/projects/p/github/auto-pull"],
   [() => api.github.checkRepo("o/r", "a/b"), "GET /github/repos/o/r/check?branch=a%2Fb"],
+  [() => api.github.imports(), "GET /github/imports"],
+  [() => api.github.dismissImport("i"), "DELETE /github/imports/i"],
   [() => api.github.import("o/r", "main", "N"), "POST /github/import", { repoFullName: "o/r", branch: "main", projectName: "N" }],
   [() => api.shares.create("p", "read"), "POST /projects/p/shares", { permission: "read" }],
   [() => api.shares.list("p"), "GET /projects/p/shares"],

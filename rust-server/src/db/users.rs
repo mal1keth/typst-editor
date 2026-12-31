@@ -11,7 +11,9 @@ pub fn is_guest(conn: &Connection, user_id: &str) -> rusqlite::Result<Option<boo
 
 /// How many projects count against the account's project limit: templates do not.
 pub fn count_projects(conn: &Connection, owner_id: &str) -> rusqlite::Result<u64> {
-    let sql = "SELECT COUNT(*) FROM projects WHERE owner_id = ?1 AND is_template = 0";
+    // An import that runs is a project soon.
+    let sql = "SELECT (SELECT COUNT(*) FROM projects WHERE owner_id = ?1 AND is_template = 0) \
+               + (SELECT COUNT(*) FROM github_imports WHERE user_id = ?1 AND error IS NULL)";
     let n: i64 = conn.query_row(sql, [owner_id], |r| r.get(0))?;
     Ok(n as u64)
 }

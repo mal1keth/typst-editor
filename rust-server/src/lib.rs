@@ -144,6 +144,10 @@ async fn run_with(config: Config, mut signals: Signals) -> Result<(), Box<dyn st
         return Ok(());
     }
 
+    if let Err(e) = routes::github_import::end_interrupted(&state).await {
+        tracing::error!("Ending the imports of the last run failed: {e}");
+    }
+
     // Thumbnails start in the background: this must never delay or break start-up.
     let thumbnails = state.thumbnails.clone();
     tokio::spawn(async move { thumbnails.start().await });
