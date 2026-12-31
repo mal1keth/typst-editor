@@ -45,6 +45,7 @@ describe("edit history recording", () => {
         groupId: g,
         userId: U,
         displayName: "Hist User",
+        others: [],
         avatarUrl: "https://example.test/u.png",
         source: "edit",
         summary: null,
