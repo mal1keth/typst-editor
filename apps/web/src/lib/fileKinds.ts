@@ -1,10 +1,13 @@
 /** Extensions the server treats as binary (kept in step with its BINARY_EXTS). */
 export const BINARY_EXTS: readonly string[] = [
-  ".png", ".jpg", ".jpeg", ".gif", ".webp", ".pdf", ".svg", ".ttf", ".otf", ".woff", ".woff2", ".wasm", ".cbor",
+  ".png", ".jpg", ".jpeg", ".gif", ".webp", ".pdf", ".svg", ".ttf", ".otf", ".ttc", ".woff", ".woff2", ".wasm", ".cbor",
 ];
 
 /** Images a browser shows. */
 const IMAGE_EXTS: readonly string[] = [".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg"];
+
+/** Fonts; Typst doesn't read the last two, and the compiler worker says so. */
+const FONT_EXTS: readonly string[] = [".ttf", ".otf", ".ttc", ".woff", ".woff2"];
 
 /** The lower-cased extension of the last path segment, with its dot ("" if none). */
 function extOf(path: string): string {
@@ -23,6 +26,10 @@ export function isImagePath(path: string): boolean {
 
 export function isPdfPath(path: string): boolean {
   return extOf(path) === ".pdf";
+}
+
+export function isFontPath(path: string): boolean {
+  return FONT_EXTS.includes(extOf(path));
 }
 
 /** Files Typst's image() reads. */

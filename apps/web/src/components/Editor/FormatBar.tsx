@@ -45,7 +45,7 @@ const COLOURS: Record<TypstColour, { name: string; swatch: string }> = {
   gray: { name: "Gray", swatch: "#aaaaaa" },
 };
 
-/** The text fonts the compiler loads (workers/textFonts.ts); nothing else renders. */
+/** The text fonts every project has (workers/textFonts.ts). */
 const FONTS = ["Libertinus Serif", "New Computer Modern", "Noto Sans", "DejaVu Sans Mono"];
 
 /** A menu of thousands of buttons would be slow, and no one reads that far. */
@@ -228,11 +228,13 @@ interface Props {
   getView: () => EditorView | null;
   /** What `@` can name in the project's other files. */
   otherReferences?: () => Promise<string[]>;
+  /** Families of the project's own fonts. */
+  projectFonts?: string[];
   /** Scrolls the preview to this offset of the open file. */
   onShowInPreview?: (offset: number, getText: () => string) => void;
 }
 
-export function FormatBar({ getView, otherReferences, onShowInPreview }: Props) {
+export function FormatBar({ getView, otherReferences, projectFonts = [], onShowInPreview }: Props) {
   const barRef = useRef<HTMLDivElement>(null);
   const [active, setActive] = useState(0);
   const [menu, setMenu] = useState<MenuState | null>(null);
@@ -421,7 +423,7 @@ export function FormatBar({ getView, otherReferences, onShowInPreview }: Props) 
         <p aria-hidden="true" className="px-2.5 pt-1 text-[13px] leading-5 text-subtle">
           Font
         </p>
-        {FONTS.map((font) => (
+        {[...new Set([...FONTS, ...projectFonts])].map((font) => (
           <span key={font} className="contents">
             {menuItem(<span><span className="sr-only">Font </span>{font}</span>, (s) => setFont(s, font))}
           </span>

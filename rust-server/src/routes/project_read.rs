@@ -10,6 +10,7 @@ use serde_json::{json, Value};
 
 use crate::db::models::ProjectRow;
 use crate::error::AppError;
+use crate::security::body_limit::MAX_REQUEST_BODY_BYTES;
 use crate::security::paths::decode_path_tail;
 use crate::state::AppState;
 use crate::storage::{blocking, Storage};
@@ -17,9 +18,13 @@ use crate::storage::{blocking, Storage};
 /// Largest binary file the compiler is given.
 const VFS_MAX_BINARY_BYTES: u64 = 5 * 1024 * 1024;
 
+/// Largest font it is given: as large as an upload can be, since fonts for Chinese or Japanese often are over 5 MB.
+const VFS_MAX_FONT_BYTES: u64 = MAX_REQUEST_BODY_BYTES as u64;
+const FONT_EXTS: [&str; 5] = [".ttf", ".otf", ".ttc", ".woff", ".woff2"];
+
 /// Extensions of the images, fonts, plugins and CBOR data Typst reads. The file routes serve them as raw bytes.
-const BINARY_EXTS: [&str; 13] =
-    [".png", ".jpg", ".jpeg", ".gif", ".webp", ".pdf", ".svg", ".ttf", ".otf", ".woff", ".woff2", ".wasm", ".cbor"];
+const BINARY_EXTS: [&str; 14] =
+    [".png", ".jpg", ".jpeg", ".gif", ".webp", ".pdf", ".svg", ".ttf", ".otf", ".ttc", ".woff", ".woff2", ".wasm", ".cbor"];
 
 pub(crate) fn file_not_found() -> AppError {
     AppError::json(StatusCode::NOT_FOUND, "File not found")
@@ -81,7 +86,7 @@ pub async fn all_files_body(state: &AppState, project_id: &str, RawQuery(query):
                 if let Some(content) = st.read_text(&id, &file.path)? {
                     files.push(json!({ "path": file.path, "content": content, "binary": false }));
                 }
-            } else if file.size_bytes > VFS_MAX_BINARY_BYTES {
+            } else if file.size_bytes > if has_ext(&file.path, &FONT_EXTS) { VFS_MAX_FONT_BYTES } else { VFS_MAX_BINARY_BYTES } {
                 too_large.push(file.path);
             } else if let Some(version) = st.file_version(&id, &file.path)? {
                 let mut entry = json!({ "path": file.path, "version": version, "binary": true });
@@ -92,7 +97,7 @@ pub async fn all_files_body(state: &AppState, project_id: &str, RawQuery(query):
                 files.push(entry);
             }
         }
-        Ok(json!({ "files": files, "tooLarge": too_large, "maxBinaryBytes": VFS_MAX_BINARY_BYTES }))
+        Ok(json!({ "files": files, "tooLarge": too_large, "maxBinaryBytes": VFS_MAX_BINARY_BYTES, "maxFontBytes": VFS_MAX_FONT_BYTES }))
     })
     .await
 }

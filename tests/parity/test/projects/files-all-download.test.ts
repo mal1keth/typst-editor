@@ -36,12 +36,15 @@ beforeAll(async () => {
       "img/logo.png": PNG10,
       "IMG2.PNG": PNG10,
       "pic.svg": "<svg/>",
+      "font.TTC": Buffer.from([0x74, 0xff]),
       "font.woff2": Buffer.from([0, 1, 2, 3]),
       "doc.pdf": Buffer.from([0x25, 0x50, 0x44, 0x46]),
       "photo.webp": Buffer.from([0x52, 0xff]),
       "blob.dat": Buffer.from([0x66, 0xff, 0x67]),
       "big.png": Buffer.alloc(5 * MIB + 1, 1),
       "edge.png": Buffer.alloc(5 * MIB, 2),
+      "edge.otf": Buffer.alloc(10 * MIB, 2),
+      "large.TTC": Buffer.alloc(10 * MIB + 1, 1),
     },
     { name: "VFS" },
   );
@@ -55,18 +58,20 @@ describe("files-all", () => {
     });
     expect(res.status).toBe(200);
     const { files, ...rest } = res.json<{ files: Entry[] }>();
-    expect(rest).toEqual({ tooLarge: ["big.png"], maxBinaryBytes: 5 * MIB });
+    expect(rest).toEqual({ tooLarge: ["big.png", "large.TTC"], maxBinaryBytes: 5 * MIB, maxFontBytes: 10 * MIB });
     const edge = files.find((f) => f.path === "edge.png");
     if (!edge) throw new Error("edge.png missing");
     expect(edge.content === Buffer.alloc(5 * MIB, 2).toString("base64")).toBe(true);
     expect(edge.binary).toBe(true);
-    edge.content = "EDGE";
+    for (const f of files) if (f.content.length > MIB) f.content = "EDGE";
     const version = expect.any(String);
     expect([...files].sort(byPath)).toEqual([
       { path: "IMG2.PNG", content: PNG10.toString("base64"), binary: true, version },
       { path: "blob.dat", content: "f�g", binary: false },
       { path: "doc.pdf", content: "JVBERg==", binary: true, version },
+      { path: "edge.otf", content: "EDGE", binary: true, version },
       { path: "edge.png", content: "EDGE", binary: true, version },
+      { path: "font.TTC", content: "dP8=", binary: true, version },
       { path: "font.woff2", content: "AAECAw==", binary: true, version },
       { path: "img/logo.png", content: PNG10.toString("base64"), binary: true, version },
       { path: "main.typ", content: "= Hi\n", binary: false },
@@ -102,7 +107,7 @@ describe("files-all", () => {
       cookie: await authCookie(owner),
     });
     expect(res.status).toBe(200);
-    expect(res.json()).toEqual({ files: [], tooLarge: [], maxBinaryBytes: 5 * MIB });
+    expect(res.json()).toEqual({ files: [], tooLarge: [], maxBinaryBytes: 5 * MIB, maxFontBytes: 10 * MIB });
   });
 });
 

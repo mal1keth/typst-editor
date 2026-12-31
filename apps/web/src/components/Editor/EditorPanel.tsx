@@ -51,6 +51,8 @@ interface EditorPanelProps {
   onShowInPreview?: (offset: number, getText: () => string) => void;
   /** What `@` can name in the project's other files. */
   otherReferences?: () => Promise<string[]>;
+  /** Families of the project's own fonts. */
+  projectFonts?: string[];
   /** Image files were pasted or dropped at this offset; the handler takes them over. */
   onPasteFiles?: (files: File[], pos: number) => void;
 }
@@ -92,7 +94,7 @@ function lockExtensions(locked: boolean, notify: () => void, notifySync: () => v
     : [];
 }
 
-export const EditorPanel = memo(function EditorPanel({ initialContent, onChange, onSyncLost, onUnmergedEdits, readOnly = false, locked = false, onLockedInput, collab, collabExpected = false, handleRef, jumpTo, onJumpApplied, onCursorActivity, onShowInPreview, otherReferences, onPasteFiles }: EditorPanelProps) {
+export const EditorPanel = memo(function EditorPanel({ initialContent, onChange, onSyncLost, onUnmergedEdits, readOnly = false, locked = false, onLockedInput, collab, collabExpected = false, handleRef, jumpTo, onJumpApplied, onCursorActivity, onShowInPreview, otherReferences, projectFonts, onPasteFiles }: EditorPanelProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const viewRef = useRef<EditorView | null>(null);
   const bindingRef = useRef<EditorBinding | null>(null);
@@ -273,7 +275,7 @@ export const EditorPanel = memo(function EditorPanel({ initialContent, onChange,
 
   return (
     <div className="flex h-full w-full flex-col gap-2">
-      {!readOnly && <FormatBar getView={() => viewRef.current} otherReferences={otherReferences} onShowInPreview={onShowInPreview} />}
+      {!readOnly && <FormatBar getView={() => viewRef.current} otherReferences={otherReferences} projectFonts={projectFonts} onShowInPreview={onShowInPreview} />}
       <div
         ref={containerRef}
         className="min-h-0 flex-1 overflow-hidden rounded-card border border-hairline bg-surface"

@@ -902,7 +902,7 @@ function rulePlaces(state: EditorState, ctx: Ctx, pos: number): number[] {
 /** Sets a selection in a font; without one, the text from the cursor's paragraph on, with a `#set` rule. */
 export function setFont(state: EditorState, font: string): FormatResult {
   const ctx = context(state.doc);
-  const value = `"${font}"`;
+  const value = `"${font.replace(/["\\]/g, "\\$&")}"`;
   if (state.selection.ranges.some((r) => !r.empty)) {
     return setTextArg(state, ctx, textArgNodes(ctx.root, ctx.text, "font", (v) => v.kind === "Str"), "font", value);
   }
