@@ -237,10 +237,10 @@ export function ProjectList({ onOpenProject }: Props) {
 
   const canImport = !isGuest && !!user?.hasGithub;
   useEffect(() => {
-    if (canImport) api.github.imports().then(setGithubImports, () => {});
+    if (canImport) api.github.imports().then((now) => setGithubImports((all) => (all.length ? all : now)), () => {});
   }, [canImport]);
 
-  // While an import runs, ask again. One that is gone from the list is a document now.
+  // While an import runs, ask again. One that is gone from the list is done.
   useEffect(() => {
     const running = githubImports.filter((i) => !i.error);
     if (running.length === 0) return;
@@ -249,9 +249,12 @@ export function ProjectList({ onOpenProject }: Props) {
       const now = await api.github.imports().catch(() => githubImports);
       if (!active) return;
       const done = running.filter((i) => !now.some((n) => n.id === i.id));
-      if (done.length > 0) void loadProjects();
+      if (done.length > 0) await loadProjects();
+      if (!active) return;
       setGithubImports([...now]);
-      if (done.some((i) => i.id === opensWhenDone.current)) onOpenProject(opensWhenDone.current!);
+      const id = done.find((i) => i.id === opensWhenDone.current)?.id;
+      // It isn't there when the import failed and was dismissed in another tab.
+      if (id && useProjectStore.getState().ownedProjects.some((p) => p.id === id)) onOpenProject(id);
     }, IMPORT_POLL_MS);
     return () => {
       active = false;
@@ -598,8 +601,8 @@ export function ProjectList({ onOpenProject }: Props) {
           onStarted={(started) => {
             setShowImport(false);
             opensWhenDone.current = started.id;
-            // The server forgets failed imports when a new one starts.
-            setGithubImports((all) => [started, ...all.filter((i) => !i.error)]);
+            // It takes the place of a failed import of the same repository, on the server as well.
+            setGithubImports((all) => [started, ...all.filter((i) => !i.error || i.repo !== started.repo)]);
           }}
         />
       )}

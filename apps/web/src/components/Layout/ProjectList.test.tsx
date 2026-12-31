@@ -150,6 +150,15 @@ it("opens the document of the import started here when it is done", async () => 
       await act(async () => [...host.querySelectorAll("button")].find((b) => b.textContent === label)!.click());
     expect(host.textContent).toContain("Importing from o/thesis…");
     expect(onOpenProject).not.toHaveBeenCalled();
+    // Failed, and dismissed in another tab: there is nothing to open.
+    imports.mockResolvedValueOnce([]);
+    await poll();
+    expect(host.textContent).not.toContain("Importing");
+    expect(onOpenProject).not.toHaveBeenCalled();
+
+    for (const label of ["Import from GitHub", "o/thesis", "Import Repository"])
+      await act(async () => [...host.querySelectorAll("button")].find((b) => b.textContent === label)!.click());
+    vi.mocked(api.projects.list).mockResolvedValue({ owned: [{ id: "i1", name: "Thesis", updatedAt: "2026-01-01 00:00:00" }], collaborated: [] } as never);
     imports.mockResolvedValueOnce([]);
     await poll();
     expect(onOpenProject).toHaveBeenCalledWith("i1");

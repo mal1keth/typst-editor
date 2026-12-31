@@ -2711,7 +2711,7 @@ Decision:
    shows them and asks every 1.5 s while one runs.
 2. The project does not exist until it is whole: its row, its file rows, its last sync and the removal of the import's row are one transaction,
    after the files are in place. So no route needs to know about unfinished projects, and nobody can type in one. The storage reservation is held until then.
-3. A failed import removes its files and keeps its row with the error, until it is dismissed or the next import starts.
+3. A failed import removes its files and keeps its row with the error, until it is dismissed or the same repository is imported again.
 4. At start, an import that was running counts as failed. Its folder is removed only when no project has its id. The clean-up never deletes a project.
 5. Running imports count towards the project limit, and an account runs at most three at a time.
 6. The page opens the document of the import that was started on it, when it is still open by then.

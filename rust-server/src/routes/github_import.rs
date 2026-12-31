@@ -77,7 +77,8 @@ pub(super) async fn start(state: AppState, user_id: String, token: String, body:
                 let msg = "Too many imports at a time. Try again when one of them is done.";
                 return Err(AppError::json(StatusCode::TOO_MANY_REQUESTS, msg));
             }
-            tx.execute("DELETE FROM github_imports WHERE user_id = ?1 AND error IS NOT NULL", [&user])?;
+            let failed = "DELETE FROM github_imports WHERE user_id = ?1 AND repo = ?2 AND error IS NOT NULL";
+            tx.execute(failed, [&user, &repo])?;
             tx.execute("INSERT INTO github_imports (id, user_id, name, repo) VALUES (?1, ?2, ?3, ?4)", [id, user, name, repo])?;
             tx.commit()?;
             Ok(())
@@ -118,7 +119,9 @@ async fn fetch(
         .db
         .call(move |c| {
             let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            tx.execute("DELETE FROM github_imports WHERE id = ?1", [&import.id])?;
+            if tx.execute("DELETE FROM github_imports WHERE id = ?1 AND error IS NULL", [&import.id])? == 0 {
+                return Err(AppError::internal("The import was stopped."));
+            }
             check_project_limits(&tx, &import.user_id, false, max_projects)?;
             tx.execute(
                 "INSERT INTO projects (id, name, owner_id, main_file, github_repo_full_name, github_branch, github_last_sync_sha) \
@@ -135,8 +138,11 @@ async fn fetch(
 
 /// Takes back the files of an import that has no project, and leaves its row with the error.
 async fn fail(state: &AppState, id: String, error: String) {
-    let (storage, ids) = (state.storage.clone(), [id.clone()]);
-    let _ = tokio::task::spawn_blocking(move || storage.remove_project_dirs(&ids)).await;
+    let project = state.db.query_opt("SELECT 1 FROM projects WHERE id = ?1", [id.clone()], |r| r.get::<_, i64>(0)).await;
+    if matches!(project, Ok(None)) {
+        let (storage, ids) = (state.storage.clone(), [id.clone()]);
+        let _ = tokio::task::spawn_blocking(move || storage.remove_project_dirs(&ids)).await;
+    }
     let sql = "UPDATE github_imports SET error = ?1 WHERE id = ?2";
     if let Err(e) = state.db.execute(sql, [error, id.clone()]).await {
         tracing::error!("Could not record that import {id} failed: {e}");
@@ -145,7 +151,7 @@ async fn fail(state: &AppState, id: String, error: String) {
 
 /// At start: an import that still runs in the database was cut off with the server.
 pub async fn end_interrupted(state: &AppState) -> Result<(), AppError> {
-    let sql = "SELECT id FROM github_imports WHERE error IS NULL AND id NOT IN (SELECT id FROM projects)";
+    let sql = "SELECT id FROM github_imports WHERE error IS NULL";
     let ids = state
         .db
         .call(move |c| Ok(c.prepare(sql)?.query_map([], |r| r.get(0))?.collect::<Result<Vec<String>, _>>()?))
@@ -269,7 +275,8 @@ mod tests {
         assert!(!state.storage.project_dir("cut").unwrap().exists());
         assert!(state.storage.project_dir("p1").unwrap().exists(), "p1 is a project");
         let errors: Vec<Value> = imports(&state).await.into_iter().map(|i| i["error"].clone()).collect();
-        assert_eq!(errors, [json!("no access"), Value::Null, json!("The server was restarted before it was done. Import it again.")]);
+        let cut = json!("The server was restarted before it was done. Import it again.");
+        assert_eq!(errors, [json!("no access"), cut.clone(), cut]);
         assert_eq!(projects(&state).await, 1);
     }
 
@@ -278,7 +285,7 @@ mod tests {
         let (tmp, fake) = (tempfile::tempdir().unwrap(), FakeGithub::start().await);
         let state = push_state(&fake, tmp.path()).await;
         fake.commit("main", &[("a.typ", b"A")]);
-        fake.delay("GET", "/git/blobs/", 300);
+        fake.delay("GET", "/git/blobs/", 1500);
         for _ in 0..MAX_RUNNING {
             import(&state).await.unwrap();
         }
