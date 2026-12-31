@@ -1804,7 +1804,7 @@ Decision (amends D-410, D-411, D-412):
    the head).
 4. A recursive tree that GitHub reports `truncated: true` is refused by the pull, the auto-pull and the preview
    ("GitHub returned a partial file list for this repository; pulling it is not supported yet"); nothing is written.
-   Proper support for such repositories stays deferred (D-414).
+   D-524 has the message and the reason.
 5. full_import's "unchanged" check treats any error reading a local path (for example a local file where the remote
    has a folder) as changed, never as a failed pull.
 6. Web: the panel saves pending editor text (`onBeforePush`) before asking for the preview; the editor is reset after
@@ -2738,6 +2738,17 @@ Decision:
    isn't text, is larger, comes later or couldn't be read from GitHub is listed without a diff, so that this never stands in the way of a push.
 Limits: a push sends the files as they are when "Push" is clicked, so what somebody else typed, uploaded or deleted while the dialog was open goes
 with it. The base can move as well when a project that was never pulled is pushed to a new branch: it is the head at that moment.
+
+## D-524: A file list that GitHub cuts short is refused everywhere
+GitHub answers a recursive tree with at most 100,000 entries or 7 MB and marks a longer one `truncated: true`.
+Decision: the client's `get_tree` is the one place that reads a file list, and there a cut list is an error: "GitHub lists only part of this
+repository, because it has too many files. It can't be imported or synced." So the check in the import dialog, the import, the pull, the
+auto-pull (either of its two lists), both previews and the push all stop before they write anything. Before, the check showed too small numbers and
+the push worked with the part it got: it left out a deletion, and lost the line endings of a file it didn't find. Amends D-415.4 (its message).
+Why the rest isn't read folder by folder: a list is cut only at tens of thousands of files, and an import asks GitHub for each file, of 5,000
+requests an hour. Such an import could never end. A push or an auto-pull of a project that was linked while the repository was smaller would need
+fewer requests, but is refused as well: one rule. A repository of more than about 5,000 files fails on the hourly limit for the same reason. Downloading
+the repository as one archive would solve both, if anybody needs it.
 
 ## D-512: A document's Yjs state is kept over restarts
 Decision:
