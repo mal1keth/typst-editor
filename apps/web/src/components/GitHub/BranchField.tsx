@@ -24,7 +24,7 @@ export function BranchField({ repoFullName, branch, onPick, disabled }: Props) {
           {choosing ? "Keep this branch" : "Change branch"}
         </Button>
       </div>
-      {choosing && (
+      {choosing && !disabled && (
         <div className="flex max-h-72 flex-col">
           <PagedList
             what="branches"

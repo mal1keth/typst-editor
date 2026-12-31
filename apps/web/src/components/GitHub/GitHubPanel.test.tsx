@@ -192,6 +192,16 @@ describe("GitHubPanel pull", () => {
     expect(container.textContent).toContain("switched meanwhile");
     expect(container.textContent).toContain("Branch: other");
   });
+
+  it("offers no other branch while a pull runs", async () => {
+    mocks.branches.mockResolvedValue(["main", "feat/x"]);
+    mocks.pullPreview.mockReturnValue(new Promise(() => {}));
+    await mount();
+    await click("Change branch");
+    expect(button("feat/x")).toBeDefined();
+    await click("Pull");
+    expect(button("feat/x")).toBeUndefined();
+  });
 });
 
 describe("GitHubPanel push", () => {
@@ -216,7 +226,7 @@ describe("GitHubPanel push", () => {
     expect(branch.value).toMatch(/^typst-editor\/\d{4}-\d{2}-\d{2}-\d{4}$/);
     await setInput(branch, "typst-editor/x");
     await click("Push to new branch");
-    expect(mocks.push).toHaveBeenLastCalledWith("p1", "msg", {
+    expect(mocks.push).toHaveBeenLastCalledWith("p1", "main", "msg", {
       newBranch: "typst-editor/x",
       openPullRequest: true,
     });
@@ -238,10 +248,10 @@ describe("GitHubPanel push", () => {
     expect(button("Pushing…").disabled).toBe(true);
     expect(button("Pull").disabled).toBe(true);
     await act(async () => finish({}));
-    const pushed = mocks.push.mock.calls.map(([project, message, options]) => [project, message, options]);
-    expect(pushed).toEqual([["p1", "msg", undefined], ["p1", "msg", undefined]]);
+    const pushed = mocks.push.mock.calls.map(([project, branch, message, options]) => [project, branch, message, options]);
+    expect(pushed).toEqual([["p1", "main", "msg", undefined], ["p1", "main", "msg", undefined]]);
     expect(onBeforePush).toHaveBeenCalledTimes(2);
-    expect(mocks.status).toHaveBeenCalledTimes(2);
+    expect(mocks.status).toHaveBeenCalledTimes(3);
     expect(container.querySelector<HTMLInputElement>('input[placeholder="Commit message…"]')!.value).toBe("");
   });
 

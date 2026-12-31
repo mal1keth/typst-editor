@@ -140,8 +140,13 @@ export const api = {
         expectLocal: seen.localToken,
         branch,
       }),
-    push: (projectId: string, commitMessage: string, opts?: { newBranch: string; openPullRequest: boolean }) =>
-      send<GithubPushResult>("POST", githubPath(projectId, "push"), { commitMessage, ...opts }),
+    /** `branch`: the project's, as shown; the server refuses when it is another by now. */
+    push: (
+      projectId: string,
+      branch: string,
+      commitMessage: string,
+      opts?: { newBranch: string; openPullRequest: boolean },
+    ) => send<GithubPushResult>("POST", githubPath(projectId, "push"), { branch, commitMessage, ...opts }),
     status: (projectId: string) => request<GithubStatus>(githubPath(projectId, "status")),
     autoPull: (projectId: string) => send<GithubAutoPullResult>("POST", githubPath(projectId, "auto-pull")),
     checkRepo: (repoFullName: string, branch: string) =>

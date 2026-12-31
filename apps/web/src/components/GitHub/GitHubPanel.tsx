@@ -46,11 +46,11 @@ export function GitHubPanel({ projectId, onClose, onPullComplete, onBeforePush }
   const syncing = pulling || pushing;
 
   useEffect(() => {
+    setLoading(true);
     loadStatus();
   }, [projectId]);
 
   async function loadStatus() {
-    setLoading(true);
     try {
       setStatus(await api.github.status(projectId));
     } catch (e) {
@@ -67,8 +67,8 @@ export function GitHubPanel({ projectId, onClose, onPullComplete, onBeforePush }
     try {
       await action();
     } catch (e) {
-      // Switched to another branch or repository meanwhile, in another tab.
-      if (httpStatus(e) === 412) await loadStatus();
+      // It may have been switched in another tab, or the answer got lost.
+      await loadStatus();
       setError((e as Error).message);
     } finally {
       setBusy(false);
@@ -115,7 +115,7 @@ export function GitHubPanel({ projectId, onClose, onPullComplete, onBeforePush }
   /** Saves the editor's text, so that the server pushes what is on screen, pushes, and clears the message. */
   async function push(options?: { newBranch: string; openPullRequest: boolean }) {
     await onBeforePush?.();
-    const result = await api.github.push(projectId, commitMsg.trim(), options);
+    const result = await api.github.push(projectId, status!.branch!, commitMsg.trim(), options);
     setCommitMsg("");
     return result;
   }
@@ -181,7 +181,7 @@ export function GitHubPanel({ projectId, onClose, onPullComplete, onBeforePush }
         {pullConfirm && (
           <div className="space-y-2">
             <Notice tone="warning">
-              {pullConfirm.preview.unpushed.length} file
+              {pullConfirm.preview.unpushed.length || "No"} file
               {pullConfirm.preview.unpushed.length === 1 ? " has" : "s have"} changes that are not on GitHub.{" "}
               {pullConfirm.branch
                 ? `Switching to ${pullConfirm.branch} replaces them with that branch’s version.`

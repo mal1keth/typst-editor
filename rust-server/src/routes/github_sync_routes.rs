@@ -102,7 +102,8 @@ pub(super) async fn run_pull(
         // written; the reservation is held until the import has finished. A refusal writes nothing.
         let tree = gh.get_tree(&r.owner, repo, &sha, "true").await?;
         let reservation = check_pull_quota(&state, &project_id, &tree).await?;
-        let imported = full_import(&state, &gh, &r.owner, repo, &sha, &project_id).await;
+        let save_open = state.collab.flush_locked(&guard, &project_id, None);
+        let imported = full_import(&state, &gh, &r.owner, repo, &sha, &project_id, save_open).await;
         drop(reservation);
         settle_open_documents(&state, &guard, &project_id, imported.is_ok()).await;
         let (file_count, changes) = imported?;
@@ -191,7 +192,8 @@ async fn auto_pull_inner(
     };
     state.collab.flush_locked(&guard, project_id, None).await;
     // D-446.3: merge_pull reserves the quota from its merge plan.
-    let pulled = merge_pull(state, gh, &r.owner, repo, old, &remote, project_id).await;
+    let save_open = state.collab.flush_locked(&guard, project_id, None);
+    let pulled = merge_pull(state, gh, &r.owner, repo, old, &remote, project_id, save_open).await;
     settle_open_documents(state, &guard, project_id, pulled.is_ok()).await;
     let MergePull { file_count, changes, conflicts } = pulled.map_err(am)?;
     state.thumbnails.notify_project_changed(project_id);
@@ -453,7 +455,7 @@ pub(super) async fn run_import(state: AppState, user_id: String, token: String, 
             })
             .await?;
         // No history for the initial import: it is the baseline.
-        let imported = full_import(&state, &gh, &r.owner, repo, &sha, &project_id).await;
+        let imported = full_import(&state, &gh, &r.owner, repo, &sha, &project_id, std::future::ready(())).await;
         if imported.is_err() {
             remove_new_project(&state, project_id.clone()).await;
         }
@@ -604,6 +606,44 @@ mod tests {
         import().await.unwrap();
         assert_eq!(folders(), 1);
         assert_eq!(projects().await, 2);
+    }
+
+    /// What is saved while a pull or an auto-pull downloads is not replaced.
+    #[tokio::test]
+    async fn work_saved_during_a_download_is_kept() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fake = crate::github::fake::FakeGithub::start().await;
+        let state = push_state(&fake, tmp.path()).await;
+        let old = fake.commit("main", &[("a.typ", b"one"), ("b.typ", b"b")]);
+        fake.commit("main", &[("a.typ", b"two"), ("b.typ", b"b")]);
+        fake.delay("GET", &format!("/git/blobs/{}", crate::github::sync::git_blob_sha(b"two")), 300);
+        let edit = |path: &'static str, text: &'static [u8]| {
+            let storage = state.storage.clone();
+            async move {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                storage.write_file("p1", path, text).unwrap();
+            }
+        };
+        state.db.execute("UPDATE projects SET github_last_sync_sha = ?1", [old.clone()]).await.unwrap();
+        state.storage.write_file("p1", "a.typ", b"one").unwrap();
+        state.storage.write_file("p1", "b.typ", b"b").unwrap();
+
+        let (pull, ()) = tokio::join!(switch(&state, link("main", Some(&old)), None), edit("a.typ", b"typed"));
+        assert!(matches!(pull, Err(AppError::Json { status: StatusCode::CONFLICT, .. })), "{pull:?}");
+        assert_eq!(state.storage.read_text("p1", "a.typ").unwrap().as_deref(), Some("typed"));
+        assert_eq!(synced(&state).await, ("main".into(), Some(old.clone())));
+
+        state.storage.write_file("p1", "a.typ", b"one").unwrap();
+        let (auto, ()) = tokio::join!(auto_pull(&state, link("main", Some(&old))), edit("a.typ", b"typed"));
+        assert_eq!(auto.unwrap(), json!({ "pulled": false, "reason": "diverged", "conflicts": ["a.typ"] }));
+        assert_eq!(state.storage.read_text("p1", "a.typ").unwrap().as_deref(), Some("typed"));
+
+        // An auto-pull leaves b.typ alone, so that one may change.
+        state.storage.write_file("p1", "a.typ", b"one").unwrap();
+        let (auto, ()) = tokio::join!(auto_pull(&state, link("main", Some(&old))), edit("b.typ", b"typed"));
+        assert_eq!(auto.unwrap()["pulled"], true);
+        assert_eq!(state.storage.read_text("p1", "a.typ").unwrap().as_deref(), Some("two"));
+        assert_eq!(state.storage.read_text("p1", "b.typ").unwrap().as_deref(), Some("typed"));
     }
 
     /// The project is deleted while a pull, an auto-pull and a push wait for its lock.
