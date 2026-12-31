@@ -1085,6 +1085,7 @@ async fn a_rewrite_of_a_dirty_document_writes_its_live_text() {
 mod rf_helpers;
 
 mod cursors;
+mod live_state;
 mod r10_v3_out;
 mod r11_scan_meter;
 mod r12_fair;

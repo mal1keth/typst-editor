@@ -16,7 +16,7 @@ import {
 } from "../../src/db.js";
 import { historyRows } from "../../src/history.js";
 import { request } from "../../src/http.js";
-import { startServer, type TestServer } from "../../src/server.js";
+import { forgetDocuments, startServer, type TestServer } from "../../src/server.js";
 import { closeClients, edit, loadWebClient, openClient, shim, type } from "../../src/web-client.js";
 import { connect, docText, settle, syncDoc, textHash, until, updateFrame, type ConnectOptions, type WsConn, insertAndSend } from "../../src/ws.js";
 import { sleep } from "../../src/util.js";
@@ -296,7 +296,7 @@ describe("O3/L4: leaving a document and the GC", () => {
     expect(diskOf(gc, projectId)).toBe("start"); // 60 s debounce: not saved by the timer, nor by a GC
   });
 
-  it("after the last socket closes, the GC writes the document and drops it (new lineage)", async () => {
+  it("after the last socket closes, the GC writes the document and drops it", async () => {
     const user = createUser(dbOf(gc));
     const cookie = await authCookie(user);
     const projectId = createProject(gc, dbOf(gc), user, { "main.typ": "start" });
@@ -306,6 +306,9 @@ describe("O3/L4: leaving a document and the GC", () => {
     await sleep(100);
     a.conn.terminate();
     await waitForFile(gc, projectId, "start!"); // the final persist
+    // The next open goes on from the state on disk (D-512); without it, a new lineage shows the drop.
+    await sleep(300);
+    forgetDocuments(gc);
     await until(async () => {
       const c = open(gc, projectId, "main.typ", { cookie });
       const sync = await c.next("sync", { ms: 5000 });

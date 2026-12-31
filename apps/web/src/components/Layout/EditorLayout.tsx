@@ -645,7 +645,11 @@ export function EditorLayout({
   }, [activeFilePath, cancelPendingSave, openFile, projectId]);
 
   const handleShare = useCallback(() => setShowShare(true), []);
-  const handleToggleGitHub = useCallback(() => setShowGitHub(prev => !prev), []);
+  // The panel is in the file pane: with that folded, it isn't shown yet.
+  const handleToggleGitHub = useCallback(() => {
+    setShowGitHub(prev => sidebarCollapsed || !prev);
+    setSidebarCollapsed(false);
+  }, [sidebarCollapsed]);
   const handleToggleCompilerOutput = useCallback(() => setShowCompilerOutput(prev => !prev), []);
   const handleToggleHistory = useCallback(() => {
     flushSave();
@@ -992,7 +996,7 @@ export function EditorLayout({
         errorCount={error ? 1 : 0}
         showingCompilerOutput={showCompilerOutput}
         showingHistory={showHistory}
-        showingGitHub={showGitHub}
+        showingGitHub={showGitHub && !sidebarCollapsed}
         compileMode={compileMode}
         // Live recompiles show nothing in the toolbar; only Manual's Compile button spins.
         compiling={compileMode === "manual" && compiling}

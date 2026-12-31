@@ -10,6 +10,7 @@ pub mod ceilings;
 pub mod cost;
 pub mod doc;
 pub mod ipc;
+pub mod journal;
 pub mod lag;
 pub mod limits;
 pub mod mirror;
@@ -28,7 +29,7 @@ pub mod validate;
 pub mod wire;
 pub mod worker;
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
@@ -55,6 +56,10 @@ use self::types::{AttachReply, ConnInit, DocCmd, Permission};
 
 /// D-204: replacing restores of one session within this window share a History group.
 const RESTORE_GROUP_WINDOW: Duration = Duration::from_secs(5 * 60);
+/// D-512: how long a start waits for one document to settle.
+const SETTLE_TIMEOUT: Duration = Duration::from_secs(5);
+/// And for all of them: the image's health check gives a start 60 s.
+const SETTLE_TOTAL: Duration = Duration::from_secs(20);
 /// D-204: at most this many session groups are remembered (the oldest are dropped).
 const RESTORE_GROUPS_MAX: usize = 10_000;
 /// 1013: the identity holds its cap of live documents.
@@ -211,6 +216,8 @@ struct Inner {
     recovery: Arc<recovery::RecoveryIndex>,
     /// D-204: `"{doc key}\n{seq key}"` -> (History group id, last restore time).
     restore_groups: Mutex<HashMap<String, (String, Instant)>>,
+    /// D-512: projects with documents still to settle; their locks are held.
+    settling: Mutex<HashSet<String>>,
     /// D-206: paths deleted over HTTP; a missing file at one of them is not restored.
     tombstones: Arc<tombstones::Tombstones>,
     registry: Mutex<HashMap<String, DocEntry>>,
@@ -424,6 +431,7 @@ impl Collab {
             }),
             recovery: Arc::new(recovery::RecoveryIndex::default()),
             tombstones: Arc::new(tombstones::Tombstones::in_memory()),
+            settling: Mutex::default(),
             restore_groups: Mutex::new(HashMap::new()),
             registry: Mutex::new(HashMap::new()),
             key_docs: Mutex::new(HashMap::new()),
@@ -905,6 +913,107 @@ impl Collab {
         }
         let txs = self.matching(project_id, path.as_deref(), true);
         Collab::ask_all(txs, |reply| DocCmd::Discard { reply }).await;
+        let (storage, project) = (self.inner.deps.storage.clone(), project_id.to_owned());
+        let _ = tokio::task::spawn_blocking(move || journal::delete(&storage, &project, path.as_deref())).await;
+    }
+
+    /// D-512: the file or folder `from` was renamed to `to` on disk; call before `discard(from)`.
+    pub async fn moved(&self, project_id: &str, from: &str, to: &str) {
+        let storage = self.inner.deps.storage.clone();
+        let (project, from, to) = (project_id.to_owned(), canonical_path(from), canonical_path(to));
+        let _ = tokio::task::spawn_blocking(move || journal::rename(&storage, &project, &from, &to)).await;
+    }
+
+    /// D-512: at a start, before requests are served: the documents a killed server left open are opened,
+    /// saved and unloaded, one at a time. Returns after `SETTLE_TOTAL` at the latest; the rest goes on
+    /// in the background, and requests for its projects wait (`settled`).
+    pub async fn settle(&self) {
+        let storage = self.inner.deps.storage.clone();
+        let found = tokio::task::spawn_blocking(move || journal::sweep(&storage)).await.unwrap_or_default();
+        let mut projects = Vec::new();
+        for (project, files) in found {
+            let guard = Arc::new(self.inner.deps.locks.lock(&project).await);
+            lock(&self.inner.settling).insert(project.clone());
+            projects.push((project, files, guard));
+        }
+        let this = self.clone();
+        let work = tokio::spawn(async move {
+            for (project, files, guard) in projects {
+                for path in files {
+                    this.settle_file(&project, &path, &guard).await;
+                }
+                lock(&this.inner.settling).remove(&project);
+            }
+        });
+        if tokio::time::timeout(SETTLE_TOTAL, work).await.is_err() {
+            tracing::warn!("Yjs: serving before every document of the last run is settled; their projects wait");
+        }
+    }
+
+    /// Waits while the project's documents are being settled after a start.
+    pub async fn settled(&self, project_id: &str) {
+        if lock(&self.inner.settling).contains(project_id) {
+            drop(self.inner.deps.locks.lock(project_id).await);
+        }
+    }
+
+    async fn settle_file(&self, project: &str, path: &str, guard: &Arc<OwnedMutexGuard<()>>) {
+        let deps = &self.inner.deps;
+        if deps.shutdown.is_triggered() {
+            return;
+        }
+        let (storage, p, f) = (deps.storage.clone(), project.to_owned(), path.to_owned());
+        let marked = tokio::task::spawn_blocking(move || journal::mark_tried(&storage, &p, &f)).await;
+        if !matches!(marked, Ok(Ok(()))) {
+            tracing::warn!("Yjs: cannot settle {path:?} in project {project}: {marked:?}");
+            return;
+        }
+        // A task of its own: past the timeout it still ends what it began, without the lock.
+        let work = tokio::spawn(self.clone().settle_one(project.to_owned(), path.to_owned(), Arc::downgrade(guard)));
+        let done = tokio::select! {
+            done = tokio::time::timeout(SETTLE_TIMEOUT, work) => done,
+            _ = deps.shutdown.wait() => return journal::unmark_tried(&deps.storage, project, path),
+        };
+        match done {
+            Ok(Ok(true)) => tracing::info!("Yjs: settled {path:?} in project {project} after the restart"),
+            Ok(_) => {
+                tracing::error!("Yjs: could not settle {path:?} in project {project} after the restart");
+                journal::unmark_tried(&deps.storage, project, path); // the server lives
+            }
+            Err(_) => tracing::error!("Yjs: settling {path:?} in project {project} takes over {SETTLE_TIMEOUT:?}; going on"),
+        }
+    }
+
+    /// Opens the document, saves it and unloads it as a normal stop does; false if it cannot be opened
+    /// or saved, and then unloads by itself, as any other.
+    async fn settle_one(self, project_id: String, path: String, guard: Weak<OwnedMutexGuard<()>>) -> bool {
+        let conn = ConnInit {
+            id: self.next_conn_id(),
+            out: mpsc::unbounded_channel().0,
+            queued: Arc::default(),
+            permission: Permission::Read,
+            user: None,
+            identity: "read:user:server".to_owned(),
+            seq_key: String::new(),
+            owner_sid: String::new(),
+            revoke: Default::default(),
+            wire: wire::Wire::V3,
+            resume: None,
+        };
+        let conn_id = conn.id;
+        let Ok(doc) = self.open(&project_id, &path, conn).await else { return false };
+        let _ = doc.tx.send(DocCmd::Detach { conn_id });
+        if let Some(saved) = ask(&doc.tx, |reply| DocCmd::Flush { held: Some(guard.clone()), reply }) {
+            let _ = saved.await;
+        }
+        // Not saved, or so late that somebody may have it open by now.
+        if self.live_text(&project_id, &path).await.is_some() || guard.upgrade().is_none() {
+            return false;
+        }
+        match ask(&doc.tx, |reply| DocCmd::Shutdown { reply }) {
+            Some(gone) => gone.await.is_ok(),
+            None => false,
+        }
     }
 }
 

@@ -235,6 +235,7 @@ async fn connect(
         wire: a.wire,
         resume: a.resume,
     };
+    collab.settled(&a.project_id).await;
     let doc = collab.open(&a.project_id, &a.file_path, init).await?;
     collab.presence().join(&a.project_id, id, a.auth.user, out.clone(), queued.clone(), a.auth.link_id, revoke.clone(), a.auth.session, a.authorized_at);
     let socket_cap = collab.limits().socket_inflight_bytes.min(Semaphore::MAX_PERMITS as u64);

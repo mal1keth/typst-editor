@@ -2,7 +2,8 @@
 // (apps/web/src/lib/collaboration/editor-binding.ts) to the real web client (yjs-setup.ts),
 // against the parity server: the editors, the shared texts and the disk must converge. The page
 // is a jsdom document (src/web-client.ts loadEditorStack).
-// - A crash is the server process SIGKILLed (down) and a new one started on the same port and data
+// - A crash loses the documents' states too (D-512; ws/restart.test.ts keeps them): the server process
+//   SIGKILLed (down) and a new one started on the same port and data
 //   dir (up); documents in memory go with the process, the files stay.
 // - The disk is read from the project directory; "changed elsewhere" is a write into it.
 import { readFileSync, writeFileSync } from "node:fs";
@@ -10,7 +11,7 @@ import { join } from "node:path";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { authCookie } from "../../src/auth.js";
 import { createProject, createShareLink, createUser, openDb, projectDir, type Db } from "../../src/db.js";
-import { startServer, stopAll, type TestServer } from "../../src/server.js";
+import { forgetDocuments, startServer, stopAll, type TestServer } from "../../src/server.js";
 import {
   closeClients,
   full,
@@ -84,9 +85,10 @@ async function startWith(timers: Timers): Promise<Running> {
   return r;
 }
 
-/** A crash: the server process is killed; its documents in memory (unsaved changes included) are lost. */
+/** A crash of the machine: the server is killed; its documents (unsaved changes included) are lost. */
 async function down(r: Running): Promise<void> {
   await r.server.stop("SIGKILL");
+  forgetDocuments(r.server);
 }
 
 /** The server comes back on the same port and data dir, with these timers. */
