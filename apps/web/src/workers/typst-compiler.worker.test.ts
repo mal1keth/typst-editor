@@ -13,16 +13,20 @@ vi.mock("@myriaddreamin/typst.ts", async (original) => ({
       mapShadow: (path: string, bytes: Uint8Array) => void (files[path] = new TextDecoder().decode(bytes)),
       setFonts: (fonts: { families: string[] }) => void (projectFonts = fonts.families),
       unmapShadow: (path: string) => void delete files[path],
-      compile: async () =>
-        "/fails.typ" in files
+      compile: async () => {
+        if ("/crashes.typ" in files) for (const font of usedFonts) font();
+        if ("/crashes.typ" in files) throw new WebAssembly.RuntimeError("Unreachable code should not be executed");
+        return "/fails.typ" in files
           ? { diagnostics: [{ path: "/fails.typ", severity: "error", range: "0:7-0:16", message: NO_FILE }] }
-          : { result: new TextEncoder().encode(JSON.stringify(files)) },
+          : { result: new TextEncoder().encode(JSON.stringify(files)) };
+      },
     };
   },
 }));
 
 /** The families the compiler was last given; a font file here is the head of one without tables, then the name of its family or "damaged". */
 let projectFonts: string[];
+let usedFonts: (() => unknown)[] = [];
 const FONT_HEAD = "\0".repeat(12);
 vi.mock("@typst-editor/typst-ts-web-compiler", () => ({
   get_font_info: (bytes: Uint8Array) => {
@@ -31,8 +35,12 @@ vi.mock("@typst-editor/typst-ts-web-compiler", () => ({
   },
   TypstFontResolverBuilder: class {
     families: string[] = [];
-    add_lazy_font = ({ info }: { info: { family: string }[] }) => void this.families.push(...info.map((f) => f.family));
-    build = async () => ({ families: this.families, free() {} });
+    blobs: (() => unknown)[] = [];
+    add_lazy_font = ({ info }: { info: { family: string }[] }, blob: () => unknown) => {
+      this.families.push(...info.map((f) => f.family));
+      this.blobs.push(blob);
+    };
+    build = async () => ((usedFonts = this.blobs), { families: this.families, free() {} });
   },
 }));
 
@@ -224,6 +232,13 @@ it("gives the compiler the project's fonts as they are now, for the preview and 
   server = withFonts({ "b.OTF": "Three" });
   expect((await preview()).families).toEqual(["Three"]);
   expect(projectFonts).toEqual(["Three"]);
+  // Compiled with a font that makes the compiler crash.
+  const fine = server;
+  server = async (...args) => {
+    const all = await (await fine(...args)).json();
+    return Response.json({ ...all, files: [...all.files, { path: "crashes.typ", content: "", binary: false }] });
+  };
+  expect(await pdf()).toBe("A font of the project may be damaged: b.OTF");
   server = withFonts({ "c.ttf": "damaged" }, ["b.OTF", "big.png"]);
   expect(await preview()).toEqual({
     families: [],

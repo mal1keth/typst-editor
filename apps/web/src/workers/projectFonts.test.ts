@@ -57,11 +57,14 @@ it("names the files that can't be used, and uses the others", async () => {
   // Its name can still be read, but not its letters.
   const cut = font(SERIF).slice(0, 100_000);
   const woff = new TextEncoder().encode("wOFF\0\x01\0\0 and so on");
-  await set({ "cut.otf": cut, "empty.ttf": new Uint8Array(), "m.ttf": font(MONO), "web.woff": woff }, ["big.ttc is over 10 MB, so it is left out."]);
+  // A collection that says it has two billion fonts, which the compiler would go through one by one.
+  const endless = new Uint8Array(4096);
+  endless.set([...new TextEncoder().encode("ttcf"), 0, 1, 0, 0, 0x80, 0, 0, 2]);
+  await set({ "cut.otf": cut, "endless.ttc": endless, "empty.ttf": new Uint8Array(), "m.ttf": font(MONO), "web.woff": woff }, ["big.ttc is over 10 MB, so it is left out."]);
   const unreadable = (path: string) => `${path} can't be read as a font. Typst takes TTF, OTF and TTC files.`;
   expect(fontList()).toEqual({
     families: ["DejaVu Sans Mono"],
-    problems: ["big.ttc is over 10 MB, so it is left out.", unreadable("cut.otf"), unreadable("empty.ttf"), unreadable("web.woff")],
+    problems: ["big.ttc is over 10 MB, so it is left out.", unreadable("cut.otf"), unreadable("endless.ttc"), unreadable("empty.ttf"), unreadable("web.woff")],
   });
   expect(await used("DejaVu Sans Mono")).toEqual(["DejaVuSansMono"]);
 });

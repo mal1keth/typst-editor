@@ -525,11 +525,11 @@ async function handleMessage(e: MessageEvent) {
     // Extract human-readable messages from that format.
     const err = caught as { message?: string } | null;
     let errorMsg = err?.message || String(err);
-    const rawMessages = [...errorMsg.matchAll(/message:\s*"((?:[^"\\]|\\.)+)"/g)].map((m) => m[1].replace(/\\(.)/g, "$1"));
+    const rawMessages = [...errorMsg.matchAll(/message:\s*"((?:[^"\\]|\\.)+)"/g)].map((m) => m[1].replace(/\\(["\\])/g, "$1"));
     if (rawMessages.length > 0) errorMsg = rawMessages.join("\n");
     const fonts = usedProjectFonts();
     // The preview draws many damaged fonts; making a PDF is stricter, and doesn't say which file it was.
-    const why = /process font/.test(errorMsg) ? `${errorMsg}. ` : errorMsg === "unreachable" ? "" : null;
+    const why = /process font/.test(errorMsg) ? `${errorMsg}. ` : caught instanceof WebAssembly.RuntimeError ? "" : null;
     if (msg.pdf && fonts.length && why !== null) errorMsg = `${why}A font of the project may be damaged: ${fonts.join(", ")}`;
     const notLoaded = caught instanceof LoadError ? caught.what : undefined;
     self.postMessage({ id: msg.id, type: "error", error: errorMsg, notLoaded, ...(perf && { perf: perf.report() }) });

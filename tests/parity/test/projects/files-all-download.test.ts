@@ -107,7 +107,7 @@ describe("files-all", () => {
       cookie: await authCookie(owner),
     });
     expect(res.status).toBe(200);
-    expect(res.json()).toEqual({ files: [], tooLarge: [], maxBinaryBytes: 5 * MIB });
+    expect(res.json()).toEqual({ files: [], tooLarge: [], maxBinaryBytes: 5 * MIB, maxFontBytes: 10 * MIB });
   });
 });
 

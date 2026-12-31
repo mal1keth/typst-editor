@@ -43,7 +43,9 @@ function isWhole(bytes: Uint8Array): boolean {
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   try {
     const collection = view.getUint32(0) === 0x74746366; // "ttcf"
-    const faces = collection ? Array.from({ length: Math.min(view.getUint32(8), 256) }, (_, i) => view.getUint32(12 + 4 * i)) : [0];
+    const count = collection ? view.getUint32(8) : 1;
+    if (count > 256) return false; // damaged: the compiler would go through billions
+    const faces = collection ? Array.from({ length: count }, (_, i) => view.getUint32(12 + 4 * i)) : [0];
     return faces.every((at) => {
       for (let table = at + 12, end = table + 16 * view.getUint16(at + 4); table < end; table += 16) {
         if (view.getUint32(table + 8) + view.getUint32(table + 12) > bytes.length) return false;
@@ -62,8 +64,7 @@ export async function setProjectFonts(c: TypstCompiler, files: ReadonlyMap<strin
   const { get_font_info, TypstFontResolverBuilder } = await compilerModule();
   // In the order of their paths, so that a choice between two files doesn't depend on which was loaded first.
   const fonts = [...files].sort(([a], [b]) => (a < b ? -1 : 1)).map(([path, bytes]) => {
-    const info: FontInfo = get_font_info(bytes);
-    if (!isWhole(bytes)) info.info = [];
+    const info: FontInfo = isWhole(bytes) ? get_font_info(bytes) : { info: [], conditions: [] };
     return { path, info, blob: () => (used.add(path), bytes) };
   });
   const unreadable = fonts.filter((f) => f.info.info.length === 0);

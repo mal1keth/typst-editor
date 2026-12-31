@@ -184,7 +184,7 @@ export function EditorLayout({
   const [exportingPdf, setExportingPdf] = useState(false);
   const [showExport, setShowExport] = useState(false);
   const [exportNote, setExportNote] = useState<{ tone: "warning" | "danger"; text: string } | null>(null);
-  const [seenFontProblems, setSeenFontProblems] = useState<string[] | null>(null);
+  const [seenFontProblems, setSeenFontProblems] = useState("");
   // The server's reason, possibly "", once it closed the document for being
   // too large (code 1009); null otherwise.
   const [docTooLarge, setDocTooLarge] = useState<string | null>(null);
@@ -320,6 +320,7 @@ export function EditorLayout({
       !loadingProject && loadedKey === loadKey,
       textLoaded || !activeFilePath || openFailures > 0,
     );
+  const fontProblems = fonts.problems.join("\n");
 
   // Persist compile mode
   useEffect(() => {
@@ -1048,10 +1049,10 @@ export function EditorLayout({
           </NoticeButton>
         </Notice>
       )}
-      {!readOnly && fonts.problems.length > 0 && fonts.problems !== seenFontProblems && (
+      {!readOnly && fontProblems && fontProblems !== seenFontProblems && (
         <Notice tone="warning" className={noticeBar}>
-          <span className="whitespace-pre-wrap">{fonts.problems.join("\n")}</span>{" "}
-          <NoticeButton onClick={() => setSeenFontProblems(fonts.problems)}>
+          <span className="whitespace-pre-wrap">{fontProblems}</span>{" "}
+          <NoticeButton onClick={() => setSeenFontProblems(fontProblems)}>
             Dismiss
           </NoticeButton>
         </Notice>

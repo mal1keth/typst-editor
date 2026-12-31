@@ -2698,7 +2698,7 @@ Decision:
 1. The preview and Download PDF are both made by the browser's compiler, so both ignored a project's fonts. Whenever the worker mounts the
    project's files, it gives the compiler the project's `.ttf`, `.otf` and `.ttc` files, then the app's own fonts (`workers/projectFonts.ts`). As with
    Typst's `--font-path`, a project's font wins over the app's of the same name, and can stand in for letters the chosen font lacks.
-   A font that is added, replaced or removed compiles the preview again, in Manual mode too.
+   When the file list shows a font added, removed or with another size, the preview compiles again, in Manual mode too.
 2. The font menu lists the families under the names the compiler reads from the files, which are the names `#set text(font: ...)` takes.
 3. The compiler copies a font's bytes only when a document uses the font. This goes for the app's fonts too.
 4. Fonts up to 10 MB are used; other binary files stay at 5 MB (D-506). 10 MB is what an upload may have. Up to 24 MB the compiler doesn't mind: a
@@ -2708,6 +2708,9 @@ Decision:
    the file counts as unreadable: the compiler would pass over them and leave gaps for the letters. Typst doesn't read WOFF, so the notice comes for
    that too.
 6. Of 2,400 fonts damaged at random, none stopped the preview. Some stop a PDF, a few by crashing the compiler. The message then
-   names the project's fonts in use, and the preview gets a new worker, as after any crash.
-Limits: a damaged font that draws wrong letters is not noticed. Replacing a font by one of the same size shows at the next compile. The pictures of
-templates in the gallery are made by the server, without the template's own fonts; no template has any.
+   names the project's fonts in use, and the preview gets a new worker, as after any crash. A collection that says it has over 256 fonts
+   counts as unreadable: with one wrong byte the compiler went through billions, for 16 seconds.
+Limits: a damaged font that draws wrong letters is not noticed. Replacing a font by one of the same size shows at the next compile. A font
+that someone else uploads shows here once this tab loads the file list again, as with images. Each time a font in use is replaced, the
+compiler keeps the old one's bytes until the page is reloaded. The pictures of templates in the gallery are made by the server, without the
+template's own fonts; no template has any.

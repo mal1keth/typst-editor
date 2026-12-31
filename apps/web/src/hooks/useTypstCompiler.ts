@@ -298,10 +298,10 @@ export function useTypstCompiler(
     needsMountRef.current = true;
   }, [allFiles]);
 
-  // A font that is added, replaced or removed shows at once, in Manual mode too.
+  // A font that is added, replaced or removed shows at once, in Manual mode and after a crash too.
   const fontFiles = allFiles.filter((f) => isFontPath(f.path)).map((f) => `${f.path}:${f.sizeBytes}`).join("\n");
   useEffect(() => {
-    if (compiledSinceResetRef.current) triggerCompile();
+    if (mainFileRunsRef.current > 0) triggerCompile(); // the first compile is asked for below
   }, [fontFiles, triggerCompile]);
 
   // Recompile when mainFile changes; fully reset compiler + renderer
@@ -364,8 +364,10 @@ export function useTypstCompiler(
       setCompiling(true);
       const seq = perf?.compileStart(needsMountRef.current, needsResetRef.current || needsMountRef.current) ?? 0;
 
+      const needsMount = needsMountRef.current;
       try {
-        const needsMount = needsMountRef.current;
+        // Cleared now, not when the answer comes: files may change in between.
+        needsMountRef.current = false;
         const needsReset = needsResetRef.current;
 
         compiledSinceResetRef.current = true;
@@ -390,7 +392,6 @@ export function useTypstCompiler(
         const { fonts: found } = result;
         if (found) setFonts((prev) => (JSON.stringify(prev) === JSON.stringify(found) ? prev : found));
 
-        if (needsMount) needsMountRef.current = false;
         const allLoaded = () => {
           setLoadFailures(0);
           // Files loaded at last don't have what was typed meanwhile: compile once more, with the editor's text.
@@ -477,6 +478,7 @@ export function useTypstCompiler(
           setError(errMsg);
         }
       } catch (err) {
+        if (needsMount) needsMountRef.current = true;
         const e = err as { message?: string } | null;
         const message = e?.message || String(e);
         forceFullRef.current = true;
