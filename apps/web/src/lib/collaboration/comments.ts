@@ -99,7 +99,10 @@ export function locate(
       // What was put in its place comes before the rest of the passage, and is not told apart by ids.
       let own = 0;
       while (own < to - from && passage.includes(text.slice(to - own - 1, to))) own++;
-      from = to - own;
+      const rest = text.slice(to - own, to);
+      // Not from the middle of a word, whose letters may be the same by chance.
+      const words = /[\p{L}\p{N}]/u.test(text.charAt(to - own - 1)) ? rest.replace(/^[\p{L}\p{N}]+/u, "") : rest;
+      from = to - (words.trimStart() || rest).length;
     }
     // A change from outside can put a whole chapter between two characters.
     if (from >= to || to - from > passage.length + MAX_WORDS) return null;
