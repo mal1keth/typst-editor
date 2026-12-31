@@ -94,13 +94,17 @@ it("is found by its words under a new lineage, only where they stand with the sa
   expect(marked(text("a b c d"), short, "M")).toBeNull();
 });
 
-it("never marks a text that replaced its own from outside", () => {
-  const ytext = text();
-  const c = comment(ytext);
-  // As the server does it: one replacement, here from inside the words on.
-  ytext.delete(at + 6, ytext.length - at - 6);
-  ytext.insert(at + 6, "z".repeat(5000));
-  expect(marked(ytext, c)).toBeNull();
+it("keeps what an outside change leaves of its words, but takes in no chapter that change put between them", () => {
+  // As the server does it: everything from the first to the last difference is replaced.
+  const replaced = (from: number, to: number) => {
+    const ytext = text();
+    const c = comment(ytext);
+    ytext.delete(from, to - from);
+    ytext.insert(from, "z".repeat(5000));
+    return marked(ytext, c);
+  };
+  expect(replaced(at + 6, TEXT.length)?.text).toBe("quick ");
+  expect(replaced(at + 6, at + 14)).toBeNull();
 });
 
 it("ignores ids that are not in this text", () => {
@@ -139,7 +143,8 @@ it("marks the open threads in the editor and takes a selection for a new one", (
     threads: [thread(1, "second one", "Bo"), thread(2, "quick brown fox", '"><img src=x>')],
     selected: 1, reveal: null, onRevealed() {}, onPick() {}, onComment() {}, onPlaced: vi.fn(), onMoved: vi.fn(),
   };
-  placeMarks(view, source, comments);
+  const memory = { anchors: new Map(), edited: false };
+  placeMarks(view, source, comments, memory);
   const marks = () => [...view.dom.querySelectorAll("mark")];
   expect(marks().map((m) => [m.textContent, m.title])).toEqual([["quick brown fox", 'Comment by "><img src=x>'], ["second one", "Comment by Bo"]]);
   expect(marks().map((m) => m.classList.contains("cm-comment-selected"))).toEqual([false, true]);
@@ -153,7 +158,21 @@ it("marks the open threads in the editor and takes a selection for a new one", (
   expect(marks().map((m) => m.textContent)).toEqual(["second one"]);
   expect(changed).toHaveBeenCalled();
   yUndoManagerKeymap.find((k) => k.key === "Mod-z")!.run!(view);
-  placeMarks(view, source, comments);
+  memory.edited = true;
+  placeMarks(view, source, comments, memory);
   expect(marks().map((m) => m.textContent)).toEqual(["quick brown fox", "second one"]);
   expect(comments.onMoved).toHaveBeenCalledWith(2, expect.objectContaining({ lineage: "L" }));
+
+  // Under another lineage a new place is stored once the text is edited, also if the words have changed by then.
+  vi.mocked(comments.onMoved).mockClear();
+  const next = { ...source, lineage: () => "M" };
+  const fresh = { anchors: new Map(), edited: false };
+  placeMarks(view, next, comments, fresh);
+  expect(marks()).toHaveLength(2);
+  expect(comments.onMoved).not.toHaveBeenCalled();
+  view.dispatch({ changes: { from: at + 5, insert: "est" } });
+  fresh.edited = true;
+  placeMarks(view, next, comments, fresh);
+  expect(marks().map((m) => m.textContent)).toEqual(["quickest brown fox", "second one"]);
+  expect(vi.mocked(comments.onMoved).mock.calls.map(([id, anchor]) => [id, anchor.lineage])).toEqual([[1, "M"], [2, "M"]]);
 });

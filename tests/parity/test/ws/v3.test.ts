@@ -1,7 +1,7 @@
 // Protocol v3 of /ws/yjs (binary frames) against the server, which speaks v2 and v3 (D-211).
 // Written from "Wire format v3" in docs/reconnect-duplication-2026-12-04.md (PR #14) and the
 // Stage C plan §1 (Q2, Q5-Q10, Q12, Q14), with an in-file codec: it uses no server code.
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import * as Y from "yjs";
 import { authCookie } from "../../src/auth.js";
 import {
@@ -461,6 +461,20 @@ describe("protocol v3", () => {
       w.sendBinary(Buffer.alloc(8 * 1024 * 1024 + 1, 1));
       expect(await w.closed).toEqual({ code: 1009, reason: TOO_BIG });
     });
+  });
+
+  it("the log has one line for each v2 socket, without ids, and none for a v3 one", async () => {
+    const lines = () => server.output().split("\n").filter((l) => l.includes("protocol v2 socket"));
+    const before = lines().length;
+    const p = project();
+    await v2(p, "count-a").conn.next("sync");
+    await v3(p, "count-b").next("sync");
+    await v2(p, "count-c").conn.next("sync");
+    await vi.waitFor(() => expect(lines().length).toBeGreaterThanOrEqual(before + 2));
+    await sleep(200);
+    const added = lines().slice(before);
+    expect(added).toHaveLength(2);
+    for (const l of added) expect(l.trim()).toMatch(/^INFO typst_editor_server::ws::route: Yjs: a protocol v2 socket connected$/);
   });
 
   // ── 8: awareness stays text ─────────────────────────────────────────

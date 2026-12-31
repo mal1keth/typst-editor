@@ -21,9 +21,9 @@ export const TYPST_VERSION = "0.14";
 // A trapped WASM instance cannot be reused, so the worker is replaced.
 const TRAP = /unreachable|RuntimeError|memory access out of bounds|panicked|recursive use of an object/i;
 
-/** The compiler, the renderer or the project's files could not be loaded. Says nothing about the document. */
+/** The compiler, a font, the renderer or the project's files could not be loaded. Says nothing about the document. */
 class LoadError extends Error {
-  constructor(message: string, readonly needsNewWorker: boolean) {
+  constructor(message: string, readonly what: "compiler" | "font" | "files" | "renderer") {
     super(message);
   }
 }
@@ -125,13 +125,13 @@ function getWorker(): Worker {
     if (data.type === "started") return handler.onStarted();
     workerPending.delete(id);
     if (data.type !== "error") handler.resolve(data);
-    else handler.reject(data.notLoaded ? new LoadError(data.error, data.notLoaded === "compiler") : new Error(data.error));
+    else handler.reject(data.notLoaded ? new LoadError(data.error, data.notLoaded) : new Error(data.error));
   };
 
   workerInstance.onerror = (e) => {
     // Its script could not be loaded: this worker will never answer.
     console.error("Compiler worker error:", e);
-    dropWorker(new LoadError("Worker error", true));
+    dropWorker(new LoadError("Worker error", "compiler"));
   };
 
   return workerInstance;
@@ -151,7 +151,7 @@ function sendToWorker(msg: Record<string, unknown> & { type: string }, timeoutMs
     };
     // A compile has two phases: downloading the compiler and the project's files gets INIT_TIMEOUT_MS;
     // the compile timeout only starts once the worker reports "started".
-    if (msg.type === "compile") giveUpAfter(INIT_TIMEOUT_MS, new LoadError("Compiler load timed out", true));
+    if (msg.type === "compile") giveUpAfter(INIT_TIMEOUT_MS, new LoadError("Compiler load timed out", "compiler"));
     else giveUpAfter(timeoutMs, new Error("Worker request timed out"));
     workerPending.set(id, {
       resolve: (v) => { clearTimeout(timer); resolve(v); },
@@ -401,7 +401,7 @@ export function useTypstCompiler(
 
         if (result.success && result.result) {
           const r = await getRenderer().catch((e) => {
-            throw new LoadError(`Preview renderer: ${e}`, false);
+            throw new LoadError(`Preview renderer: ${e}`, "renderer");
           });
           allLoaded();
           const pagesInfo = perf?.begin("tp:pages-info");
@@ -478,7 +478,8 @@ export function useTypstCompiler(
           setError(errMsg);
         }
       } catch (err) {
-        if (needsMount) needsMountRef.current = true;
+        // Without a font or the renderer, the worker does have the files.
+        if (needsMount && !(err instanceof LoadError && ["font", "renderer"].includes(err.what))) needsMountRef.current = true;
         const e = err as { message?: string } | null;
         const message = e?.message || String(e);
         forceFullRef.current = true;
@@ -494,7 +495,8 @@ export function useTypstCompiler(
         }
         if (err instanceof LoadError) {
           console.warn("Preview not loaded, trying again later:", message);
-          if (err.needsNewWorker) restartWorker();
+          if (err.what === "compiler") restartWorker();
+          setError(null); // it was about an earlier text
           setLoadFailures((n) => n + 1);
           return;
         }

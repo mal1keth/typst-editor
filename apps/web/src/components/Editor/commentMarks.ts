@@ -25,6 +25,14 @@ export interface CommentsInEditor {
   onMoved(id: number, anchor: CommentAnchor): void;
 }
 
+/** What a tab knows of the marks beyond what is stored, as long as it has the document. */
+export interface MarkMemory {
+  /** The new anchors of threads whose stored ones don't lead to their text. */
+  anchors: Map<number, CommentAnchor>;
+  /** Only then are they stored (D-541): until a document is changed, each opening gives it another lineage. */
+  edited: boolean;
+}
+
 const setMarks = StateEffect.define<DecorationSet>();
 const marks = StateField.define<DecorationSet>({
   create: () => Decoration.none,
@@ -81,17 +89,25 @@ export function selectedPlace(view: EditorView, source: ReturnType<typeof textSo
 }
 
 /** Draws the marks of the threads that have a place in the shared text now, and returns them; null if it can't yet. */
-export function placeMarks(view: EditorView, source: ReturnType<typeof textSource>, comments: CommentsInEditor): Map<number, Range> | null {
+export function placeMarks(
+  view: EditorView,
+  source: ReturnType<typeof textSource>,
+  comments: CommentsInEditor,
+  memory: MarkMemory,
+): Map<number, Range> | null {
   const lineage = source.lineage();
   const text = view.state.doc.toString();
   // Not bound yet, or typing on its way into the shared text: another call follows.
   if (!source.synced() || !lineage || text.length !== source.text().length) return null;
   const placed = new Map<number, Range>();
   for (const thread of comments.threads) {
-    const at = locate(source.text(), lineage, text, thread);
+    const known = thread.anchor.lineage === lineage ? undefined : memory.anchors.get(thread.id);
+    const at = locate(source.text(), lineage, text, { anchor: known ?? thread.anchor, words: thread.words });
     if (!at) continue;
     placed.set(thread.id, at);
-    if (at.anchor) comments.onMoved(thread.id, at.anchor);
+    if (at.anchor) memory.anchors.set(thread.id, at.anchor);
+    const anchor = at.anchor ?? known;
+    if (anchor && memory.edited) comments.onMoved(thread.id, anchor);
   }
   const ranges = [...placed].sort(([, a], [, b]) => a.from - b.from);
   const drawn = ranges.map(([id, { from, to }]) => {

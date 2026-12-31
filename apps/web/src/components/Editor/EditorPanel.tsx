@@ -11,7 +11,7 @@ import { formatKeymap } from "./formatKeymap";
 import { editorPrefs } from "./editorPrefs";
 import { typstComplete, type ProjectPaths } from "./typstComplete";
 import { useProjectStore } from "@/stores/projectStore";
-import { commentAt, commentMarks, placeMarks, selectedPlace, type CommentPlace, type CommentsInEditor } from "./commentMarks";
+import { commentAt, commentMarks, placeMarks, selectedPlace, type CommentPlace, type CommentsInEditor, type MarkMemory } from "./commentMarks";
 import { jumpHighlight } from "./jumpHighlight";
 import { jumpAnnotation } from "@/lib/jump";
 import type { JumpReplacement } from "./jumpReplacement";
@@ -272,15 +272,18 @@ export const EditorPanel = memo(function EditorPanel({ initialContent, onChange,
     };
   }, [collab, relay]);
 
+  const markMemoryRef = useRef<{ of: typeof collab } & MarkMemory>(null);
   // After the binding effect too: the marks need the shared text in the editor.
   useEffect(() => {
     const view = viewRef.current;
     if (!view || !collab || !comments) return;
     const source = textSource(collab);
+    if (markMemoryRef.current?.of !== collab) markMemoryRef.current = { of: collab, anchors: new Map(), edited: false };
+    const memory = markMemoryRef.current;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const place = () => {
       clearTimeout(timer);
-      const placed = placeMarks(view, source, comments);
+      const placed = placeMarks(view, source, comments, memory);
       const { reveal } = comments;
       if (!placed || !reveal) return;
       comments.onRevealed();
@@ -290,6 +293,7 @@ export const EditorPanel = memo(function EditorPanel({ initialContent, onChange,
       if (reveal.focus) view.focus();
     };
     const later = () => {
+      memory.edited = true;
       clearTimeout(timer);
       timer = setTimeout(place, PLACE_MARKS_MS);
     };
