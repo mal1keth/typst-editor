@@ -96,6 +96,7 @@ pub struct Parser<'a> {
     /// The floats around this place, and whether each has its caption.
     captions: Vec<(usize, bool)>,
     in_float: bool,
+    in_heading: Option<usize>,
     sub_equation: Option<usize>,
     algo: Option<Algo>,
     /// The numbered lists around the text: the number of the item, and its label.
@@ -443,6 +444,7 @@ pub fn parse(project: &Project, main: u16, limits: Limits, start: Instant) -> Pa
         cited: HashSet::new(),
         captions: Vec::new(),
         in_float: false,
+        in_heading: None,
         sub_equation: None,
         algo: None,
         lists: Vec::new(),
