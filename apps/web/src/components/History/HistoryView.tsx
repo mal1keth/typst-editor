@@ -23,6 +23,7 @@ async function loadFileGroups(projectId: string, path: string): Promise<HistoryG
     groupId: e.groupId,
     userId: e.userId,
     displayName: e.displayName,
+    others: e.others,
     avatarUrl: e.avatarUrl,
     source: e.source as HistoryGroup["source"],
     summary: null,

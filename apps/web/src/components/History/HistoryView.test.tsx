@@ -73,6 +73,15 @@ describe("HistoryView", () => {
     expect(rows).toEqual([[], ["1", "1", " ", "same"], ["2", "", "-", "old"], ["", "2", "+", "new"]]);
   });
 
+  it("names everybody who typed in a group, in the list and in one file's history", async () => {
+    vi.mocked(api.history.list).mockResolvedValue([{ ...group("g1", "Ann"), others: ["Bo", "Cy"] }]);
+    vi.mocked(api.history.forFile).mockResolvedValue([{ ...fileEntry, others: ["Di"] }]);
+    await render();
+    expect(host.textContent).toContain("Ann, Bo, Cy");
+    await render({ fileFilter: "main.typ" });
+    expect(host.textContent).toContain("Filed, Di");
+  });
+
   it("loads the diff of a clicked group", async () => {
     await render();
     await click("span", "Bo");

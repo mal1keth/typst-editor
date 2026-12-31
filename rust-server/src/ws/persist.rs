@@ -301,8 +301,13 @@ impl Drop for HistoryGuard {
     }
 }
 
-/// `later` follows `first` on the same document: the old text of the first, the new text of the last.
+/// `later` follows `first` on the same document: the old text of the first, the new text of the last, the editors of both.
 fn merge_saves(first: &mut RecordEdit, later: RecordEdit) {
+    for editor in std::iter::once(later.user_id).chain(later.others) {
+        if editor != first.user_id && !first.others.contains(&editor) {
+            first.others.push(editor);
+        }
+    }
     for f in later.files {
         match first.files.iter_mut().find(|g| g.path == f.path) {
             Some(g) => g.new_content = f.new_content,
@@ -671,6 +676,7 @@ mod tests {
         RecordEdit {
             project_id: "p".into(),
             user_id: Some("u".into()),
+            others: Vec::new(),
             source: EditSource::Edit,
             files: vec![FileChange {
                 path: "a.typ".into(),
@@ -716,6 +722,21 @@ mod tests {
         gate.add_permits(10_000);
         next.await.unwrap();
         wait_history(&st, &[("one\n", "three\n")]).await;
+    }
+
+    /// D-550: saves merged in a full queue keep the names of everybody who typed.
+    #[test]
+    fn merged_saves_keep_every_editor_once() {
+        let by = |user: &str, others: &[Option<&str>]| RecordEdit {
+            user_id: Some(user.into()),
+            others: others.iter().map(|o| o.map(Into::into)).collect(),
+            ..change("a\n", "b\n")
+        };
+        let mut first = by("u", &[Some("v")]);
+        merge_saves(&mut first, by("w", &[Some("u"), None]));
+        merge_saves(&mut first, by("v", &[None]));
+        assert_eq!(first.user_id.as_deref(), Some("u"));
+        assert_eq!(first.others, [Some("v".to_owned()), Some("w".into()), None]);
     }
 
     fn queued_saves(q: &HistoryQueue) -> Vec<RecordEdit> {

@@ -562,7 +562,7 @@ describe("history on save", () => {
     expect(entry).toMatchObject({ userId: user, source: "edit", path: "main.typ", diffType: "modify", before: "Hello world", after: "Hello world!" });
   });
 
-  it("two editors before one save: the entry is the first editor's", async () => {
+  it("two editors before one save: the entry is the first editor's and names the other", async () => {
     const first = createUser(db, "First");
     const second = createUser(db, "Second");
     const projectId = createProject(fast, db, first, { "main.typ": "Hello world" });
@@ -581,6 +581,10 @@ describe("history on save", () => {
     const rows = historyOf(projectId);
     expect(rows).toHaveLength(1);
     expect(rows[0]!.userId).toBe(first);
+    for (const list of ["history", "history/file/main.typ"]) {
+      const res = await fetch(`${fast.baseUrl}/api/projects/${projectId}/${list}`, { headers: { cookie: await authCookie(first) } });
+      expect(await res.json()).toMatchObject([{ userId: first, displayName: "First", others: ["Second"] }]);
+    }
   });
 
   it("an edit that changed nothing (typed and deleted again) records no entry", async () => {

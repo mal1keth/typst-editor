@@ -6,7 +6,7 @@ use axum::extract::{OriginalUri, Path, Query, State};
 use axum::http::HeaderMap;
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use rusqlite::params;
+use rusqlite::{params, Connection};
 use serde_json::{json, Value};
 
 use crate::auth::session::authorize;
@@ -73,6 +73,18 @@ fn author(user_id: &Option<String>, display_name: Option<String>) -> String {
     display_name.filter(|name| !name.is_empty()).unwrap_or_else(|| nameless.to_string())
 }
 
+/// The names of those who typed in a group (in its file `path`, when given) besides its author (D-550).
+fn others(c: &Connection, group_id: &str, path: Option<&str>) -> rusqlite::Result<Vec<String>> {
+    c.prepare_cached(
+        "SELECT e.user_id, u.display_name FROM edit_history h JOIN edit_history_editors e ON e.history_id = h.id \
+         LEFT JOIN users u ON u.id = e.user_id WHERE h.group_id = ?1 AND e.user_id IS NOT h.user_id \
+         AND (?2 IS NULL OR EXISTS (SELECT 1 FROM edit_history_files WHERE history_id = h.id AND file_path = ?2)) \
+         GROUP BY e.user_id ORDER BY MIN(e.rowid)",
+    )?
+    .query_map(params![group_id, path], |r| Ok(author(&r.get(0)?, r.get(1)?)))?
+    .collect()
+}
+
 async fn list_history(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -121,6 +133,7 @@ async fn list_history(
                         "groupId": group_id,
                         "userId": r.get::<_, Option<String>>(1)?,
                         "displayName": author(&r.get(1)?, r.get(6)?),
+                        "others": others(c, &group_id, None)?,
                         "avatarUrl": r.get::<_, Option<String>>(7)?,
                         "source": r.get::<_, String>(2)?,
                         "summary": r.get::<_, Option<String>>(3)?,
@@ -188,8 +201,10 @@ async fn file_history(
             )?;
             let rows: Vec<Value> = stmt
                 .query_map(params![project_id, file_path, limit], |r| {
+                    let group_id: String = r.get(0)?;
                     Ok(json!({
-                        "groupId": r.get::<_, String>(0)?,
+                        "others": others(c, &group_id, Some(&file_path))?,
+                        "groupId": group_id,
                         "userId": r.get::<_, Option<String>>(1)?,
                         "displayName": author(&r.get(1)?, r.get(5)?),
                         "avatarUrl": r.get::<_, Option<String>>(6)?,

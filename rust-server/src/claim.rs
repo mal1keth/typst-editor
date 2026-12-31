@@ -62,6 +62,10 @@ pub async fn claim_guest_projects(
                 "UPDATE edit_history SET user_id = ?1 WHERE user_id = ?2",
                 params![u, g],
             )?;
+            tx.execute(
+                "UPDATE edit_history_editors SET user_id = ?1 WHERE user_id = ?2",
+                params![u, g],
+            )?;
             // The guest's share links, which delete_user_rows deletes: revoked below (D-079).
             let links = tx
                 .prepare("SELECT project_id, id FROM share_links WHERE created_by = ?1")?
@@ -216,7 +220,8 @@ mod tests {
             "INSERT INTO users (id, auth_provider, auth_provider_id, display_name) VALUES
                ('g1', 'guest', 'g1', 'Guest'), ('u1', 'email', 'u1', 'User'), ('g2', 'guest', 'g2', 'Guest');
              INSERT INTO projects (id, name, owner_id) VALUES ('p1', 'A', 'g1'), ('p2', 'B', 'g1');
-             INSERT INTO edit_history (id, project_id, user_id, group_id) VALUES ('h1', 'p1', 'g1', 'x');",
+             INSERT INTO edit_history (id, project_id, user_id, group_id) VALUES ('h1', 'p1', 'g1', 'x');
+             INSERT INTO edit_history_editors VALUES ('h1', 'g1');",
         )
         .await;
     }
@@ -248,6 +253,7 @@ mod tests {
             .await,
             1
         );
+        assert_eq!(count(&st, "SELECT count(*) FROM edit_history_editors WHERE user_id = 'u1'").await, 1);
         assert_eq!(
             count(&st, "SELECT count(*) FROM users WHERE id = 'g1'").await,
             0

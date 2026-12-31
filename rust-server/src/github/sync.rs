@@ -63,6 +63,7 @@ pub async fn record_pull(state: &AppState, project_id: &str, user_id: &str, file
     let edit = RecordEdit {
         project_id: project_id.to_string(),
         user_id: Some(user_id.to_string()),
+        others: Vec::new(),
         source: EditSource::GithubPull,
         files,
         summary,
