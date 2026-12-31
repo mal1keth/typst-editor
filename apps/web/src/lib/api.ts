@@ -140,6 +140,7 @@ export const api = {
         expectLocal: seen.localToken,
         branch,
       }),
+    pushPreview: (projectId: string) => request<GithubPushPreview>(githubPath(projectId, "push/preview")),
     push: (projectId: string, commitMessage: string, opts?: { newBranch: string; openPullRequest: boolean }) =>
       send<GithubPushResult>("POST", githubPath(projectId, "push"), { commitMessage, ...opts }),
     status: (projectId: string) => request<GithubStatus>(githubPath(projectId, "status")),
@@ -301,6 +302,13 @@ export interface GithubPullPreview {
   localSha: string | null;
   localToken: string;
   unpushed: { path: string; action: "update" | "delete" }[];
+}
+
+/** What a push would send. `unifiedDiff` is null for a file that isn't text, is too large or isn't among the first 100. */
+export interface GithubPushPreview {
+  files: { path: string; diffType: "create" | "modify" | "delete"; unifiedDiff: string | null; tooLarge: boolean }[];
+  /** Files too large for GitHub. */
+  skipped: string[];
 }
 
 export interface GithubPushResult {

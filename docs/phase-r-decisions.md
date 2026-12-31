@@ -2687,3 +2687,14 @@ Decision:
    project counts as never pulled (D-411.4, D-415.3) until it is pulled again. This narrows the gap of D-415.7.
 6. The web no longer has its answer for a server without the preview route (D-410.4); every version since has the route.
 Limits: a branch that was force-pushed since the last sync is not noticed; its old files count as pushed, as in a plain pull.
+
+## D-522: A push shows its changes first
+Decision:
+1. `GET .../github/push/preview` lists the files a push would send, as `{"files": [{"path", "diffType": "create"|"modify"|"delete", "unifiedDiff",
+   "tooLarge"}], "skipped"}`. It compares with the last sync, which both kinds of push are based on (the branch's head when the project was never
+   pulled), leaves out what differs only in its line endings (D-905), and has the limits and checks of a pull preview (D-437).
+2. "Push…" in the panel opens a dialog (`PushDialog`) with the files, the history's diff view, the commit message and "Push".
+3. The diffs come in the same answer: the first 100 files, up to 256 KiB each, in the history's slots and time (`text_diffs`). A diff needs the
+   old text, which is a request to GitHub per changed or deleted file, and most of these the push itself makes for the line endings (D-905). A file that
+   isn't text, is larger or comes later is listed without a diff.
+Limits: a push sends the files as they are when "Push" is clicked, so what somebody else typed while the dialog was open goes with it.

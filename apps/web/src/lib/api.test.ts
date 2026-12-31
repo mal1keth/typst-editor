@@ -44,6 +44,7 @@ const requests: [() => Promise<unknown>, string, unknown?][] = [
   [() => api.github.pullPreview("p", "feat/ü&x"), "GET /github/projects/p/github/pull/preview?branch=feat%2F%C3%BC%26x"],
   [() => api.github.pull("p", seen), "POST /github/projects/p/github/pull", { expectRemoteSha: "s", expectLocal: "l" }],
   [() => api.github.pull("p", seen, "b"), "POST /github/projects/p/github/pull", { expectRemoteSha: "s", expectLocal: "l", branch: "b" }],
+  [() => api.github.pushPreview("p"), "GET /github/projects/p/github/push/preview"],
   [() => api.github.push("p", "msg"), "POST /github/projects/p/github/push", { commitMessage: "msg" }],
   [
     () => api.github.push("p", "msg", { newBranch: "b", openPullRequest: true }),

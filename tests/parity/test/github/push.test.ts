@@ -271,3 +271,36 @@ describe('POST /api/github/projects/:id/github/push', () => {
     ]);
   });
 });
+
+describe('GET /api/github/projects/:id/github/push/preview', () => {
+  const ask = (p: string, cookie = ownerCookie) => request(server, 'GET', `/api/github/projects/${p}/github/push/preview`, { cookie });
+
+  it('lists what a push would send and sends nothing', async () => {
+    fake.addRepo('octo/look');
+    const c = fake.commit('octo/look', 'main', { 'main.typ': '= One\n', 'gone.typ': 'bye\n' });
+    const P = linked('Look', 'octo/look', { 'main.typ': '= Two\n', 'pic.png': PNG10 }, c);
+    const start = fake.log.length;
+    const res = await ask(P);
+    expect(res.status).toBe(200);
+    const files = res.json().files as Array<{ path: string; diffType: string; unifiedDiff: string | null; tooLarge: boolean }>;
+    expect([...files].sort(byPath).map((f) => [f.path, f.diffType, f.unifiedDiff?.split('@@\n')[1] ?? null, f.tooLarge])).toEqual([
+      ['gone.typ', 'delete', '-bye\n', false],
+      ['main.typ', 'modify', '-= One\n+= Two\n', false],
+      ['pic.png', 'create', null, false],
+    ]);
+    expect(res.json().skipped).toEqual([]);
+    expect(writes(fake.log.slice(start))).toEqual([]);
+    expect(lastSync(P).s).toBe(c);
+  });
+
+  it('needs write access and a linked project', async () => {
+    const P = linked('Look 2', 'octo/look', {});
+    expect((await ask(P, noTokenCookie)).status).toBe(403);
+    addCollaborator(db, P, N, 'read');
+    expect((await ask(P, noTokenCookie)).status).toBe(403);
+    const unlinked = createProject(server, db, O, {}, { name: 'Unlinked' });
+    expect((await ask(unlinked)).json()).toEqual({ error: 'Project not linked to GitHub' });
+    const failed = linked('Look 3', 'octo/nowhere', {}, 'c');
+    expect((await ask(failed)).json()).toEqual({ error: 'Could not list the changes: Not Found - https://docs.github.com/rest' });
+  });
+});
