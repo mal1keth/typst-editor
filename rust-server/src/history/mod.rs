@@ -5,6 +5,7 @@ pub mod diff;
 mod texts;
 
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -17,6 +18,8 @@ use tokio::sync::Semaphore;
 use crate::db::Db;
 use crate::error::AppError;
 use crate::line_endings::normalize_eol;
+use crate::routes::project_read::is_binary_path;
+use crate::storage::Storage;
 
 const MIB: u64 = 1024 * 1024;
 static REGULAR_BUDGET: AtomicU64 = AtomicU64::new(64 * MIB);
@@ -62,9 +65,6 @@ type ColdHook = Box<dyn Fn(&rusqlite::Connection) + Send>;
 /// Test seam: runs between a cold computation and the store of its result.
 #[cfg(test)]
 static COLD_HOOK: Mutex<Option<ColdHook>> = Mutex::new(None);
-/// Test counter: candidate queries issued by the prune.
-#[cfg(test)]
-static CANDIDATE_QUERIES: AtomicU64 = AtomicU64::new(0);
 
 /// The bytes of one project's edit history (D-444.2, D-446.6): per entry 256 + summary + for each file
 /// its path and diff, and the stored texts. Computed once per project per process, then kept exact by `record_edit` and the
@@ -165,9 +165,9 @@ fn delete_entry(conn: &Connection, id: &str) -> rusqlite::Result<u64> {
 }
 
 /// Delete the oldest history entries of a project once its history bytes exceed its budget, until they
-/// are at most 90 % of it (D-446.6), those of share-link visitors without an account first (D-507.4);
-/// never the entry `keep_entry_id` (D-444.1). Candidates come 64 at a time, in the order of the index and each batch
-/// after the last. Returns how many entries were deleted.
+/// are at most 90 % of it (D-446.6); the entry `keep_entry_id` stays (D-444.1). First go those of visitors without an
+/// account, then each time the oldest of whoever holds more, the owner or everybody else (D-511.3): it ends early
+/// when that is the entry that stays. Returns how many entries were deleted.
 pub(crate) fn prune_project(
     conn: &rusqlite::Connection,
     project_id: &str,
@@ -184,35 +184,42 @@ pub(crate) fn prune_project(
         return Ok(0);
     }
     let target = budget.saturating_mul(9) / 10;
-    let mut deleted = 0;
-    for visitors in [true, false] {
-        let mut last = (String::new(), 0i64);
-        while bytes > target {
-            #[cfg(test)]
-            CANDIDATE_QUERIES.fetch_add(1, Ordering::Relaxed);
-            let batch: Vec<(String, String, i64)> = conn
-                .prepare_cached(
-                    "SELECT id, created_at, rowid FROM edit_history WHERE project_id = ?1 AND id != ?2 AND (user_id IS NULL) = ?3 \
-                     AND (created_at, rowid) > (?4, ?5) ORDER BY created_at, rowid LIMIT 64",
-                )?
-                .query_map(params![project_id, keep_entry_id, visitors, last.0, last.1], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-                })?
-                .collect::<rusqlite::Result<_>>()?;
-            if batch.is_empty() {
-                break;
-            }
-            for (id, created_at, rowid) in batch {
-                if bytes <= target {
-                    break;
-                }
-                let freed = delete_entry(conn, &id)?;
-                bytes = bytes.saturating_sub(freed);
-                cache_update(conn, project_id, |v| v.saturating_sub(freed));
-                deleted += 1;
-                last = (created_at, rowid);
-            }
+    // 0 for a visitor, 1 for the owner, 2 for everybody else.
+    let side = "(CASE WHEN h.user_id IS NULL THEN 0 ELSE 2 - (h.user_id = p.owner_id) END)";
+    let from = "FROM edit_history h JOIN projects p ON p.id = h.project_id AND p.id = ?1";
+    let newest_first = format!(
+        "SELECT {side}, h.id, {ENTRY_OVERHEAD} + length(CAST(COALESCE(h.summary, '') AS BLOB)) + (\
+           SELECT COALESCE(SUM(length(CAST(file_path AS BLOB)) + length(CAST(COALESCE(unified_diff, '') AS BLOB))), 0) \
+           FROM edit_history_files WHERE history_id = h.id) \
+         {from} ORDER BY h.id = ?2 DESC, h.created_at DESC, h.rowid DESC"
+    );
+    let mut texts = conn.prepare(
+        "SELECT t.id, length(t.data) FROM edit_history_files f JOIN history_texts t ON t.id IN (f.before_id, f.after_id) \
+         WHERE f.history_id = ?1",
+    )?;
+    // What each side holds, and what it stops holding with each entry when all its older ones are gone.
+    let (mut held, mut seen) = ([0u64; 3], HashSet::new());
+    let mut entries: [Vec<(String, u64)>; 3] = Default::default();
+    for row in conn.prepare(&newest_first)?.query_map([project_id, keep_entry_id], |r| Ok((r.get::<_, u8>(0)?, r.get(1)?, r.get::<_, i64>(2)?)))? {
+        let (side, id, mut own): (_, String, _) = row?;
+        for text in texts.query_map([&id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))? {
+            let (text, size) = text?;
+            own += if seen.insert((side, text)) { size } else { 0 };
         }
+        held[side as usize] += own as u64;
+        if id != keep_entry_id {
+            entries[side as usize].push((id, own as u64));
+        }
+    }
+    let mut deleted = 0;
+    while bytes > target {
+        let side = if held[0] > 0 { 0 } else { 1 + usize::from(held[2] >= held[1]) };
+        let Some((id, own)) = entries[side].pop() else { break };
+        held[side] -= own;
+        let freed = delete_entry(conn, &id)?;
+        bytes = bytes.saturating_sub(freed);
+        cache_update(conn, project_id, |v| v.saturating_sub(freed));
+        deleted += 1;
     }
     Ok(deleted)
 }
@@ -301,6 +308,51 @@ fn bounded(patch: String) -> (Option<String>, usize) {
     (Some(patch), 0)
 }
 
+/// The text one entry may read: about four times what it may store, which is how far text compresses.
+const ENTRY_TEXT_MAX: u64 = 64 * MIB;
+
+/// `summary` with the note, which `read_group` looks for, that so many bytes are not in the history.
+pub fn not_kept(summary: Option<String>, bytes: u64) -> Option<String> {
+    if bytes == 0 {
+        return summary;
+    }
+    let note = format!("(large change, {} KiB not kept)", bytes.div_ceil(1024));
+    Some(summary.map_or(note.clone(), |s| format!("{s} {note}")))
+}
+
+/// What happens to the project's `files` when each is replaced by the file beside it, or removed (None), and the bytes
+/// of text that can't be recorded (D-511): too many, not UTF-8, or not readable. The files that lose something come first,
+/// and the smallest first: what doesn't fit is then the largest.
+pub fn file_changes(st: &Storage, id: &str, files: Vec<(String, Option<PathBuf>)>) -> (Vec<FileChange>, u64) {
+    let mut sized = Vec::with_capacity(files.len());
+    for (path, new) in files {
+        // An error is a file where one of the path's folders will be; that file is in the list itself.
+        let old = st.file_size(id, &path).ok().flatten();
+        let size = old.unwrap_or(0) + new.as_ref().and_then(|f| f.metadata().ok()).map_or(0, |m| m.len());
+        sized.push((old.is_none(), size, path, new));
+    }
+    sized.sort();
+    let (mut left, mut lost, mut changes) = (ENTRY_TEXT_MAX, 0, Vec::new());
+    for (is_new, size, path, new) in sized {
+        let diff_type = match (is_new, &new) {
+            (true, _) => DiffType::Create,
+            (false, Some(_)) => DiffType::Modify,
+            (false, None) => DiffType::Delete,
+        };
+        let text = |file: PathBuf| if size <= left { String::from_utf8(std::fs::read(file).ok()?).ok() } else { None };
+        let old_content = st.file_path(id, &path).ok().filter(|_| !is_new).and_then(text);
+        let new_content = new.and_then(text);
+        let read = [&old_content, &new_content].into_iter().flatten().map(|t| t.len() as u64).sum::<u64>();
+        left = left.saturating_sub(read);
+        let missing = if is_binary_path(&path) { 0 } else { size.saturating_sub(read) };
+        lost += missing;
+        if diff_type == DiffType::Delete || missing > 0 || old_content.is_some() || new_content.is_some() {
+            changes.push(FileChange { path, diff_type, old_content, new_content });
+        }
+    }
+    (changes, lost)
+}
+
 /// history.ts `recordEdit` (N9, D-904): both sides normalised to "\n"; a modify whose sides are
 /// then equal is dropped.
 fn normalize_files(files: Vec<FileChange>) -> Vec<FileChange> {
@@ -311,7 +363,7 @@ fn normalize_files(files: Vec<FileChange>) -> Vec<FileChange> {
             new_content: f.new_content.map(|c| normalize_eol(&c)),
             ..f
         })
-        .filter(|f| !(f.diff_type == DiffType::Modify && f.old_content == f.new_content))
+        .filter(|f| !(f.diff_type == DiffType::Modify && f.old_content.is_some() && f.old_content == f.new_content))
         .collect()
 }
 
@@ -447,6 +499,8 @@ struct Entry {
 fn prepare(edit: &RecordEdit, hashes: &[[Option<Hash>; 2]], plan: Plan) -> Result<Entry, AppError> {
     let Plan { group_id, previous, stored, mut room } = plan;
     let (mut new_texts, mut files, mut dropped) = (HashMap::new(), Vec::new(), 0usize);
+    // Many files with no room for their texts must not add up to more than one entry may take either.
+    let mut diff_room = room.max(MAX_DIFF_BYTES as u64);
     for (f, hashes) in edit.files.iter().zip(hashes) {
         let mut fresh = Vec::new();
         let mut size = 0;
@@ -466,15 +520,14 @@ fn prepare(edit: &RecordEdit, hashes: &[[Option<Hash>; 2]], plan: Plan) -> Resul
             files.push((true, None));
         } else {
             let (diff, n) = unified_diff(f);
-            dropped += n;
-            files.push((false, diff));
+            let len = diff.as_ref().map_or(0, String::len);
+            let fits = len as u64 <= diff_room;
+            diff_room -= if fits { len as u64 } else { 0 };
+            dropped += if fits { n } else { len };
+            files.push((false, diff.filter(|_| fits)));
         }
     }
-    let mut summary = edit.summary.clone().filter(|s| !s.is_empty());
-    if dropped > 0 {
-        let note = format!("(large change, {} KiB not kept)", dropped.div_ceil(1024));
-        summary = Some(summary.map_or(note.clone(), |s| format!("{s} {note}")));
-    }
+    let summary = not_kept(edit.summary.clone().filter(|s| !s.is_empty()), dropped as u64);
     let previous_diff = match (&previous, &edit.files[..]) {
         (Some(Previous { interrupted: Some((before, after)), .. }), [f]) => diff_of(&f.path, before.as_deref(), Some(after))?,
         _ => None,
@@ -593,8 +646,10 @@ pub async fn group_files(db: &Db, project_id: String, group_id: String, path: Op
             .into_iter()
             .map(|(mut file, texts, mut diffs)| {
                 if let Some([before, after]) = texts {
+                    // The other text of a file that was replaced could not be kept.
+                    let half = file.diff_type == "modify" && before.is_some() != after.is_some();
                     let in_time = started.elapsed() < GROUP_DIFFS_MAX;
-                    let diff = if in_time { diff_of(&file.path, before.as_deref(), after.as_deref())? } else { None };
+                    let diff = if in_time && !half { diff_of(&file.path, before.as_deref(), after.as_deref())? } else { None };
                     file.too_large |= diff.is_none();
                     diffs.extend(diff);
                 }
@@ -675,17 +730,22 @@ pub(crate) fn kept_texts(conn: &Connection) -> Vec<(Option<String>, Option<Strin
     ids.into_iter().map(|(before, after)| (text(before), text(after))).collect()
 }
 
+/// Held by tests that change the budgets, which are process-wide, and by those that look at what was kept.
+#[cfg(test)]
+pub(crate) fn test_lock() -> MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 #[cfg(test)]
 #[allow(clippy::await_holding_lock)] // the test lock is held on purpose
 mod tests {
     use super::*;
     use rusqlite::Connection;
 
-    static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
     /// The byte cache is process-wide and the tests share project ids: one test at a time.
     fn db() -> (tempfile::TempDir, Db, std::sync::MutexGuard<'static, ()>) {
-        let guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = test_lock();
         forget_project_history_bytes("p");
         forget_project_history_bytes("pg");
         let dir = tempfile::tempdir().unwrap();
@@ -981,7 +1041,7 @@ mod tests {
     }
 
     #[test]
-    fn ten_thousand_entries_prune_without_a_full_scan() {
+    fn ten_thousand_entries_are_pruned_to_the_budget() {
         let (_d, db, _g) = db();
         db.call_blocking(|c| {
             forget_project_history_bytes("p");
@@ -1000,12 +1060,9 @@ mod tests {
             c.execute_batch("COMMIT")?;
             let entry = 256 + 5 + 2;
             assert_eq!(project_history_bytes(c, "p")?, 10_000 * entry);
-            CANDIDATE_QUERIES.store(0, Ordering::Relaxed);
             let budget = 9_000 * entry; // prune to 8100 entries: 1900 deletions
             let n = prune_project(c, "p", budget, 1, "none")?;
             assert_eq!(n, 1900);
-            let queries = CANDIDATE_QUERIES.load(Ordering::Relaxed);
-            assert!((29..=31).contains(&queries), "{queries}");
             assert_eq!(project_history_bytes(c, "p")?, 8100 * entry);
             Ok(())
         })
@@ -1190,6 +1247,106 @@ mod tests {
         .unwrap();
     }
 
+    /// D-511.3: neither the owner nor everybody else with an account pushes out the other's entries.
+    #[test]
+    fn whoever_holds_more_of_the_history_gives_up_the_oldest_entry() {
+        let (_d, db, _g) = db();
+        db.call_blocking(|c| {
+            c.execute("INSERT INTO users (id, auth_provider_id, display_name) VALUES ('v', 'v', 'V')", [])?;
+            // Entries by the owner (u), another account (v) and a visitor (-), oldest first; which are left.
+            let left = |users: &str, entries: u64| {
+                c.execute_batch("DELETE FROM edit_history_files; DELETE FROM edit_history").unwrap();
+                seed(c, "p", users.len(), 100);
+                for (i, user) in users.chars().enumerate() {
+                    let sql = "UPDATE edit_history SET user_id = NULLIF(?1, '-') WHERE id = ?2";
+                    c.execute(sql, params![user.to_string(), format!("p-h{i}")]).unwrap();
+                }
+                prune_project(c, "p", (entries * 361 * 10).div_ceil(9), 1, &format!("p-h{}", users.len() - 1)).unwrap();
+                ids(c, "p").iter().map(|id| id["p-h".len()..].to_string()).collect::<Vec<_>>().join(" ")
+            };
+            // Somebody else writes a lot: the owner's old entries stay, however often that goes on.
+            assert_eq!(left("uuvvvvvvv", 4), "0 1 7 8");
+            // The owner writes a lot: the co-author's old entries stay.
+            assert_eq!(left("vvuuuuuuu", 4), "0 1 7 8");
+            // Visitors go first, newer or not.
+            assert_eq!(left("uv--uv-u", 5), "0 1 4 5 7");
+            // The one just recorded stays, and doesn't push out others for its size.
+            assert_eq!(left("uuv", 1), "1 2");
+            assert_eq!(left("uvu", 1), "2");
+            assert_eq!(left("uv--", 1), "0 1 3");
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    /// D-511.3: what the owner gives up counts for the owner, also when the other's entry holds the same texts.
+    #[tokio::test]
+    async fn somebody_who_deletes_the_owners_folder_leaves_the_owner_a_share() {
+        let (_d, db, _g) = db();
+        db.call_blocking(|c| Ok(c.execute("INSERT INTO users (id, auth_provider_id, display_name) VALUES ('v', 'v', 'V')", [])?)).unwrap();
+        let text = |n: usize| (0..200).map(|i| texts::hash(&format!("{n} {i}"))).map(|h| format!("{h:?}\n")).collect::<String>();
+        let record = |user: &str, files| record_edit(&db, RecordEdit { user_id: Some(user.into()), ..edit(files) }, None);
+        for n in 0..8 {
+            record("u", vec![FileChange { old_content: None, ..modify(&format!("ch/{n}.typ"), "", &text(n)) }]).await.unwrap();
+        }
+        for n in 10..18 {
+            record("u", vec![modify("main.typ", &text(n), &text(n + 1))]).await.unwrap();
+        }
+        // 17 texts, and 4 more in the entry that deletes the first 8.
+        let held = db.call_blocking(|c| Ok(project_history_bytes(c, "p")?)).unwrap();
+        REGULAR_BUDGET.store(held * 20 / 17, Ordering::Relaxed);
+        record("v", (0..8).chain(20..24).map(|n| delete(&format!("ch/{n}.typ"), &text(n))).collect()).await.unwrap();
+        REGULAR_BUDGET.store(64 * MIB, Ordering::Relaxed);
+        db.call_blocking(|c| {
+            let owners = "SELECT COUNT(*) FROM edit_history WHERE user_id = 'u'";
+            let left = c.query_row(owners, [], |r| r.get::<_, i64>(0))?;
+            assert!((10..16).contains(&left), "{left}");
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    /// The text that a file which isn't text replaced can be put back, but there is no diff to show.
+    #[tokio::test]
+    async fn a_change_with_one_text_missing_is_not_shown_as_emptying_the_file() {
+        let (_d, db, _g) = db();
+        record_edit(&db, edit(vec![FileChange { new_content: None, ..modify("main.typ", "a\n", "") }]), None).await.unwrap();
+        let shown = &diffs(&db).await[0];
+        assert!(shown.too_large && shown.diff.is_none() && shown.before.is_some());
+    }
+
+    /// D-511.2: one entry takes a bounded part of the budget however many files it has, and says what is missing.
+    #[tokio::test]
+    async fn an_entry_of_many_files_is_bounded() {
+        let (_d, db, _g) = db();
+        REGULAR_BUDGET.store(4, Ordering::Relaxed);
+        let files = (0..5).map(|i| delete(&format!("{i}.typ"), &"line of text\n".repeat(8_000))).collect();
+        record_edit(&db, edit(files), None).await.unwrap();
+        REGULAR_BUDGET.store(64 * MIB, Ordering::Relaxed);
+        db.call_blocking(|c| {
+            let sql = "SELECT COUNT(unified_diff), COUNT(*), h.summary LIKE '%KiB not kept)' FROM edit_history_files JOIN edit_history h";
+            assert_eq!(c.query_row(sql, [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?, (2, 5, true));
+            Ok(())
+        })
+        .unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let st = Storage::new(dir.path());
+        for (path, mib) in [("big.csv", 40), ("half.csv", 30), ("small.typ", 0)] {
+            st.write_file("p", path, b"").unwrap();
+            let file = std::fs::File::options().write(true).open(st.file_path("p", path).unwrap()).unwrap();
+            file.set_len(mib * MIB).unwrap();
+        }
+        let all = ["big.csv", "half.csv", "small.typ"].map(|p| (p.to_owned(), None)).to_vec();
+        let (changes, skipped) = file_changes(&st, "p", all);
+        let kept: Vec<_> = changes.iter().map(|c| (c.path.as_str(), c.old_content.is_some())).collect();
+        assert_eq!((kept, skipped), (vec![("small.typ", true), ("half.csv", true), ("big.csv", false)], 40 * MIB));
+        // One that is replaced and doesn't fit is still named.
+        let replaced = vec![("big.csv".to_owned(), st.file_path("p", "big.csv").ok())];
+        let (changes, skipped) = file_changes(&st, "p", replaced);
+        assert_eq!((normalize_files(changes).len(), skipped), (1, 80 * MIB));
+    }
+
     /// The edit is planned, something else is recorded, then the plan is written.
     async fn written_after(db: &Db, planned: RecordEdit, meanwhile: RecordEdit) -> bool {
         let hashes: Vec<_> = planned.files.iter().map(|f| [&f.old_content, &f.new_content].map(|t| t.as_deref().map(texts::hash))).collect();
@@ -1291,7 +1448,7 @@ mod tests {
     async fn existing_history_survives_the_migration() {
         const PROJECTS: usize = 4;
         const ENTRIES: usize = 1200;
-        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _g = test_lock();
         let dir = tempfile::tempdir().unwrap();
         let conn = Connection::open(dir.path().join("db.sqlite")).unwrap();
         crate::db::schema::run(&conn, &crate::db::schema::MIGRATIONS[..4]).unwrap();
