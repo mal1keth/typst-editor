@@ -43,7 +43,7 @@ const PDF_LOAD_MS = 40_000;
 
 /** Start downloading every @preview package the project's text files import. */
 function prefetchPackagesOf(data: FilesAll) {
-  packages.prefetch(data.files.flatMap((f) => (f.binary ? [] : scanPackageImports(f.content!))));
+  packages.prefetch(data.files.flatMap((f) => (f.binary ? [] : scanPackageImports(f.content))));
 }
 
 const jump = createJumpState();
@@ -359,8 +359,8 @@ async function doMount(
   for (const path of loaded.keys()) if (!files.has(path)) c.unmapShadow("/" + path);
   for (const { path, content, binary } of files.values()) {
     if (!binary) {
-      c.addSource("/" + path, content!);
-      jump.setSource(path, content!);
+      c.addSource("/" + path, content);
+      jump.setSource(path, content);
       continue;
     }
     const bytes = content === undefined ? fetched.get(path) : await base64ToBytes(content);

@@ -1,6 +1,6 @@
 export interface FilesAll {
-  /** `content` is text, or base64 of a binary file; a binary file has none in a list asked for with `?binaries=listed`, but a version. */
-  files: Array<{ path: string; content?: string; binary: boolean; version?: string }>;
+  /** A binary file's `content` is base64; with `?binaries=listed` there is none. */
+  files: Array<{ path: string; version?: string } & ({ binary: false; content: string } | { binary: true; content?: string })>;
   /** Binary files left out because they are larger than maxBinaryBytes. Both are missing from a server before D-506. */
   tooLarge?: string[];
   maxBinaryBytes?: number;
