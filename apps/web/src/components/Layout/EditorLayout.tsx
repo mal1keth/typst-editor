@@ -9,6 +9,9 @@ import { FileTree } from "@/components/FileTree/FileTree";
 import { OutlinePanel } from "@/components/Outline/OutlinePanel";
 import { NO_SEARCH, SearchPanel } from "@/components/Search/SearchPanel";
 import { GitHubPanel } from "@/components/GitHub/GitHubPanel";
+import { CommentsPanel } from "@/components/Comments/CommentsPanel";
+import type { CommentPlace, CommentsInEditor } from "@/components/Editor/commentMarks";
+import { useComments } from "@/hooks/useComments";
 import { ShareDialog } from "@/components/Share/ShareDialog";
 import { ExportDialog } from "./ExportDialog";
 import { HistoryView } from "@/components/History/HistoryView";
@@ -178,6 +181,7 @@ export function EditorLayout({
   } = useProjectStore();
 
   const [showGitHub, setShowGitHub] = useState(false);
+  const [showComments, setShowComments] = useState(false);
   const [showShare, setShowShare] = useState(false);
   const [connected, setConnected] = useState(false);
   const [presenceUsers, setPresenceUsers] = useState<PresenceUser[]>([]);
@@ -649,7 +653,13 @@ export function EditorLayout({
   const handleShare = useCallback(() => setShowShare(true), []);
   // The panel is in the file pane: with that folded, it isn't shown yet.
   const handleToggleGitHub = useCallback(() => {
+    setShowComments(false);
     setShowGitHub(prev => sidebarCollapsed || !prev);
+    setSidebarCollapsed(false);
+  }, [sidebarCollapsed]);
+  const handleToggleComments = useCallback(() => {
+    setShowGitHub(false);
+    setShowComments(prev => sidebarCollapsed || !prev);
     setSidebarCollapsed(false);
   }, [sidebarCollapsed]);
   const handleToggleCompilerOutput = useCallback(() => setShowCompilerOutput(prev => !prev), []);
@@ -914,6 +924,42 @@ export function EditorLayout({
     },
     [popup, narrow, hidePreview, setMobileView, showInPreview],
   );
+
+  const mayComment = !readOnly && !templateSlug && loadedKey === loadKey;
+  const comments = useComments(projectId, shareToken, mayComment, activeCollab);
+  const { threads, move: onMoved } = comments;
+  const [selectedThread, setSelectedThread] = useState<number | null>(null);
+  const [reveal, setReveal] = useState<CommentsInEditor["reveal"]>(null);
+  const [draft, setDraft] = useState<(CommentPlace & { path: string }) | null>(null);
+  const [placed, setPlaced] = useState<number[]>([]);
+  const onPlaced = useCallback((ids: number[]) => setPlaced((now) => (String(now) === String(ids) ? now : ids)), []);
+  /** The selection gets a new comment; otherwise the list opens, at the thread the cursor is in. */
+  const onComment = useCallback(() => {
+    const path = useProjectStore.getState().activeFilePath;
+    const { place, thread } = editorHandleRef.current?.commentTarget() ?? { place: null, thread: null };
+    setDraft(place && path ? { ...place, path } : null);
+    setSelectedThread(thread);
+    setShowGitHub(false);
+    setShowComments(true);
+    setSidebarCollapsed(false);
+  }, []);
+  const commentsInEditor = useMemo(
+    () =>
+      mayComment
+        ? {
+            threads: threads.filter((t) => t.path === activeFilePath && !t.resolved),
+            selected: showComments ? selectedThread : null,
+            reveal,
+            onRevealed: () => setReveal(null),
+            onPick: setSelectedThread,
+            onComment,
+            onPlaced,
+            onMoved,
+          }
+        : undefined,
+    [mayComment, threads, activeFilePath, showComments, selectedThread, reveal, onComment, onPlaced, onMoved],
+  );
+
   const goToSource = (path: string, offset: number, compiledText: string) => {
     closeNarrowPane();
     if (narrow) setMobileView("code");
@@ -1016,6 +1062,9 @@ export function EditorLayout({
         onCompileModeChange={setCompileMode}
         onCompile={triggerCompile}
         onHistory={!readOnly ? handleToggleHistory : undefined}
+        onComments={mayComment ? handleToggleComments : undefined}
+        showingComments={showComments && !sidebarCollapsed}
+        openComments={threads.filter((t) => !t.resolved).length}
         onFind={activeFilePath && !activeBinary && !showHistory ? handleFind : undefined}
         filePaneCollapsed={sidebarCollapsed}
         onToggleFilePane={toggleFilePane}
@@ -1139,7 +1188,7 @@ export function EditorLayout({
           <>
             <Panel id="sidebar" order={1} defaultSize={sidebarSize} minSize={10} maxSize={30}>
               <div id={FILE_PANE_ID} className="flex h-full flex-col bg-ground">
-                {!showHistory && !(showGitHub && !readOnly) && (
+                {!showHistory && !((showGitHub || showComments) && !readOnly) && (
                   <SegmentedControl
                     label="Side panel"
                     options={filePaneTabs}
@@ -1178,6 +1227,31 @@ export function EditorLayout({
                         }
                       }}
                       onPullComplete={reloadPulledProject}
+                    />
+                  ) : showComments && mayComment ? (
+                    <CommentsPanel
+                      projectId={projectId}
+                      shareToken={shareToken}
+                      comments={comments}
+                      activeFilePath={activeFilePath}
+                      paths={allFiles.filter((f) => !f.isDirectory).map((f) => f.path)}
+                      placed={placed}
+                      selected={selectedThread}
+                      onSelect={setSelectedThread}
+                      onShow={(thread) => {
+                        setSelectedThread(thread.id);
+                        setShowHistory(false);
+                        closeNarrowPane();
+                        showCode();
+                        if (thread.path !== activeFilePath) handleOpenFile(thread.path);
+                        setReveal({ id: thread.id, focus: !narrow });
+                      }}
+                      draft={draft}
+                      onDraftEnd={() => setDraft(null)}
+                      onClose={() => {
+                        setShowComments(false);
+                        closeNarrowPane();
+                      }}
                     />
                   ) : filePaneTab === "outline" && !showHistory ? (
                     <OutlinePanel
@@ -1343,6 +1417,7 @@ export function EditorLayout({
                     onShowInPreview={handleShowInPreview}
                     otherReferences={otherReferences}
                     projectFonts={fonts.families}
+                    comments={commentsInEditor}
                     onPasteFiles={!readOnly && !shareToken && !templateSlug ? handlePasteFiles : undefined}
                   />
                   )}

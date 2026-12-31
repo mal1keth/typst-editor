@@ -232,9 +232,11 @@ interface Props {
   projectFonts?: string[];
   /** Scrolls the preview to this offset of the open file. */
   onShowInPreview?: (offset: number, getText: () => string) => void;
+  /** Writes a comment for the others on the selection. */
+  onComment?: () => void;
 }
 
-export function FormatBar({ getView, otherReferences, projectFonts = [], onShowInPreview }: Props) {
+export function FormatBar({ getView, otherReferences, projectFonts = [], onShowInPreview, onComment }: Props) {
   const barRef = useRef<HTMLDivElement>(null);
   const [active, setActive] = useState(0);
   const [menu, setMenu] = useState<MenuState | null>(null);
@@ -540,6 +542,15 @@ export function FormatBar({ getView, otherReferences, projectFonts = [], onShowI
             <path d="M4.25 13 7.75 3M8.25 13l3.5-10" />
           </svg>,
         )}
+        {onComment &&
+          cell(
+            "Comment on the selection",
+            IS_MAC ? "⌥⌘M" : "Ctrl+Alt+M",
+            onComment,
+            <svg {...ICON}>
+              <path d="M2.75 3.25h10.5v7.5H8l-2.75 2.5v-2.5h-2.5z" />
+            </svg>,
+          )}
         {onShowInPreview &&
           cell(
             "Show cursor in preview",

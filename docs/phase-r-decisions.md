@@ -2772,3 +2772,18 @@ Limits: a damaged font that draws wrong letters is not noticed. Replacing a font
 that someone else uploads shows here once this tab loads the file list again, as with images. Each time a font in use is replaced, the
 compiler keeps the old one's bytes until the page is reloaded. The pictures of templates in the gallery are made by the server, without the
 template's own fonts; no template has any.
+
+## D-541: Comments on text, in the app
+Decision:
+1. A passage is found by its anchor while the document has the anchor's lineage: from its first to its last character, or what is left between them.
+   Text typed inside belongs to it, text typed at its edges doesn't. With nothing left there is no mark, and the thread stays in the list.
+2. Under another lineage, or with nothing left, it is found by its words: only where they stand together with the text that was around them, once in the
+   file, and with at least 64 characters of such text (or if it is the whole file). Anything less certain gets no mark: none is better than one on the wrong text.
+3. A tab that finds a passage where the stored anchor doesn't lead stores the new one, each only once. That is so for a new lineage, and after an undo of a
+   deletion: Yjs gives the text new ids, and only the tab that undid it knows which.
+4. A passage that has become over 2,000 characters longer than its words is not taken from the anchor. An outside change replaces everything from the first to
+   the last difference, so a comment's last character can end up behind a text that is not its own.
+5. The list is in the file pane, as GitHub is, with the open file's threads first and in the order of its text. The marks are one CodeMirror extension, placed
+   anew half a second after typing stops and moved with the text until then. Comments are shown as plain text.
+Limits: with a new lineage and changed text near it, a passage loses its mark for good. A reply being written is lost when the list is closed or somebody deletes
+its thread. A comment covers at most 2,000 characters of a longer selection.
