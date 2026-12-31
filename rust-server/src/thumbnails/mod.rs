@@ -247,6 +247,7 @@ mod tests {
         assert_eq!(r, "typst exited with exit status: 1");
         assert_eq!(failure_reason(&RenderError::TimedOut(Duration::from_secs(20))), "timed out after 20 s");
         assert_eq!(failure_reason(&RenderError::TimedOut(Duration::from_millis(150))), "timed out after 0.15 s");
+        assert_eq!(failure_reason(&RenderError::OutOfMemory), "needed more than 1024 MB of memory");
     }
 
     #[test]
@@ -314,7 +315,7 @@ mod tests {
 
     /// The stand-in for Typst is `sh`, which runs the project's file "compile".
     #[tokio::test]
-    async fn a_render_that_ran_out_of_time_is_tried_again_twice() {
+    async fn only_a_render_that_ran_out_of_time_is_tried_again() {
         let dir = tempfile::tempdir().unwrap();
         let data = dir.path().to_string_lossy().into_owned();
         let env = move |k: &str| match k {
@@ -329,12 +330,15 @@ mod tests {
             .call_blocking(|c| {
                 c.execute_batch(
                     "INSERT INTO users (id, auth_provider_id, display_name) VALUES ('u', 'u', 'U');
-                     INSERT INTO projects (id, name, owner_id, is_template, template_slug) VALUES ('fails', 'F', 'u', 1, 'fails'), ('hangs', 'H', 'u', 1, 'hangs');",
+                     INSERT INTO projects (id, name, owner_id, is_template, template_slug) VALUES ('fails', 'F', 'u', 1, 'fails'), ('hangs', 'H', 'u', 1, 'hangs'), ('grows', 'G', 'u', 1, 'grows');",
                 )?;
                 Ok(())
             })
             .unwrap();
-        for (slug, end) in [("fails", "exit 1"), ("hangs", "exec sleep 60")] {
+        // Ends as Typst does at the limit, once it has one. Without a limit it would hang, and run three times.
+        let grows = r#"until [ "$(ulimit -v) $(ulimit -c)" = "1048576 0" ]; do sleep 0.01; done; echo "memory allocation of 8 bytes failed" >&2; kill -ABRT $$"#;
+        let grows = if cfg!(target_os = "linux") { grows } else { "exit 1" };
+        for (slug, end) in [("fails", "exit 1"), ("grows", grows), ("hangs", "exec sleep 60")] {
             let project = dir.path().join("projects").join(slug);
             std::fs::create_dir_all(&project).unwrap();
             std::fs::write(project.join("compile"), format!("echo run >> runs; {end}")).unwrap();
@@ -348,7 +352,12 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         tokio::time::sleep(Duration::from_millis(1500)).await;
-        assert_eq!((runs("fails"), runs("hangs")), (1, 3));
+        assert_eq!((runs("fails"), runs("grows"), runs("hangs")), (1, 1, 3));
+        if cfg!(target_os = "linux") {
+            let project = dir.path().join("projects/grows");
+            let end = render::run_typst(&st.config, &["compile".into()], &project, &dir.path().join("packages")).await;
+            assert!(matches!(end, Err(RenderError::OutOfMemory)), "{end:?}");
+        }
         // A change that waits for its own render is not put off.
         t.schedule("hangs", Duration::from_secs(60));
         let waiting = lock(&t.inner.generations)["hangs"];

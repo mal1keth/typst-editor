@@ -435,6 +435,8 @@ export interface HistoryGroup {
   groupId: string;
   userId: string | null;
   displayName: string;
+  /** Who typed in it besides `displayName`; an older server doesn't say. */
+  others?: string[];
   avatarUrl: string | null;
   source: "edit" | "github_pull" | "file_create" | "file_delete" | "revert";
   summary: string | null;
@@ -463,6 +465,8 @@ export interface HistoryFileEntry {
   groupId: string;
   userId: string | null;
   displayName: string;
+  /** Who typed in it besides `displayName`; an older server doesn't say. */
+  others?: string[];
   avatarUrl: string | null;
   source: string;
   diffType: string;

@@ -266,6 +266,8 @@ pub struct RecordEdit {
     pub project_id: String,
     /// None: somebody who came through a share link without an account.
     pub user_id: Option<String>,
+    /// Who else typed what this edit records (D-550). The entry stays `user_id`'s in everything but the names shown.
+    pub others: Vec<Option<String>>,
     pub source: EditSource,
     pub files: Vec<FileChange>,
     pub summary: Option<String>,
@@ -381,7 +383,13 @@ pub async fn record_edit(db: &Db, mut edit: RecordEdit, group: Option<String>) -
         // Compressing and diffing run without the database lock; if the entry or a text they rest on is gone
         // by the time of the write, start over.
         for _ in 0..3 {
-            let plan = db.call_blocking(|c| Ok(plan(c, &edit, &hashes, group.as_deref())?))?;
+            let plan = db.call_blocking(|c| {
+                // An account gone meanwhile (a guest who signed in): the entry is a visitor's.
+                if !known(c, &edit.user_id)? {
+                    edit.user_id = None;
+                }
+                Ok(plan(c, &edit, &hashes, group.as_deref())?)
+            })?;
             let entry = prepare(&edit, &hashes, plan)?;
             let written = db.call_blocking(|c| {
                 let done = write(c, &edit, &hashes, &entry);
@@ -423,6 +431,11 @@ struct Plan {
 /// Text deleted by accident must stay reachable: a save that halves the file ends what its group's last entry covers.
 fn halved(edit: &RecordEdit) -> bool {
     matches!(&edit.files[..], [FileChange { old_content: Some(old), new_content: Some(new), .. }] if new.len() * 2 < old.len())
+}
+
+/// Whether the account exists; true for a visitor.
+fn known(c: &Connection, user_id: &Option<String>) -> rusqlite::Result<bool> {
+    c.prepare_cached("SELECT ?1 IS NULL OR EXISTS (SELECT 1 FROM users WHERE id = ?1)")?.query_row([user_id], |r| r.get(0))
 }
 
 /// The group an edit joins by itself, open for five minutes from its first save: its user's, or for an edit that
@@ -545,8 +558,8 @@ fn diff_of(path: &str, before: Option<&[u8]>, after: Option<&[u8]>) -> Result<Op
 fn write(c: &mut Connection, edit: &RecordEdit, hashes: &[[Option<Hash>; 2]], entry: &Entry) -> rusqlite::Result<bool> {
     let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let project = &edit.project_id;
-    // Two files of one user, saved at once: the second joins the group the first just opened.
-    if entry.group_id.is_none() && open_group(&tx, edit)?.is_some() {
+    // The account went, or two files of one user were saved at once: the second joins the group the first just opened.
+    if !known(&tx, &edit.user_id)? || (entry.group_id.is_none() && open_group(&tx, edit)?.is_some()) {
         return Ok(false);
     }
     let (mut added, mut freed) = (0u64, 0u64);
@@ -602,6 +615,15 @@ fn write(c: &mut Connection, edit: &RecordEdit, hashes: &[[Option<Hash>; 2]], en
             id
         }
     };
+    for editor in [&edit.user_id].into_iter().chain(&edit.others) {
+        // An account that is gone is written as a visitor.
+        tx.prepare_cached(
+            "INSERT INTO edit_history_editors (history_id, user_id) \
+             SELECT h.id, u.id FROM edit_history h LEFT JOIN users u ON u.id = ?2 WHERE h.id = ?1 AND h.user_id IS NOT u.id \
+             AND NOT EXISTS (SELECT 1 FROM edit_history_editors WHERE history_id = h.id AND user_id IS u.id)",
+        )?
+        .execute(params![entry_id, editor])?;
+    }
     cache_update(&tx, project, |v| (v + added).saturating_sub(freed));
     prune_project(&tx, project, REGULAR_BUDGET.load(Ordering::Relaxed), GUEST_BUDGET.load(Ordering::Relaxed), &entry_id)?;
     tx.commit()?;
@@ -786,6 +808,7 @@ mod tests {
         RecordEdit {
             project_id: "p".into(),
             user_id: None,
+            others: Vec::new(),
             source: EditSource::Edit,
             files,
             summary: Some("Offline edits restored over newer text".into()),
@@ -1262,6 +1285,61 @@ mod tests {
             let budget = exact_bytes(c) - 1;
             assert_eq!(prune_project(c, "p", budget, 1, "none")?, 1);
             assert_eq!(kept_texts(c), [some("a\n", "ab\n")]);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    /// D-550: an entry stays its first editor's and names the others once, also those who join it later.
+    #[tokio::test]
+    async fn an_entry_keeps_everybody_who_typed_in_it() {
+        let (_d, db, _g) = db();
+        db.call_blocking(|c| {
+            c.execute("INSERT INTO users (id, auth_provider_id, display_name) VALUES ('v', 'v', 'V')", [])?;
+            Ok(())
+        })
+        .unwrap();
+        let by_u = |others: &[Option<&str>], old: &str, new: &str| RecordEdit {
+            user_id: Some("u".into()),
+            others: others.iter().map(|o| o.map(Into::into)).collect(),
+            new_group: false,
+            ..edit(vec![modify("main.typ", old, new)])
+        };
+        record_edit(&db, by_u(&[Some("v")], "a\n", "ab\n"), None).await.unwrap();
+        // The account "gone" was deleted before its typing was recorded.
+        record_edit(&db, by_u(&[Some("v"), None, Some("gone")], "ab\n", "abc\n"), None).await.unwrap();
+        db.call_blocking(|c| {
+            let editors = |c: &Connection| -> Vec<Option<String>> {
+                let mut st = c.prepare("SELECT user_id FROM edit_history_editors ORDER BY rowid").unwrap();
+                let rows = st.query_map([], |r| r.get(0)).unwrap();
+                rows.collect::<Result<_, _>>().unwrap()
+            };
+            assert_eq!(kept_texts(c), [some("a\n", "abc\n")]);
+            assert_eq!(editors(c), [Some("v".to_owned()), None]);
+            exact_bytes(c);
+            c.execute("DELETE FROM users WHERE id = 'v'", [])?;
+            assert_eq!(editors(c), [None, None]);
+            assert_eq!(prune_project(c, "p", 1, 1, "none")?, 1);
+            assert!(editors(c).is_empty());
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    /// D-550: an entry whose first editor's account is gone is a visitor's, and goes on as one.
+    #[tokio::test]
+    async fn an_entry_outlives_its_first_editors_account() {
+        let (_d, db, _g) = db();
+        for (old, new) in [("a\n", "ab\n"), ("ab\n", "abc\n")] {
+            let files = vec![modify("main.typ", old, new)];
+            let e = RecordEdit { user_id: Some("gone".into()), others: vec![Some("u".into())], new_group: false, ..edit(files) };
+            record_edit(&db, e, None).await.unwrap();
+        }
+        db.call_blocking(|c| {
+            assert_eq!(kept_texts(c), [some("a\n", "abc\n")]);
+            let sql = "SELECT h.user_id, e.user_id FROM edit_history h JOIN edit_history_editors e ON e.history_id = h.id";
+            let who: (Option<String>, String) = c.query_row(sql, [], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            assert_eq!(who, (None, "u".into()));
             Ok(())
         })
         .unwrap();

@@ -24,6 +24,10 @@
 # 5. No template (nor _shared) imports a package ("@preview/..." or any "@namespace/").
 # 6. No template .typ file contains "gradient." (the editor preview paints
 #    gradients black; draw stepped solid bands instead, D-029).
+# 7. On Linux every compile runs within the memory the server gives Typst for a
+#    thumbnail (MAX_MEMORY_BYTES in rust-server/src/thumbnails/render.rs), and a
+#    document that never stops growing ends there, with the words the server
+#    looks for (D-562).
 #
 # Exits non-zero if anything fails. Set CHECK_OUT=<dir> to keep the PDFs.
 set -uo pipefail
@@ -55,11 +59,20 @@ fail() {
   failures=$((failures + 1))
 }
 
+# within_limit <command...>: with the server's memory limit, which macOS doesn't have.
+memory_kb=$((1024 * 1024))
+within_limit() {
+  (
+    if [ "$(uname)" = Linux ]; then ulimit -c 0 -v "$memory_kb" || exit 1; fi
+    exec "$@"
+  )
+}
+
 # compile <root> <input> <output>: compile with the app's fonts only; fail on
 # a compile error or any warning.
 compile() {
   local root="$1" input="$2" output="$3" log
-  log="$(typst compile --root "$root" --font-path "$font_dir" --ignore-system-fonts \
+  log="$(within_limit typst compile --root "$root" --font-path "$font_dir" --ignore-system-fonts \
     "$input" "$output" 2>&1)"
   local code=$?
   if [ $code -ne 0 ]; then
@@ -202,6 +215,22 @@ for json in "$templates_dir"/*/template.json; do
     [ $failures -eq $before ] && echo "ok   $slug"
   fi
 done
+
+# 7. `body` where `it.body` was meant: each figure measures the whole document again.
+if [ "$(uname)" = Linux ]; then
+  growing='#let paper(body) = { show figure: it => context { let h = measure(body).height; it }; body }
+#show: paper
+#figure([A])
+#figure([B])'
+  log="$(within_limit timeout 60 typst compile - "$out_dir/growing.pdf" <<<"$growing" 2>&1)"
+  code=$?
+  # 134: SIGABRT.
+  if [ $code -eq 134 ] && grep -q "memory allocation of " <<<"$log"; then
+    echo "ok   a document that never stops growing"
+  else
+    fail "a document that never stops growing ended with $code instead of at the memory limit: $log"
+  fi
+fi
 
 if [ $count -eq 0 ]; then
   echo "note: no templates found (no templates/<slug>/template.json)"

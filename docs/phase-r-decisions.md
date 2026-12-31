@@ -2612,6 +2612,7 @@ Decision:
    in, a guest account too, who uses the link counts as an account: their entries carry their name, and D-511.3 says whose go first.
 Limits: when several people type between two saves, the entry names the first of them, visitors now included; so a
 visitor's words can stand under an account's name, or the other way round.
+(D-550 names them all; whose words are whose, the entry still doesn't say.)
 Why: the owner could not see, or put back, what a link had let somebody change.
 
 ## D-508: A load that failed is tried again, and is not an error in the document
@@ -2884,6 +2885,18 @@ leaves the file within half a second. What is being written stays when the list 
 its thread. A comment covers at most 2,000 characters of a longer selection. On Windows with a German keyboard Ctrl+Alt+M types µ; the button in the
 format bar does the same as the shortcut.
 
+## D-550: A history entry names everybody who typed in it
+Decision (amends D-507's limits):
+1. When several people type between two saves, the entry stays the first one's: grouping (D-504.3), whose entries are pruned first
+   (D-507.4, D-511.3) and the byte count work as before. The others are in a table of their own, `edit_history_editors` (migration 8),
+   and the history's lists give their names as `others`. The panel shows "Ann, Bo". A visitor is "Someone with the share link" once, however many there were.
+2. Signing in moves a guest's name along (D-507.3). An account that is gone before its typing is recorded counts as a visitor; before,
+   the whole entry was lost. So what a guest typed in the last seconds before signing in, or goes on typing in a tab opened before it, is a visitor's.
+3. An older server ignores the table; the foreign keys empty it when that server deletes entries or accounts.
+Limits: the entry doesn't say who typed which words. Entries from before name the first only. The rows, some 50 bytes per
+further person and entry, are not in the byte count.
+Why: words stood under the name of somebody who had not written them.
+
 ## D-551: The cursor of a lost connection goes within a minute
 Decision (ends D-502's known limit):
 1. A socket whose cursor others can see is pinged every 15 s. Browsers answer by themselves, unless the system has suspended the tab. Any message
@@ -2915,3 +2928,14 @@ numbers from 1 (none: the whole document), one name as `typst compile --pdf-stan
 1. A document that can't be exported like this gives diagnostics with file and place, as one that doesn't compile does. `get_artifact` throws a debug text without either.
 2. A PDF of some pages has no tags, as with Typst's `--pages`. So PDF/UA-1 and PDF/A-1a, -2a and -3a need the whole document.
 3. One standard, not a list: Typst refuses two of PDF/A and PDF/UA at once, and each of them brings its PDF version along.
+
+## D-562: The Typst that draws thumbnails gets 1 GB of memory
+Why: with `measure(body)` where `measure(it.body)` was meant, in a template's `show figure` rule, two figures are enough for Typst to grow without end.
+It takes a gigabyte in about a second, and the 20 s timeout came far too late: a run like it stopped the whole machine.
+1. `RLIMIT_AS` = 1 GB. The CLI is a static build that reserves little more than it uses. Smallest limit that still gave a picture: the templates
+   63 to 79 MB, the same with 64 threads 199, a 48-megapixel photo 231, 210,000 words with 300 formulas and tables 613.
+2. The log says "needed more than 1024 MB of memory". It is not tried again (D-554): it would come again.
+3. No core file (`RLIMIT_CORE` = 0): Typst aborts at the limit, and the file would land in the project's folder.
+4. Set with `prlimit` from the server once Typst runs, not between fork and exec, where little is allowed. Typst is far from the limit by then.
+`templates/check.sh` compiles every template within the same limit, and the slip, so a new Typst that needs more or aborts with other words is noticed.
+Limits: Linux only. Not a setting. The preview in the browser has no such limit.

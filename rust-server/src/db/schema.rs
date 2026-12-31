@@ -27,6 +27,7 @@ pub const MIGRATIONS: &[Migration] = &[
     Migration { version: 5, name: "history_texts", up: history_texts },
     Migration { version: 6, name: "comments", up: comments },
     Migration { version: 7, name: "github_imports", up: github_imports },
+    Migration { version: 8, name: "history_editors", up: history_editors },
 ];
 
 const VERSION_DDL: &str = "CREATE TABLE IF NOT EXISTS schema_version (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at TEXT NOT NULL DEFAULT (datetime('now')))";
@@ -298,6 +299,19 @@ fn comments(conn: &Connection) -> rusqlite::Result<()> {
     )
 }
 
+/// Who typed in an entry besides its user (D-550). An older server ignores the table; its deletes of entries and
+/// accounts are followed by the foreign keys.
+fn history_editors(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE edit_history_editors (
+           history_id TEXT NOT NULL REFERENCES edit_history(id) ON DELETE CASCADE,
+           user_id TEXT REFERENCES users(id) ON DELETE SET NULL
+         );
+         CREATE INDEX edit_history_editors_idx ON edit_history_editors(history_id);
+         CREATE INDEX edit_history_editors_user_idx ON edit_history_editors(user_id) WHERE user_id IS NOT NULL;",
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -379,7 +393,7 @@ mod tests {
         assert_eq!(
             tables,
             [
-                "collaborator_removals", "collaborators", "comments", "deleted_templates", "edit_history", "edit_history_files", "github_imports", "history_texts", "pdf_links", "project_files", "projects", "schema_version",
+                "collaborator_removals", "collaborators", "comments", "deleted_templates", "edit_history", "edit_history_editors", "edit_history_files", "github_imports", "history_texts", "pdf_links", "project_files", "projects", "schema_version",
                 "share_links", "users"
             ]
         );
