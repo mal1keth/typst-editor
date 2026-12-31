@@ -186,6 +186,12 @@ export class FakeGithub {
         const start = (Number(req.query.get('page') ?? 1) - 1) * size;
         return { json: this.userRepos.slice(start, start + size) };
       }
+      if ((m = /\/repos\/([^/]+)\/([^/]+)\/branches$/.exec(p))) {
+        const names = [...(repoOf(m)?.refs ?? new Map<string, string>())].map(([name, sha]) => ({ name, commit: { sha }, protected: false }));
+        const size = Number(req.query.get('per_page') ?? 30);
+        const start = (Number(req.query.get('page') ?? 1) - 1) * size;
+        return repoOf(m) ? { json: names.slice(start, start + size) } : NOT_FOUND;
+      }
       if ((m = /\/repos\/([^/]+)\/([^/]+)\/git\/ref\/(.+)$/.exec(p))) {
         const repo = repoOf(m);
         if (!repo) return NOT_FOUND;

@@ -145,6 +145,10 @@ describe("setFont", () => {
     expect(run(noto, 'a #text(font: "A")[‹bc›] d')).toBe('a #text(font: "Noto Sans")[‹bc›] d');
   });
 
+  it("escapes a name that would end the string", () => {
+    expect(run((s) => setFont(s, 'A"\\'), "‹b›")).toBe('#text(font: "A\\"\\\\")[‹b›]');
+  });
+
   it("without a selection adds a rule before the paragraph", () => {
     expect(run(noto, "= T\none\ntw‸o")).toBe(`= T\n${rule}one\ntw‸o`);
     expect(run(noto, "‸")).toBe(`${rule}‸`);

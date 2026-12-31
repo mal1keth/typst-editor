@@ -201,6 +201,12 @@ describe("FormatBar", () => {
     expect(items().map(label)).toEqual(["Insert @", "@box", "@knuth84"]);
   });
 
+  it("lists the project's own fonts after the app's", async () => {
+    await act(async () => root.render(<FormatBar getView={() => view} projectFonts={["My Font", "Noto Sans"]} />));
+    await click(named("Text style"));
+    expect(items().map(label).slice(-2)).toEqual(["Font DejaVu Sans Mono", "Font My Font"]);
+  });
+
   it("shows the cursor's place in the preview", async () => {
     const show = vi.fn();
     await act(async () => root.render(<FormatBar getView={() => view} onShowInPreview={show} />));

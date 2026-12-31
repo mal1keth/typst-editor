@@ -52,7 +52,7 @@ describe("ImportGitHubDialog", () => {
 
   it("checks the chosen repository and imports it under the given name", async () => {
     await click("Org/Thesis");
-    expect(vi.mocked(api.github.checkRepo).mock.calls).toEqual([["Org", "Thesis"]]);
+    expect(vi.mocked(api.github.checkRepo).mock.calls).toEqual([["Org/Thesis", "trunk"]]);
     expect(text()).toContain("5 files total, 2 .typ files");
     expect(text()).toContain("Typst files: a.typ, b.typ");
     expect(lastInput().value).toBe("Thesis");
@@ -62,6 +62,20 @@ describe("ImportGitHubDialog", () => {
     await click("Import Repository");
     expect(vi.mocked(api.github.import).mock.calls).toEqual([["Org/Thesis", "trunk", "My thesis"]]);
     expect(onImported).toHaveBeenCalledWith("p9");
+  });
+
+  it("checks and imports another branch when one is chosen", async () => {
+    vi.spyOn(api.github, "branches").mockResolvedValue(["trunk", "größe/v2"]);
+    let late!: (check: object) => void;
+    vi.mocked(api.github.checkRepo).mockReturnValueOnce(new Promise((resolve) => (late = resolve)) as never);
+    await click("Org/Thesis");
+    await click("Change branch");
+    await click("größe/v2");
+    expect(vi.mocked(api.github.checkRepo).mock.calls[1]).toEqual(["Org/Thesis", "größe/v2"]);
+    await act(async () => late({ hasTypFiles: true, typFiles: ["old.typ"], totalFiles: 9 }));
+    expect(text()).toContain("5 files total");
+    await click("Import Repository");
+    expect(vi.mocked(api.github.import).mock.calls).toEqual([["Org/Thesis", "größe/v2", "Thesis"]]);
   });
 
   it("warns about a repository without Typst files, and shows errors until the next try", async () => {

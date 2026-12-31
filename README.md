@@ -37,10 +37,11 @@ To let someone in, make a link that is read-only or read & write. People who joi
 
 ### GitHub, without the footguns
 
-Sign in with GitHub, import a repository as a project, or link a project to a repo and pull and push from the editor. Sync is cautious in both directions:
+Sign in with GitHub, import a branch of a repository as a project, or link a project to one, and pull, push and switch branches from the editor. Sync is cautious in both directions:
 
 - A manual pull downloads into a staging area first. It replaces your files only after the whole download succeeds and you've confirmed the exact list of unpushed files it would overwrite.
 - Auto-pull merges against the last sync and applies nothing if anything diverged.
+- Switching to another branch is a pull like any other: files that aren't on GitHub are listed before they are replaced.
 - If the branch moved on GitHub since your last sync, the push goes to a new branch and the editor can open a pull request for you.
 
 ### And the rest
@@ -159,7 +160,7 @@ bash templates/check.sh                             # compile every template (ne
 - Each account gets a disk quota: 1 GiB by default, with files, folders and edit history all counted, and up to 200 projects (templates don't count). A project's history is trimmed, oldest entries first, once it passes 64 MiB (5 MiB for guests). Writes that would grow an account stop while the disk has less than 256 MiB free. The knobs are `ACCOUNT_QUOTA_MB`, `ACCOUNT_MAX_PROJECTS`, `HISTORY_PROJECT_MAX_MB`, `HISTORY_GUEST_PROJECT_MAX_MB` and `MIN_FREE_DISK_MB`, and 0 switches each one off.
 - Guests get 20 projects, 5 MiB per file and 20 MiB per project. A guest idle for 30 days is deleted along with their projects.
 - Zip import takes up to 2,000 entries, 25 MiB per file and 100 MiB in total. Exports stop at 200 MiB.
-- The compiler can't see your system fonts. It has the typst.ts defaults (Libertinus Serif, New Computer Modern, New CM Math, DejaVu Sans Mono) plus Noto Sans.
+- The compiler can't see your system fonts. It has the typst.ts defaults (Libertinus Serif, New Computer Modern, New CM Math, DejaVu Sans Mono), Noto Sans, and the TTF, OTF and TTC files in your project, up to 10 MiB each.
 - There's no email, so there's no "forgot password" link either. The sign-in page tells people to ask the administrator.
 
 ## Contributing

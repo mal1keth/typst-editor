@@ -2706,6 +2706,27 @@ Why not GitHub's search: it can't be limited to the repositories an account can 
 Limits: the end is a page that brings nothing new, so every full read costs a call more. A repository updated while the pages are read can be
 missed until the list is opened again. A search for a name that isn't there reads every page, 30 calls for 3,000 repositories, of the 5,000 an hour an account has.
 
+## D-521: Switching a project to another branch is a pull of that branch
+Decision:
+1. `GET /api/github/repos/{owner}/{repo}/branches?page=` lists branch names, 100 a page. The import dialog, the form that links a project and the
+   GitHub panel choose from it (`BranchField`). `GET .../check` takes `?branch=`.
+2. `GET .../pull/preview?branch=` and `branch` in the body of `POST .../pull` pull another branch: the same staged download, the same question and the
+   same checks under the lock as D-410 and D-415. The branch and the last sync are written in one UPDATE after the files. Until then the
+   project stays on its branch, so a cancelled or failed switch changes nothing. Linking anew would forget the last sync first (D-437) and ask about every file.
+3. Files that are as they were at the last sync are on GitHub and are replaced without a question. Not when the branch they were pushed to is gone from
+   GitHub: then every file that would be lost is listed.
+4. Push, pull and auto-pull read the link again once they hold the project's lock (`lock_linked`). When it is another repository or branch by
+   then, they do nothing: 412 (an auto-pull reports it as its error), and the panel shows the new state. Before, a push that waited for a switch would have found the old branch
+   unmoved and replaced its files with the new branch's. Linking takes the lock too. An auto-pull also stops when somebody else synced meanwhile.
+5. A pull clears the last sync after its download and before it touches a file. If the server stops in between, or a file can't be written, the
+   project counts as never pulled (D-411.4, D-415.3) until it is pulled again. This narrows the gap of D-415.7.
+6. The web no longer has its answer for a server without the preview route (D-410.4); every version since has the route.
+7. A pull saves the open documents and looks at the files a second time after its download, before it replaces any: 409 when one changed, and the
+   panel asks again. An auto-pull does the same and counts a changed file as a conflict. What a switch replaces or removes is recorded like that of a pull (D-511). Before, text typed during the download was replaced (D-301),
+   and lost when its file isn't on the other branch.
+8. Only the owner switches the branch, as only the owner links. A push names the branch the panel shows, and is refused with 412 when the project is on another.
+Limits: a branch that was force-pushed since the last sync is not noticed; its old files count as pushed, as in a plain pull.
+
 ## D-512: A document's Yjs state is kept over restarts
 Decision:
 1. The state is in `DATA_DIR/live/<projectId>/<path>`, from the moment a document is opened (`rust-server/src/ws/journal.rs`). The file
@@ -2729,3 +2750,25 @@ down is merged, but only if their document was open or edited when it went.
 An outside change is put into the document letter by letter where it differs, as `reload` does, so what somebody types in the same place meanwhile can land inside a word of it.
 Cost (release build, on the VPS, v2 sockets): a first open takes up to 23 ms longer, for writing the file. Opening again takes as long as before for 100 kB without
 edits, 94 ms instead of 54 for 1 MB, and 525 ms instead of 69 for 1 MB with 50,000 scattered insertions. Memory grows by the same 50 MiB for 30 open documents.
+
+## D-530: A project's fonts are used
+Decision:
+1. The preview and Download PDF are both made by the browser's compiler, so both ignored a project's fonts. Whenever the worker mounts the
+   project's files, it gives the compiler the project's `.ttf`, `.otf` and `.ttc` files, then the app's own fonts (`workers/projectFonts.ts`). As with
+   Typst's `--font-path`, a project's font wins over the app's of the same name, and can stand in for letters the chosen font lacks.
+   When the file list shows a font added, removed or with another size, the preview compiles again, in Manual mode too.
+2. The font menu lists the families under the names the compiler reads from the files, which are the names `#set text(font: ...)` takes.
+3. The compiler copies a font's bytes only when a document uses the font. This goes for the app's fonts too.
+4. Fonts up to 10 MB are used; other binary files stay at 5 MB (D-506). 10 MB is what an upload may have. Up to 24 MB the compiler doesn't mind: a
+   page is drawn 1.0 s after the reload without a font, and after 2.0 s with one of 10 MB. The line decides: 10 MB take 22 s at 5 Mbit/s,
+   16 MB take 36 s.
+5. A font that is too large or can't be read is named in a notice, for those who can edit. One whose tables go past the end of
+   the file counts as unreadable: the compiler would pass over them and leave gaps for the letters. Typst doesn't read WOFF, so the notice comes for
+   that too.
+6. Of 2,400 fonts damaged at random, none stopped the preview. Some stop a PDF, a few by crashing the compiler. The message then
+   names the project's fonts in use, and the preview gets a new worker, as after any crash. A collection that says it has over 256 fonts
+   counts as unreadable: with one wrong byte the compiler went through billions, for 16 seconds.
+Limits: a damaged font that draws wrong letters is not noticed. Replacing a font by one of the same size shows at the next compile. A font
+that someone else uploads shows here once this tab loads the file list again, as with images. Each time a font in use is replaced, the
+compiler keeps the old one's bytes until the page is reloaded. The pictures of templates in the gallery are made by the server, without the
+template's own fonts; no template has any.
