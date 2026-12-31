@@ -234,7 +234,7 @@ async fn list_branches(
     let s = authed(&state, &headers).await?;
     let token = connected_token(&state, &s.user_id).await?;
     let data = client(&state, &token).list_branches(&owner, &repo, page_of(&q)).await.map_err(no_repo_access)?;
-    Ok(Json(data.as_array().into_iter().flatten().filter_map(|b| b.get("name")).collect()))
+    Ok(Json(data.as_array().into_iter().flatten().filter_map(|b| b.get("name")).cloned().collect()))
 }
 
 async fn link(
