@@ -139,6 +139,7 @@ fn conn(id: u64, user: Option<&str>, permission: Permission) -> (ConnInit, mpsc:
         id,
         out,
         queued: Arc::new(AtomicUsize::new(0)),
+        heard: Arc::default(),
         permission,
         user: user.map(|u| WsUser { user_id: u.into(), display_name: u.into(), avatar_url: None }),
         identity: format!("user:{}", user.unwrap_or("x")),

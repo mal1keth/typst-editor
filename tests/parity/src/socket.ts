@@ -31,6 +31,8 @@ export interface SocketOptions {
   cookie?: string;
   /** Sent as `X-Real-IP` (the server's client IP; loopback is a trusted proxy). */
   realIp?: string;
+  /** false: answers no ping, as a computer that lost its connection. */
+  autoPong?: boolean;
 }
 
 /** The path of a file's socket. */
@@ -47,7 +49,7 @@ export function openSocket<Msg>(
   const url = `${server.wsBase}${opts.path}${query.length > 0 ? `?${query.join("&")}` : ""}`;
   const headers: Record<string, string> = opts.cookie === undefined ? {} : { Cookie: opts.cookie };
   if (opts.realIp !== undefined) headers["X-Real-IP"] = opts.realIp;
-  const ws = new WebSocket(url, { headers });
+  const ws = new WebSocket(url, { headers, autoPong: opts.autoPong });
   ws.on("close", beforeStop(() => ws.terminate()));
 
   const messages: Msg[] = [];

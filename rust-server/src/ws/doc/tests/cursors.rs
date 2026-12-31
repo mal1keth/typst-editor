@@ -101,6 +101,39 @@ async fn a_tab_that_reconnects_leaves_no_second_cursor() {
     shutdown(&tx).await;
 }
 
+/// D-551: the cursor of a connection that answers no ping goes, and the connection is closed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_connection_loses_its_cursor() {
+    let w = world();
+    let tx = spawn_doc(&w, 1, 60_000, 60_000, "cursor_ping_every=100");
+    let mut a = v3(&tx, 1, Some("u"), Permission::Write).await;
+    let (new, rx) = conn(2, Some("v"), Permission::Write);
+    let heard = new.heard.clone();
+    let mut b = attach_conn(&tx, ConnInit { wire: Wire::V3, ..new }, rx).await;
+    send(&tx, &b, cursor(1));
+    a.next_of("awareness").await.unwrap();
+    // Each ping answered: nothing happens, however long.
+    for _ in 0..6 {
+        while !matches!(b.rx.recv().await.unwrap(), Out::Ping) {}
+        heard.store(true, Ordering::SeqCst);
+    }
+    assert_eq!(a.next_of("peers").await.unwrap(), serde_json::json!({"type": "peers", "others": true}));
+    // Answered no more.
+    assert_eq!(a.next_of("peers").await.unwrap()["left"], 2);
+    let mut pings = 0;
+    loop {
+        match b.rx.recv().await.unwrap() {
+            Out::Ping => pings += 1,
+            Out::Close(code, reason) => break assert_eq!((code, reason.as_str()), (CLOSE_TRY_AGAIN, proto::LOST)),
+            _ => {}
+        }
+    }
+    assert_eq!(pings, 2, "two more after the last answered one");
+    // The one without a cursor was never asked.
+    assert!(!a.seen.iter().any(|o| matches!(o, Out::Ping)));
+    shutdown(&tx).await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_v2_socket_gets_only_the_relay() {
     let w = world();

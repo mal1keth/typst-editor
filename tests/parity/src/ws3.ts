@@ -76,6 +76,7 @@ export interface V3Options {
   sv?: string;
   /** X-Real-IP (loopback is a trusted proxy). */
   realIp?: string;
+  autoPong?: boolean;
 }
 
 function readV3(data: Buffer, isBinary: boolean): V3Msg {
@@ -106,10 +107,10 @@ function readV3(data: Buffer, isBinary: boolean): V3Msg {
 }
 
 export function connectV3(server: TestServer, projectId: string, file: string, o: V3Options = {}): V3Conn {
-  const { session, shareToken, lineage, sv, cookie, realIp } = o;
+  const { session, shareToken, lineage, sv, cookie, realIp, autoPong } = o;
   const query = { v: o.v ?? "3", session, shareToken, lineage, sv };
   const typeOf = (m: V3Msg) => (m.kind === "text" ? m.msg.type : m.kind);
-  const s = openSocket(server, { path: socketPath(projectId, file), query, cookie, realIp }, readV3, typeOf);
+  const s = openSocket(server, { path: socketPath(projectId, file), query, cookie, realIp, autoPong }, readV3, typeOf);
   return {
     ...s,
     binaries: () => s.messages.filter((m) => m.kind !== "text"),

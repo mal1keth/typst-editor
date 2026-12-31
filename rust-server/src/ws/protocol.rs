@@ -78,6 +78,7 @@ pub const TOO_COSTLY_RESET: &str = "Update too costly to apply; document reset";
 /// not the document was reset); never counted by the web client's W-1.
 pub const SIZE_LIMIT: &str = "Document too large; reconnect";
 pub const SERVER_BUSY: &str = "Server busy; reconnect";
+pub const LOST: &str = "Connection lost; reconnect";
 
 /// The `type` of a text frame when it is a JSON object whose `type` is a string (v3 uses it to
 /// refuse a text frame of type "update"). Same parse as `parse_client_frame`: a BOM, bad JSON

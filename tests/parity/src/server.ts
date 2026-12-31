@@ -34,6 +34,8 @@ export interface TestServer {
   readonly dataDir: string;
   readonly env: Readonly<Record<string, string>>;
   output(): string;
+  /** Closes the reading ends of the server's stdout and stderr. */
+  closeOutput(): void;
   readonly exited: Promise<ExitInfo>;
   stop(signal?: NodeJS.Signals): Promise<ExitInfo>;
 }
@@ -249,6 +251,7 @@ async function startOnce(opts: StartOptions, port: number, retryable: boolean): 
     dataDir,
     env,
     output: () => out,
+    closeOutput: () => [child.stdout, child.stderr].forEach((s) => s?.destroy()),
     exited,
     stop,
   };
