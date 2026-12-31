@@ -236,7 +236,7 @@ async fn connect(
     };
     collab.settled(&a.project_id).await;
     let doc = collab.open(&a.project_id, &a.file_path, init).await?;
-    collab.presence().join(&a.project_id, id, a.auth.user, out.clone(), queued.clone(), a.auth.link_id, revoke.clone(), a.auth.session, a.authorized_at);
+    collab.presence().join(&a.project_id, id, a.auth.user, a.auth.permission >= Permission::Write, out.clone(), queued.clone(), a.auth.link_id, revoke.clone(), a.auth.session, a.authorized_at);
     let socket_cap = collab.limits().socket_inflight_bytes.min(Semaphore::MAX_PERMITS as u64);
     let socket = (Arc::new(Semaphore::new(socket_cap as usize)), socket_cap);
     let inflight_small = match (doc.inflight_small, collab.inflight_small()) {
