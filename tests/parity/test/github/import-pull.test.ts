@@ -331,8 +331,10 @@ describe('pull', () => {
       userId: O,
       displayName: 'Owner',
     });
+    // D-511: what the pull replaced and removed, too.
     expect([...groups[0].changedFiles].sort(byPath)).toEqual([
-      { path: 'main.typ', diffType: 'create' },
+      { path: 'local-only.typ', diffType: 'delete' },
+      { path: 'main.typ', diffType: 'modify' },
       { path: 'refs.bib', diffType: 'create' },
     ]);
 
@@ -345,9 +347,14 @@ describe('pull', () => {
     expect(detail.status).toBe(200);
     expect(detail.json<{ entries: unknown[] }>().entries).toMatchObject([
       {
+        filePath: 'local-only.typ',
+        diffType: 'delete',
+        unifiedDiff: patch('local-only.typ', '@@ -1,1 +0,0 @@\n-mine\n'), tooLarge: false,
+      },
+      {
         filePath: 'main.typ',
-        diffType: 'create',
-        unifiedDiff: patch('main.typ', '@@ -0,0 +1,1 @@\n+= Remote\n'), tooLarge: false,
+        diffType: 'modify',
+        unifiedDiff: patch('main.typ', '@@ -1,1 +1,1 @@\n-= Local\n+= Remote\n'), tooLarge: false,
       },
       {
         filePath: 'refs.bib',
