@@ -2727,6 +2727,18 @@ Decision:
 8. Only the owner switches the branch, as only the owner links. A push names the branch the panel shows, and is refused with 412 when the project is on another.
 Limits: a branch that was force-pushed since the last sync is not noticed; its old files count as pushed, as in a plain pull.
 
+## D-522: A push shows its changes first
+Decision:
+1. `GET .../github/push/preview` lists the files a push would send, as `{"files": [{"path", "diffType": "create"|"modify"|"delete", "unifiedDiff",
+   "tooLarge"}], "skipped"}`. It compares with the last sync, which both kinds of push are based on (the branch's head when the project was never
+   pulled), leaves out what differs only in its line endings (D-905), and has the limits and checks of a pull preview (D-437).
+2. "Push…" in the panel opens a dialog (`PushDialog`) with the files, the history's diff view, the commit message and "Push".
+3. The diffs come in the same answer: the first 100 files, up to 256 KiB each and 8 MiB together, in the history's slots and time (`text_diffs`). A diff needs the
+   old text, which is a request to GitHub per changed or deleted file, and most of these the push itself makes for the line endings (D-905). A file that
+   isn't text, is larger, comes later or couldn't be read from GitHub is listed without a diff, so that this never stands in the way of a push.
+Limits: a push sends the files as they are when "Push" is clicked, so what somebody else typed, uploaded or deleted while the dialog was open goes
+with it. The base can move as well when a project that was never pulled is pushed to a new branch: it is the head at that moment.
+
 ## D-512: A document's Yjs state is kept over restarts
 Decision:
 1. The state is in `DATA_DIR/live/<projectId>/<path>`, from the moment a document is opened (`rust-server/src/ws/journal.rs`). The file
@@ -2744,6 +2756,9 @@ Decision:
    is tried. If the start dies on it, the next one moves its state to `DATA_DIR/live-aside/`, logs an error and uses the text.
 5. With nobody connected, the state is dropped if nobody ever changed the document, or if it has over 100,000 pieces or 2,000 client ids.
 6. A moved file takes its state along, a copy starts afresh, a deleted one loses it. That of a file a pull removes goes at the next start. The states count towards the account's storage.
+7. The time these writes take is charged to nobody, the process budget included: a slow disk, or somebody else who writes a lot, is not the typist's
+   doing, and a process in debt would close the honest person who spent most. How much gets written is bounded by the checks on the frame before it.
+   A slow write does hold the document up, as nobody is told of a change before it is in the file.
 Limits: the seqs of saves are still lost with a restart, so a tab sends again what it has; the server has it and changes nothing. A position in
 the state (a comment's anchor) is good only as long as the state is, so whoever stores one needs the words as well. What two people type while the server is
 down is merged, but only if their document was open or edited when it went.

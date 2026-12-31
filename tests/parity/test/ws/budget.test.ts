@@ -475,12 +475,31 @@ async function typeWholeStates(w: World, session: string): Promise<CloseInfo | n
   return Promise.race([c.closed, until(() => savedUpTo(c, FRAMES), "every keystroke saved", 30_000).then(() => null)]);
 }
 
+/** What the server measured for each update frame, in ms (RUST_LOG yjs_frame=debug). */
+function measured(w: World): Record<"parse" | "scan" | "rest" | "disk", number>[] {
+  const line = /predicted .* parse ([\d.]+) scan ([\d.]+) rest ([\d.]+) wait [\d.]+ rebuild [\d.]+ disk ([\d.]+) ms/g;
+  return [...w.server.output().matchAll(line)].map(([, ...ms]) => {
+    const [parse, scan, rest, disk] = ms.map(Number);
+    return { parse, scan, rest, disk };
+  });
+}
+
+/** One line on them: a slow machine shows here. */
+function summary(w: World): string {
+  const frames = measured(w);
+  const of = (part: "parse" | "scan" | "rest" | "disk") => {
+    const ms = frames.map((f) => f[part]).sort((a, b) => a - b);
+    return `${part} ${ms[ms.length >> 1]} (max ${ms.at(-1)}, sum ${Math.round(ms.reduce((a, b) => a + b, 0))})`;
+  };
+  return `${frames.length} frames, median ms: ${of("parse")}, ${of("scan")}, ${of("rest")}, ${of("disk")}`;
+}
+
 describe("v2 whole-state frames (D-068.3)", () => {
   it("an honest typist on a large document types steadily and is never told to slow down", async () => {
-    const w = await limitedWorld(SHRUNK);
-    const t0 = Date.now();
-    expect(await typeWholeStates(w, "tab-t-0123456789")).toBeNull();
-    console.log(`${FRAMES} whole-state keystrokes of ${bigFile.length} characters in ${Date.now() - t0} ms`);
+    const w = await limitedWorld(SHRUNK, { RUST_LOG: "info,yjs_frame=debug" });
+    const closed = await typeWholeStates(w, "tab-t-0123456789");
+    console.log(`whole-state keystrokes of ${bigFile.length} characters: ${summary(w)}`);
+    expect(closed).toBeNull();
   }, 180_000);
 
   it("the same typist is throttled when the parse and scan are charged (YJS_V2_CHARGE=full)", async () => {
