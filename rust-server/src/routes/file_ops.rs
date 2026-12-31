@@ -563,7 +563,9 @@ mod tests {
 
     /// D-511: every text of the folder can be put back; the folder beside it is not touched.
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn a_deleted_folder_leaves_its_texts_in_the_history() {
+        let _g = crate::history::test_lock();
         let dir = tempfile::tempdir().unwrap();
         let st = test_state(dir.path());
         setup(&st).await;

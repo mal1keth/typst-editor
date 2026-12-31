@@ -610,7 +610,9 @@ mod tests {
 
     /// D-511: what a full pull replaces or removes is in the history; what it leaves alone is not.
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn a_full_pull_records_the_texts_it_replaces_and_removes() {
+        let _g = crate::history::test_lock();
         let tmp = tempfile::tempdir().unwrap();
         let (st, fake, gh) = fake_state(tmp.path()).await;
         for (path, bytes) in [("a.typ", &b"mine\n"[..]), ("same.typ", b"same\n"), ("only/here.tex", b"local\n"), ("x.png", b"\xff1")] {

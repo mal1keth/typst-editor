@@ -745,17 +745,22 @@ pub(crate) fn kept_texts(conn: &Connection) -> Vec<(Option<String>, Option<Strin
     ids.into_iter().map(|(before, after)| (text(before), text(after))).collect()
 }
 
+/// Held by tests that change the budgets, which are process-wide, and by those that look at what was kept.
+#[cfg(test)]
+pub(crate) fn test_lock() -> MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 #[cfg(test)]
 #[allow(clippy::await_holding_lock)] // the test lock is held on purpose
 mod tests {
     use super::*;
     use rusqlite::Connection;
 
-    static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
     /// The byte cache is process-wide and the tests share project ids: one test at a time.
     fn db() -> (tempfile::TempDir, Db, std::sync::MutexGuard<'static, ()>) {
-        let guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = test_lock();
         forget_project_history_bytes("p");
         forget_project_history_bytes("pg");
         let dir = tempfile::tempdir().unwrap();
