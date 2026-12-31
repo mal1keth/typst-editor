@@ -2928,9 +2928,10 @@ numbers from 1 (none: the whole document), one name as `typst compile --pdf-stan
 1. A document that can't be exported like this gives diagnostics with file and place, as one that doesn't compile does. `get_artifact` throws a debug text without either.
 2. A PDF of some pages has no tags, as with Typst's `--pages`. So PDF/UA-1 and PDF/A-1a, -2a and -3a need the whole document.
 3. One standard, not a list: Typst refuses two of PDF/A and PDF/UA at once, and each of them brings its PDF version along.
-4. `evict(max_age)` on the compiler drops the results of earlier compiles that Typst stores (`comemo::evict`). `typst watch` does this after each
-   compile, typst.ts never does, and its `reset()` clears only files. So a preview of 294 pages filled the 4 GB after 77 letters. In the test,
-   thirty compiles of a changing text add 47 MB without it. Which age, and when, is the app's choice.
+4. Two methods on the compiler drop what is kept of earlier compiles: `evict(max_age)` the results Typst stores, `evict_sources()` every earlier
+   version of the files' texts. `typst watch` does the first after each compile, typst.ts does neither, and its `reset()` clears only cached files.
+   So a preview of 294 pages filled the 4 GB after 77 letters. Measured over 120 compiles of 209 KB of text: 39 MB grew to 383; to 264 with
+   `evict(10)`; to 140 when each compile's world was freed too; the rest is the texts. When to call them is the app's choice.
 
 ## D-562: The Typst that draws thumbnails gets 1 GB of memory
 Why: with `measure(body)` where `measure(it.body)` was meant, in a template's `show figure` rule, two figures are enough for Typst to grow without end.

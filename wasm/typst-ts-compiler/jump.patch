@@ -283,7 +283,7 @@ index 0000000..acf61d1
 +    None
 +}
 diff --git a/packages/compiler/src/lib.rs b/packages/compiler/src/lib.rs
-index b2008d1..97732b2 100644
+index b2008d1..65f1a0e 100644
 --- a/packages/compiler/src/lib.rs
 +++ b/packages/compiler/src/lib.rs
 @@ -2,6 +2,7 @@ pub mod builder;
@@ -310,7 +310,7 @@ index b2008d1..97732b2 100644
          })
      }
  }
-@@ -132,6 +135,86 @@ pub fn get_font_info(buffer: Uint8Array) -> JsValue {
+@@ -132,6 +135,92 @@ pub fn get_font_info(buffer: Uint8Array) -> JsValue {
  #[wasm_bindgen]
  #[allow(non_snake_case)]
  impl TypstCompiler {
@@ -387,17 +387,23 @@ index b2008d1..97732b2 100644
 +        *self.jump.borrow_mut() = None;
 +    }
 +
-+    /// Drop stored results of earlier compiles. Each call makes every result one older and a
-+    /// compile that uses it makes it new again; those of age `max_age` or more go, so 0 drops
-+    /// all. Otherwise they are kept for good: `reset` clears only files.
++    /// Drop stored results of earlier compiles that weren't used between the last `max_age + 1`
++    /// calls; 0 drops all. Otherwise they are kept for good: `reset` clears only files.
 +    pub fn evict(&self, max_age: usize) {
 +        comemo::evict(max_age);
++    }
++
++    /// Drop the earlier texts of the files, of which every version is kept otherwise. The next
++    /// compile parses a changed file as a whole and can reuse little, so call this rarely.
++    pub fn evict_sources(&self) {
++        let vfs = self.verse.vfs();
++        vfs.clone_source_cache().evict(vfs.revision(), 0);
 +    }
 +
      pub fn reset(&mut self) -> Result<(), JsValue> {
          // reset the world caches
          self.verse.evict(30);
-@@ -321,6 +404,7 @@ impl TypstCompiler {
+@@ -321,6 +410,7 @@ impl TypstCompiler {
  
          Ok(TypstCompileWorld {
              graph: WorldComputeGraph::new(CompileSnapshot::from_world(world)),
@@ -405,7 +411,7 @@ index b2008d1..97732b2 100644
          })
      }
  
-@@ -386,6 +470,7 @@ type HtmlCFlag = CFlag<reflexo_typst::TypstHtmlDocument>;
+@@ -386,6 +476,7 @@ type HtmlCFlag = CFlag<reflexo_typst::TypstHtmlDocument>;
  #[wasm_bindgen]
  pub struct TypstCompileWorld {
      graph: Arc<WorldComputeGraph<BrowserCompilerFeat>>,
@@ -413,7 +419,7 @@ index b2008d1..97732b2 100644
  }
  
  #[wasm_bindgen]
-@@ -444,6 +529,62 @@ impl TypstCompileWorld {
+@@ -444,6 +535,62 @@ impl TypstCompileWorld {
          })
      }
  
@@ -476,7 +482,7 @@ index b2008d1..97732b2 100644
      pub fn query(
          &mut self,
          kind: u8,
-@@ -519,7 +660,14 @@ impl TypstCompileWorld {
+@@ -519,7 +666,14 @@ impl TypstCompileWorld {
      fn do_compile_paged(&mut self) -> Result<Option<Arc<TypstPagedDocument>>, JsValue> {
          let g = &self.graph;
          let _ = g.provide::<PagedCFlag>(Ok(FlagTask::flag(true)));

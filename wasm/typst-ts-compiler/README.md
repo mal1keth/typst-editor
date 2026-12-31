@@ -1,9 +1,9 @@
 # typst-ts-compiler (patched typst.ts compiler)
 
-Upstream typst.ts `v0.7.0-rc2` (pinned in `UPSTREAM`) plus `jump.patch`, which adds five methods to the
+Upstream typst.ts `v0.7.0-rc2` (pinned in `UPSTREAM`) plus `jump.patch`, which adds six methods to the
 wasm `TypstCompiler`: `jump_from_click(page, x, y)`, `jump_from_cursor(path, utf16_offset)`, `text_at(page, x, y)` and
 `clear_jump()` (preview click to source, and source cursor to preview position, via `typst-ide`; the text item box under a
-preview point), and `evict(max_age)`, which drops stored results of earlier compiles (D-560). To the compile result (`TypstCompileWorld`) it adds `page_count()` and
+preview point), and `evict(max_age)` and `evict_sources()`, which drop what is kept of earlier compiles (D-560). To the compile result (`TypstCompileWorld`) it adds `page_count()` and
 `get_pdf(pages, standard, tagged)`, as upstream's PDF export takes no options (D-560). Nothing from
 upstream is vendored; the build clones it.
 
@@ -116,9 +116,12 @@ Item 3 caveats: `FileId` interning in `jump_from_cursor` is never freed (pass on
 is a best-effort mkdir lock (it can race only if a build is SIGKILLed while others wait). `reset()` does not clear the
 jump state; the app calls `clear_jump()` when it remounts a project.
 
-`evict(max_age)` is `comemo::evict`: each call makes every stored result one older, a compile that uses a result makes it
-new again, and those of age `max_age` or more are dropped (0: all). Nothing else drops them: `reset()` clears only cached
-files, so a caller that never evicts grows until the wasm memory is full. The jump state doesn't depend on them.
+Three things of earlier compiles stay in the wasm memory for good unless the caller drops them; `reset()` clears none of them:
+- Typst's stored results. `evict(max_age)` (`comemo::evict`) drops those not used between its last `max_age + 1` calls; 0 drops all.
+- Every version of a file's text, some three times its size each. `evict_sources()` drops them. The next compile parses a changed
+  file as a whole and can reuse little, so call it rarely.
+- The document of a `TypstCompileWorld`, until its `free()`. typst.ts's `compile()` leaves that to JavaScript's garbage collector.
+Neither method touches the jump state or an incremental server.
 
 H-002: `text_at(page, x, y)` gives `undefined` or `{ x, y, w, h }` (pt, page coordinates, top-left origin, `w > 0`, `h > 0`):
 the axis-aligned page-space box of the topmost text item whose box contains the point. An item box runs from the item position
