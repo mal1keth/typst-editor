@@ -449,8 +449,8 @@ describe("an identity in debt is not served", () => {
 
 describe("whole-state frames", () => {
   it("a client re-sending the same whole state is charged: 1013, then 1008 for a session that keeps coming back", async () => {
-    // Every frame is charged at least 0.02 ms, however fast the server scans it, so 200 of them always cost more than this.
-    const w = await limitedWorld(["session_capacity_ms=2", "session_refill_ms=0.1"]);
+    // Every frame is charged at least 0.02 ms, however fast the server scans it, so 200 of them always cost more than 2 ms.
+    const w = await limitedWorld(["session_capacity_ms=2", "session_refill_ms=0"]);
     const projectId = project(w);
     const session = "tab-r-0123456789";
     const resend = async (first: number): Promise<CloseInfo> => {
