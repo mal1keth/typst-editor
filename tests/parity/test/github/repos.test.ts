@@ -153,6 +153,18 @@ describe('GET /api/github/repos/:owner/:repo/check', () => {
     ).toBe(true);
   });
 
+  it('lists the branches in pages, and checks the one asked for', async () => {
+    fake.addRepo('octo/branches');
+    for (let i = 0; i < 100; i++) fake.commit('octo/branches', `b${i}`, {});
+    fake.commit('octo/branches', 'größe/v 2', { 'x.typ': 'x' });
+    const ask = (path: string) => request(server, 'GET', `/api/github/repos/octo/${path}`, { cookie: ownerCookie });
+    expect((await ask('branches/branches')).json()).toHaveLength(100);
+    expect((await ask('branches/branches?page=2')).json()).toEqual(['größe/v 2']);
+    const check = await ask(`branches/check?branch=${encodeURIComponent('größe/v 2')}`);
+    expect(check.json()).toMatchObject({ typFiles: ['x.typ'], totalFiles: 1 });
+    for (const path of ['branches/check?branch=gone', 'missing/branches']) expect((await ask(path)).status).toBe(403);
+  });
+
   it('a repository without .typ files', async () => {
     fake.addRepo('octo/plain');
     fake.commit('octo/plain', 'main', { 'README.md': 'r\n' });

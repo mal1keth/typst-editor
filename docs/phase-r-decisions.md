@@ -2706,6 +2706,27 @@ Why not GitHub's search: it can't be limited to the repositories an account can 
 Limits: the end is a page that brings nothing new, so every full read costs a call more. A repository updated while the pages are read can be
 missed until the list is opened again. A search for a name that isn't there reads every page, 30 calls for 3,000 repositories, of the 5,000 an hour an account has.
 
+## D-521: Switching a project to another branch is a pull of that branch
+Decision:
+1. `GET /api/github/repos/{owner}/{repo}/branches?page=` lists branch names, 100 a page. The import dialog, the form that links a project and the
+   GitHub panel choose from it (`BranchField`). `GET .../check` takes `?branch=`.
+2. `GET .../pull/preview?branch=` and `branch` in the body of `POST .../pull` pull another branch: the same staged download, the same question and the
+   same checks under the lock as D-410 and D-415. The branch and the last sync are written in one UPDATE after the files. Until then the
+   project stays on its branch, so a cancelled or failed switch changes nothing. Linking anew would forget the last sync first (D-437) and ask about every file.
+3. Files that are as they were at the last sync are on GitHub and are replaced without a question. Not when the branch they were pushed to is gone from
+   GitHub: then every file that would be lost is listed.
+4. Push, pull and auto-pull read the link again once they hold the project's lock (`lock_linked`). When it is another repository or branch by
+   then, they do nothing: 412 (an auto-pull reports it as its error), and the panel shows the new state. Before, a push that waited for a switch would have found the old branch
+   unmoved and replaced its files with the new branch's. Linking takes the lock too. An auto-pull also stops when somebody else synced meanwhile.
+5. A pull clears the last sync after its download and before it touches a file. If the server stops in between, or a file can't be written, the
+   project counts as never pulled (D-411.4, D-415.3) until it is pulled again. This narrows the gap of D-415.7.
+6. The web no longer has its answer for a server without the preview route (D-410.4); every version since has the route.
+7. A pull saves the open documents and looks at the files a second time after its download, before it replaces any: 409 when one changed, and the
+   panel asks again. An auto-pull does the same and counts a changed file as a conflict. What a switch replaces or removes is recorded like that of a pull (D-511). Before, text typed during the download was replaced (D-301),
+   and lost when its file isn't on the other branch.
+8. Only the owner switches the branch, as only the owner links. A push names the branch the panel shows, and is refused with 412 when the project is on another.
+Limits: a branch that was force-pushed since the last sync is not noticed; its old files count as pushed, as in a plain pull.
+
 ## D-512: A document's Yjs state is kept over restarts
 Decision:
 1. The state is in `DATA_DIR/live/<projectId>/<path>`, from the moment a document is opened (`rust-server/src/ws/journal.rs`). The file
