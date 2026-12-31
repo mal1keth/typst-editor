@@ -114,6 +114,7 @@ export function SharePage() {
   if (token && sharedProjectId) {
     return (
       <EditorLayout
+        key={token}
         projectId={sharedProjectId}
         shareToken={token}
         onBack={() => navigate("/", { replace: true })}

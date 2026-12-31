@@ -635,6 +635,11 @@ pub fn peers_msg(others: bool, left: Option<u64>) -> String {
     format!(r#"{{"type":"peers","others":{others}{left}}}"#)
 }
 
+/// D-540: `{type: "comments", thread}`: the thread changed, or (null) any of them. The tab asks for it over HTTP.
+pub fn comments_msg(thread: Option<i64>) -> String {
+    serde_json::json!({ "type": "comments", "thread": thread }).to_string()
+}
+
 /// A number printed like JavaScript's `String(n)` (Number::toString, ECMA-262 §6.1.6.1.20).
 pub fn js_number(n: f64) -> String {
     if n.is_nan() {

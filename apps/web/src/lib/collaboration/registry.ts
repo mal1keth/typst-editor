@@ -35,6 +35,8 @@ export interface Controls {
   synced(): boolean;
   /** See textSource. */
   onSync(listener: () => void): () => void;
+  onComments(listener: (thread: number | null) => void): () => void;
+  lineage(): string | null;
   cursors: Cursors;
   saves(): boolean;
   /** D-302: see collaborationOwnsFile. */
@@ -124,18 +126,23 @@ export function collaborationOwnsFile(state: CollabState | null): boolean {
  * What the editor binding (editor-binding.ts) reads: the collaboration's
  * current Y.Text (a rebuild replaces it), whether it has synced, and a
  * callback after each handled sync (which returns an unsubscribe function), and
- * the cursors in the file.
+ * the cursors in the file. For the comments: the lineage of the text, and a
+ * callback when the server says that a thread (null: any) changed.
  */
 export function textSource(state: CollabState): {
   text(): Y.Text;
   synced(): boolean;
   onSync(listener: () => void): () => void;
+  onComments(listener: (thread: number | null) => void): () => void;
+  lineage(): string | null;
   cursors: Cursors | undefined;
 } {
   return {
     text: () => state.ytext,
     synced: () => controls.get(state)?.synced() ?? false,
     onSync: (listener) => controls.get(state)?.onSync(listener) ?? (() => {}),
+    onComments: (listener) => controls.get(state)?.onComments(listener) ?? (() => {}),
+    lineage: () => controls.get(state)?.lineage() ?? null,
     cursors: controls.get(state)?.cursors,
   };
 }
