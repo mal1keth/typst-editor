@@ -16,7 +16,8 @@ fn main() {
         std::process::exit(if typst_editor_server::healthcheck() { 0 } else { 1 });
     }
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-    tracing_subscriber::fmt().with_env_filter(filter).without_time().with_ansi(false).init();
+    // A log line that can't be written is dropped: reporting that on stderr panics when nobody reads stderr either.
+    tracing_subscriber::fmt().with_env_filter(filter).without_time().with_ansi(false).log_internal_errors(false).init();
 
     let config = match Config::from_env() {
         Ok(config) => config,

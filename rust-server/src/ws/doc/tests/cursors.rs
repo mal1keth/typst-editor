@@ -1,5 +1,7 @@
 //! D-502: who a cursor belongs to, and who is sent it.
 
+use std::sync::atomic::Ordering;
+
 use super::*;
 use crate::ws::wire::Wire;
 
@@ -98,6 +100,53 @@ async fn a_tab_that_reconnects_leaves_no_second_cursor() {
     // The other person leaves: the tab is alone, whatever its old connection does.
     detach(&tx, b);
     assert_eq!(new.next_of("peers").await.unwrap()["others"], false);
+    shutdown(&tx).await;
+}
+
+/// D-551: the cursor of a connection that answers no ping goes, and the connection is closed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_connection_loses_its_cursor() {
+    let w = world();
+    let tx = spawn_doc(&w, 1, 60_000, 60_000, "cursor_ping_every=100");
+    let mut a = v3(&tx, 1, Some("u"), Permission::Write).await;
+    let (new, rx) = conn(2, Some("v"), Permission::Write);
+    let heard = new.heard.clone();
+    let mut b = attach_conn(&tx, ConnInit { wire: Wire::V3, ..new }, rx).await;
+    send(&tx, &b, cursor(1));
+    a.next_of("awareness").await.unwrap();
+    // Each ping answered: nothing happens, however long.
+    for _ in 0..6 {
+        while !matches!(b.rx.recv().await.unwrap(), Out::Ping) {}
+        heard.store(true, Ordering::SeqCst);
+    }
+    assert!(a.rx.try_recv().is_err());
+    // Answered no more.
+    assert_eq!(a.next_of("peers").await.unwrap()["left"], 2);
+    let mut pings = 0;
+    loop {
+        match b.rx.recv().await.unwrap() {
+            Out::Ping => pings += 1,
+            Out::Close(code, reason) => break assert_eq!((code, reason.as_str()), (CLOSE_TRY_AGAIN, proto::LOST)),
+            _ => {}
+        }
+    }
+    assert_eq!(pings, 3, "after the last answered one");
+    // The one without a cursor was never asked.
+    assert!(!a.seen.iter().any(|o| matches!(o, Out::Ping)));
+    shutdown(&tx).await;
+}
+
+/// D-551: a tab that came back on a new socket while a ping on the old one was unanswered.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_connection_is_closed_also_once_its_tab_is_back() {
+    let w = world();
+    let tx = spawn_doc(&w, 1, 60_000, 60_000, "cursor_ping_every=100");
+    let _b = v3(&tx, 1, Some("v"), Permission::Write).await;
+    let mut old = v3(&tx, 2, Some("u"), Permission::Write).await;
+    send(&tx, &old, cursor(1));
+    while !matches!(old.next().await, Out::Ping) {}
+    let _new = v3_again(&tx, 3, &old).await;
+    assert_eq!(old.next_of("never").await, Err((CLOSE_TRY_AGAIN, proto::LOST.to_owned())));
     shutdown(&tx).await;
 }
 

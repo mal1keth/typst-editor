@@ -182,6 +182,10 @@ struct Conn {
     id: u64,
     out: mpsc::UnboundedSender<Out>,
     queued: Arc<std::sync::atomic::AtomicUsize>,
+    /// `ConnInit::heard`.
+    heard: Arc<std::sync::atomic::AtomicBool>,
+    /// D-551: pings sent since the last sign of life.
+    unanswered: u32,
     read_only: bool,
     user: Option<WsUser>,
     identity: Arc<str>,
@@ -229,6 +233,9 @@ enum Phase {
 
 /// A flush's caller: its project guard, if it holds it (D-095), and who to answer.
 type FlushWaiter = (Option<std::sync::Weak<tokio::sync::OwnedMutexGuard<()>>>, oneshot::Sender<()>);
+
+/// D-551: a connection that let this many pings in a row pass unanswered is lost.
+const MAX_UNANSWERED: u32 = 3;
 
 /// Who typed: a user's id, or None for anyone who came through a share link without an account (D-507).
 type Editor = Option<String>;
@@ -303,6 +310,7 @@ pub(super) struct Actor {
     save_due: Timer,
     gc_due: Timer,
     quiet_due: Timer,
+    ping_due: Timer,
     pending_save: bool,
     next_job: u64,
     inflight: Option<InFlight>,
@@ -423,6 +431,7 @@ impl Actor {
             save_due: None,
             gc_due: None,
             quiet_due: None,
+            ping_due: None,
             pending_save: false,
             next_job: 0,
             inflight: None,
@@ -601,6 +610,7 @@ impl Actor {
             }
             DocCmd::GcTimer => self.on_gc_timer(),
             DocCmd::QuietTimer => self.on_quiet_timer(),
+            DocCmd::PingTimer => self.on_ping_timer(),
             DocCmd::PersistDone { job, result } => self.persist_done(job, result),
             DocCmd::RecoveryDone { conn_id, text } => self.recovery_done(conn_id, text),
             DocCmd::Flush { held, reply } => self.flush(held, reply),
@@ -663,6 +673,8 @@ impl Actor {
             id: conn.id,
             out: conn.out,
             queued: conn.queued,
+            heard: conn.heard,
+            unanswered: 0,
             read_only: conn.permission == Permission::Read,
             user: conn.user,
             identity: Arc::from(conn.identity.as_str()),
@@ -1139,6 +1151,40 @@ impl Actor {
         }
     }
 
+    /// D-551: runs while anybody here has a cursor or a ping to answer.
+    pub(super) fn arm_ping(&mut self) {
+        if self.ping_due.is_none() {
+            self.ping_due = self.arm(Instant::now() + self.env.limits.cursor_ping_every, || DocCmd::PingTimer);
+        }
+    }
+
+    /// D-551: a socket that let `MAX_UNANSWERED` pings pass has lost its connection: its cursor goes, and it is closed.
+    /// So is one whose cursor went meanwhile (its tab is back on a new socket): the unanswered ping would keep it for long.
+    fn on_ping_timer(&mut self) {
+        if !Self::due(&mut self.ping_due) || self.phase != Phase::Live {
+            return;
+        }
+        for i in 0..self.conns.len() {
+            let c = &mut self.conns[i];
+            if c.heard.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                c.unanswered = 0;
+            }
+            if c.closed || (c.cursor.is_none() && c.unanswered == 0) {
+                continue;
+            }
+            if c.unanswered < MAX_UNANSWERED {
+                c.unanswered += 1;
+                let _ = c.out.send(Out::Ping);
+            } else {
+                self.drop_cursor(i);
+                self.close(i, CLOSE_TRY_AGAIN, proto::LOST);
+            }
+        }
+        if self.conns.iter().any(|c| !c.closed && (c.cursor.is_some() || c.unanswered > 0)) {
+            self.arm_ping();
+        }
+    }
+
     /// Every open session's last applied seq was acknowledged as saved.
     fn all_acknowledged(&self) -> bool {
         let saved = self.lock_saved();
@@ -1151,7 +1197,7 @@ impl Actor {
     }
 
     fn cancel_timers(&mut self) {
-        for slot in [&mut self.save_due, &mut self.gc_due, &mut self.quiet_due] {
+        for slot in [&mut self.save_due, &mut self.gc_due, &mut self.quiet_due, &mut self.ping_due] {
             stop_timer(slot);
         }
         self.pending_save = false;

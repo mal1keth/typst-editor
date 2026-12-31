@@ -1804,7 +1804,7 @@ Decision (amends D-410, D-411, D-412):
    the head).
 4. A recursive tree that GitHub reports `truncated: true` is refused by the pull, the auto-pull and the preview
    ("GitHub returned a partial file list for this repository; pulling it is not supported yet"); nothing is written.
-   Proper support for such repositories stays deferred (D-414).
+   D-524 has the message and the reason.
 5. full_import's "unchanged" check treats any error reading a local path (for example a local file where the remote
    has a folder) as changed, never as a failed pull.
 6. Web: the panel saves pending editor text (`onBeforePush`) before asking for the preview; the editor is reset after
@@ -2517,7 +2517,7 @@ Decision:
    server noticed that its old connection was lost. That old connection counts as nobody and its cursor messages are
    dropped.
 4. v2 sockets get the relay only, with the sender on it, and can still send. A tab from before this change ignores both messages.
-Known limit: the server does not ping, so the cursor of a computer that vanished (sleep, lost network) and does not come
+Known limit, until D-551: the server does not ping, so the cursor of a computer that vanished (sleep, lost network) and does not come
 back stays until the proxy or the kernel gives up on the connection, as its avatar does.
 Why: a client could show a cursor under someone else's name, and a client cannot tell from `presence`, which covers the
 whole project and lists each person once, whether anybody else is in this file.
@@ -2739,6 +2739,17 @@ Decision:
 Limits: a push sends the files as they are when "Push" is clicked, so what somebody else typed, uploaded or deleted while the dialog was open goes
 with it. The base can move as well when a project that was never pulled is pushed to a new branch: it is the head at that moment.
 
+## D-524: A file list that GitHub cuts short is refused everywhere
+GitHub answers a recursive tree with at most 100,000 entries or 7 MB and marks a longer one `truncated: true`.
+Decision: the client's `get_tree` is the one place that reads a file list, and there a cut list is an error: "GitHub lists only part of this
+repository, because it has too many files. It can't be imported or synced." So the check in the import dialog, the import, the pull, the
+auto-pull (either of its two lists), both previews and the push all stop before they write anything. Before, the check showed too small numbers and
+the push worked with the part it got: it left out a deletion, and lost the line endings of a file it didn't find. Amends D-415.4 (its message).
+Why the rest isn't read folder by folder: a list is cut only at tens of thousands of files, and an import asks GitHub for each file, of 5,000
+requests an hour. Such an import could never end. A push or an auto-pull of a project that was linked while the repository was smaller would need
+fewer requests, but is refused as well: one rule. A repository of more than about 5,000 files fails on the hourly limit for the same reason. Downloading
+the repository as one archive would solve both, if anybody needs it.
+
 ## D-512: A document's Yjs state is kept over restarts
 Decision:
 1. The state is in `DATA_DIR/live/<projectId>/<path>`, from the moment a document is opened (`rust-server/src/ws/journal.rs`). The file
@@ -2836,3 +2847,21 @@ Decision:
    made from a template and the zip have none. A guest who signs in keeps theirs; a deleted account's stay without a name.
 Limits: an older server ignores the table; a file moved while one runs leaves its comments under the old name. What replaces a deleted file
 under the same name gets that file's comments in its list.
+
+## D-551: The cursor of a lost connection goes within a minute
+Decision (ends D-502's known limit):
+1. A socket whose cursor others can see is pinged every 15 s. Browsers answer by themselves, unless the system has suspended the tab. Any message
+   counts as an answer. After three pings without one the others are told that the cursor left, and the socket is closed 1013
+   "Connection lost; reconnect". So a cursor goes 45 to 60 s after the last sign of life; the avatar once the closed connection is dropped, up to 30 s later.
+2. A poor line that is silent for less than 45 s changes nothing, so cursors don't flicker. After a longer silence the tab reconnects, merges as after
+   any drop, and its cursor is back.
+3. Only sockets with a cursor are pinged: a tab that is alone, one that is still loading a large document and a reader cost nothing and are never cut.
+   A socket that has a ping to answer is asked on without its cursor too: its tab may be back on a new connection, and the ping would keep the old one.
+Before, nothing asked: with somebody else typing, the unsent data was tried again for about 15 minutes (Linux's `tcp_retries2`); in a quiet
+file the proxy's TCP keepalive ended it after some 2.5 minutes. Both are the defaults of Linux and Go, not measured on the live site.
+Limits: the avatar of a vanished tab without a cursor stays as long as before. A tab that needs more than 45 s for one message, up or down, is cut once.
+Why closing and not only hiding the cursor: a ping nobody acknowledges is unsent data as well, and would keep a quiet connection for 15 minutes instead of 2.5.
+
+## D-552: A log line that can't be written is dropped
+The logger runs with `log_internal_errors(false)`. Its default is to report such a line on stderr, and that panics when stderr is closed
+too: any task that logged then ended, the one that handles signals among them, so SIGTERM did nothing.
