@@ -2829,6 +2829,7 @@ Decision:
 6. All threads are found in one walk over the document's pieces, half a second after typing stops. Until then the marks move with the text. The list is in the
    file pane, as GitHub is, with the open file's threads first and in the order of its text. Comments are shown as plain text.
 Limits: a passage whose first word is replaced keeps its mark only from the next word on. If the text of a passage or near it was changed since the file was
-last opened, and the document then gets a new lineage, the mark is lost for good. A comment or reply being written is lost when the list is closed, and a
+last opened, and the document then gets a new lineage, the mark is lost for good. So it is
+when, right after a new lineage, the one who changes a passage leaves the file within half a second. A comment or reply being written is lost when the list is closed, and a
 reply when somebody deletes its thread. A comment covers at most 2,000 characters of a longer selection. On Windows with a German keyboard Ctrl+Alt+M types µ;
 the button in the format bar does the same.

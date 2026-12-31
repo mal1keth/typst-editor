@@ -112,22 +112,25 @@ it("reads one thread when the server says that it changed, and all after a sync"
 });
 
 it("keeps what was written when sending fails or the thread is resolved meanwhile", async () => {
-  stored = [thread(10)];
+  stored = [thread(10), thread(20)];
   await render();
+  const card = () => host.querySelector<HTMLElement>('[data-thread="10"]')!;
   const reply = vi.spyOn(api.comments, "reply").mockRejectedValueOnce(new Error("Failed to fetch"));
-  await click("Reply");
+  await click("Reply", card());
   expect(document.activeElement?.getAttribute("aria-label")).toBe("Reply");
   await type("my answer");
   await click("Reply", host.querySelector("form")!);
   expect(host.textContent).toContain("Failed to fetch");
-  stored = [thread(10, { resolved: true })];
+  // Another thread is answered as well, and the first one resolved.
+  await click("Reply", cards()[0]);
+  stored = [thread(10, { resolved: true }), thread(20)];
   await act(async () => (socket.comments(10), await settled()));
-  expect(host.querySelector("textarea")!.value).toBe("my answer");
-  stored = [thread(10, {}, [{ body: "my answer", mine: true }])];
-  reply.mockResolvedValueOnce(only(...stored));
-  await click("Reply", host.querySelector("form")!);
-  expect(host.querySelector("textarea")).toBeNull();
-  expect(document.activeElement).toBe(cards()[0]);
+  expect(card().querySelector("textarea")!.value).toBe("my answer");
+  stored = [thread(10, {}, [{ body: "my answer", mine: true }]), thread(20)];
+  reply.mockResolvedValueOnce(only(stored[0]));
+  await click("Reply", card().querySelector("form")!);
+  expect(card().querySelector("textarea")).toBeNull();
+  expect(document.activeElement).toBe(card());
 });
 
 it("shows the reply that kept a thread from being resolved", async () => {

@@ -11,7 +11,7 @@ import { formatKeymap } from "./formatKeymap";
 import { editorPrefs } from "./editorPrefs";
 import { typstComplete, type ProjectPaths } from "./typstComplete";
 import { useProjectStore } from "@/stores/projectStore";
-import { commentAt, commentMarks, placeMarks, selectedPlace, selectMark, type CommentPlace, type CommentsInEditor, type MarkMemory } from "./commentMarks";
+import { clearMarks, commentAt, commentMarks, placeMarks, selectedPlace, selectMark, type CommentPlace, type CommentsInEditor, type MarkMemory } from "./commentMarks";
 import { jumpHighlight } from "./jumpHighlight";
 import { jumpAnnotation } from "@/lib/jump";
 import type { JumpReplacement } from "./jumpReplacement";
@@ -278,6 +278,7 @@ export const EditorPanel = memo(function EditorPanel({ initialContent, onChange,
   // After the binding effect too: the marks need the shared text in the editor.
   useEffect(() => {
     const view = viewRef.current;
+    if (view && !threads) clearMarks(view);
     if (!view || !collab || !threads) return;
     const source = textSource(collab);
     if (markMemoryRef.current?.of !== collab) markMemoryRef.current = { of: collab, anchors: new Map(), changed: false, edited: false };

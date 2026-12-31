@@ -16,6 +16,8 @@ export function useComments(projectId: string, shareToken: string | undefined, e
   // What to read next; null: everything. One read at a time, so that an older answer never comes last.
   const wanted = useRef(new Set<number | null>());
   const reading = useRef(false);
+  /** The places `move` has stored. */
+  const sent = useRef(new Set<string>());
 
   /** `answer` has every thread, or only `thread` (none, if it is gone). */
   const take = useCallback((thread: number | null, answer: Comments) => {
@@ -53,6 +55,7 @@ export function useComments(projectId: string, shareToken: string | undefined, e
 
   useEffect(() => {
     if (!enabled || !collab) return;
+    sent.current.clear();
     const source = textSource(collab);
     const stops = [source.onSync(() => void refresh(null)), source.onComments((thread) => void refresh(thread))];
     if (source.synced()) void refresh(null);
@@ -76,8 +79,7 @@ export function useComments(projectId: string, shareToken: string | undefined, e
     [take, refresh],
   );
 
-  // One after another, and each anchor once: two tabs that see different texts for a moment must not move a thread to and fro.
-  const sent = useRef(new Set<string>());
+  // One after another, and each anchor once for each opening of a file: two tabs that see different texts for a moment must not move a thread to and fro.
   const moving = useRef<Promise<unknown>>(Promise.resolve());
   const move = useCallback(
     (id: number, place: CommentPlace) => {

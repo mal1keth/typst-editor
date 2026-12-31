@@ -1192,7 +1192,7 @@ export function EditorLayout({
           <>
             <Panel id="sidebar" order={1} defaultSize={sidebarSize} minSize={10} maxSize={30}>
               <div id={FILE_PANE_ID} className="flex h-full flex-col bg-ground">
-                {!showHistory && !((showGitHub || showComments) && !readOnly) && (
+                {!showHistory && !((showGitHub && !readOnly) || (showComments && mayComment)) && (
                   <SegmentedControl
                     label="Side panel"
                     options={filePaneTabs}

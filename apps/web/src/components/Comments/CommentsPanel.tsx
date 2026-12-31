@@ -106,8 +106,14 @@ interface Props {
 /** The project's comments (D-541): those of the open file first, as they come in its text. */
 export function CommentsPanel({ projectId, shareToken, comments, activeFilePath, paths, placed, selected, onSelect, onShow, draft, onDraftEnd, onClose }: Props) {
   const [filter, setFilter] = useState<"open" | "resolved">("open");
-  /** The one form that is open under a thread: a reply (`comment` null) or a change. */
-  const [form, setForm] = useState<{ thread: number; comment: number | null } | null>(null);
+  /** The forms open under threads: replies (`comment` null) and changes. */
+  const [forms, setForms] = useState<{ thread: number; comment: number | null }[]>([]);
+  const writing = (thread: number, comment: number | null) => forms.some((f) => f.thread === thread && f.comment === comment);
+  const openForm = (thread: number, comment: number | null) => setForms((now) => [...now, { thread, comment }]);
+  const closeForm = (thread: number, comment: number | null) => {
+    setForms((now) => now.filter((f) => f.thread !== thread || f.comment !== comment));
+    focus(thread);
+  };
   const [error, setError] = useState<string | null>(null);
   const listRef = useRef<HTMLDivElement>(null);
   const { threads, admin, refresh, write } = comments;
@@ -148,7 +154,7 @@ export function CommentsPanel({ projectId, shareToken, comments, activeFilePath,
   };
   const shown = threads
     // What is being written under a thread stays, also when somebody resolves it meanwhile.
-    .filter((t) => t.resolved === (filter === "resolved") || t.id === form?.thread)
+    .filter((t) => t.resolved === (filter === "resolved") || forms.some((f) => f.thread === t.id))
     .sort((a, b) => {
       const [x, y] = [order(a), order(b)];
       return x !== y ? x - y : a.path.localeCompare(b.path) || a.id - b.id;
@@ -191,16 +197,15 @@ export function CommentsPanel({ projectId, shareToken, comments, activeFilePath,
                   <span className="font-medium text-ink">{c.author}</span> {timeFormat.format(parseServerDate(c.createdAt) ?? undefined)}
                   {c.edited && ", edited"}
                 </p>
-                {form?.comment === c.id ? (
+                {writing(t.id, c.id) ? (
                   <CommentForm
                     label="Change your comment"
                     submit="Save"
                     initial={c.body}
-                    onCancel={() => (setForm(null), focus(t.id))}
+                    onCancel={() => closeForm(t.id, c.id)}
                     onSubmit={async (body) => {
                       await write(t.id, api.comments.change(projectId, shareToken, c.id, { body }));
-                      setForm(null);
-                      focus(t.id);
+                      closeForm(t.id, c.id);
                     }}
                   />
                 ) : (
@@ -208,7 +213,7 @@ export function CommentsPanel({ projectId, shareToken, comments, activeFilePath,
                     <p className="break-words whitespace-pre-wrap text-ink">{c.body}</p>
                     <div className="flex gap-3 text-[12px] text-muted empty:hidden">
                       {c.mine && (
-                        <button type="button" className="hover:text-ink pointer-coarse:py-2.5" onClick={() => setForm({ thread: t.id, comment: c.id })}>
+                        <button type="button" className="hover:text-ink pointer-coarse:py-2.5" onClick={() => openForm(t.id, c.id)}>
                           Edit
                         </button>
                       )}
@@ -230,20 +235,19 @@ export function CommentsPanel({ projectId, shareToken, comments, activeFilePath,
               </li>
             ))}
           </ul>
-          {form?.thread === t.id && form.comment === null ? (
+          {writing(t.id, null) ? (
             <CommentForm
               label="Reply"
               submit="Reply"
-              onCancel={() => (setForm(null), focus(t.id))}
+              onCancel={() => closeForm(t.id, null)}
               onSubmit={async (body) => {
                 await write(t.id, api.comments.reply(projectId, shareToken, t.id, body));
-                setForm(null);
-                focus(t.id);
+                closeForm(t.id, null);
               }}
             />
           ) : (
             <div className="flex flex-wrap gap-1.5">
-              <Button onClick={() => (onSelect(t.id), setForm({ thread: t.id, comment: null }))}>Reply</Button>
+              <Button onClick={() => (onSelect(t.id), openForm(t.id, null))}>Reply</Button>
               <Button
                 variant="ghost"
                 onClick={() => {

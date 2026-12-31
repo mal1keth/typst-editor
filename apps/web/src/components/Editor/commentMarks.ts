@@ -88,6 +88,8 @@ export function commentMarks(on: { pick(id: number): void; changed(local: boolea
   ];
 }
 
+export const clearMarks = (view: EditorView) => view.dispatch({ effects: setMarks.of(Decoration.none) });
+
 /** The mark at `pos`, the shortest if there are several. */
 export function commentAt(view: EditorView, pos: number): number | null {
   let best: (Range & { id: number }) | null = null;
