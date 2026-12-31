@@ -67,6 +67,10 @@ pub async fn full_import(
     let (blobs, dirs) = tree_items(&tree)?;
     let staging = Staging::new(&state.storage)?;
     let sizes = download(gh, owner, repo, &blobs, &staging).await?;
+    // Until the caller records the new sync, the files may be half of one commit and half of another. If it ends
+    // here, the project counts as never pulled, so that no push or auto-pull takes them for the last sync's.
+    let unsynced = "UPDATE projects SET github_last_sync_sha = NULL WHERE id = ?1";
+    state.db.execute(unsynced, [project_id.to_string()]).await?;
     let file_count = blobs.len();
     let rows: Vec<FileRow> = blobs
         .iter()

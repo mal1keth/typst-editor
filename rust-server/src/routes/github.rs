@@ -1,12 +1,14 @@
 //! GitHub routes (routes/github.ts:262-867). Router-level auth then noGuest (:25-27).
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde_json::{json, Value};
+use tokio::sync::OwnedMutexGuard;
 
 use crate::auth::session::{forbid_guest, require_auth, require_project_access, Session};
 use crate::db::models::Permission;
@@ -29,6 +31,7 @@ pub fn router() -> Router<AppState> {
         .route("/api/github/projects/{project_id}/github/status", get(status))
         .route("/api/github/projects/{project_id}/github/auto-pull", post(auto_pull))
         .route("/api/github/repos/{owner}/{repo}/check", get(check))
+        .route("/api/github/repos/{owner}/{repo}/branches", get(list_branches))
         .route("/api/github/import", post(import))
 }
 
@@ -98,10 +101,27 @@ impl Repo {
 }
 
 /// The repository a project is linked to; `branch` defaults to main.
-struct Linked {
-    full: String,
-    branch: String,
-    last_sync: Option<String>,
+pub(super) struct Linked {
+    pub full: String,
+    pub branch: String,
+    pub last_sync: Option<String>,
+}
+
+/// D-521: takes the project's lock and reads its link again. 412 when it was linked to another repository or
+/// branch while the request waited: the files here are no longer those of the branch it meant.
+pub(super) async fn lock_linked(
+    state: &AppState,
+    project_id: &str,
+    link: &Linked,
+) -> Result<(Arc<OwnedMutexGuard<()>>, Linked), AppError> {
+    let guard = state.lock_project(project_id).await?;
+    match linked_repo(state, project_id).await? {
+        Some(now) if now.full == link.full && now.branch == link.branch => Ok((guard, now)),
+        _ => Err(AppError::json(
+            StatusCode::PRECONDITION_FAILED,
+            "The project was switched to another branch or repository meanwhile. Nothing was changed.",
+        )),
+    }
 }
 
 async fn linked_repo(state: &AppState, project_id: &str) -> Result<Option<Linked>, AppError> {
@@ -122,9 +142,10 @@ async fn linked_repo(state: &AppState, project_id: &str) -> Result<Option<Linked
     }))
 }
 
-pub(super) async fn set_sync(state: &AppState, project_id: &str, sha: &str) -> Result<(), AppError> {
-    let sql = "UPDATE projects SET github_last_sync_sha = ?1, updated_at = ?2 WHERE id = ?3";
-    state.db.execute(sql, (sha.to_string(), now_iso(), project_id.to_string())).await?;
+/// The project's files now are those of `sha` on `branch`.
+pub(super) async fn set_sync(state: &AppState, project_id: &str, branch: &str, sha: &str) -> Result<(), AppError> {
+    let sql = "UPDATE projects SET github_branch = ?1, github_last_sync_sha = ?2, updated_at = ?3 WHERE id = ?4";
+    state.db.execute(sql, (branch.to_string(), sha.to_string(), now_iso(), project_id.to_string())).await?;
     Ok(())
 }
 
@@ -201,6 +222,18 @@ async fn list_repos(
     Ok(Json(Value::Array(out)))
 }
 
+async fn list_branches(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((owner, repo)): Path<(String, String)>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Result<Json<Value>, AppError> {
+    let s = authed(&state, &headers).await?;
+    let token = connected_token(&state, &s.user_id).await?;
+    let data = client(&state, &token).list_branches(&owner, &repo, page_of(&q)).await.map_err(no_repo_access)?;
+    Ok(Json(data.as_array().into_iter().flatten().filter_map(|b| b.get("name")).collect()))
+}
+
 async fn link(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -216,6 +249,8 @@ async fn link(
     let r = Repo::parse(&full);
     let gh = client(&state, &token);
     async { gh.get_repo(&r.owner, r.repo()?).await }.await.map_err(no_repo_access)?;
+    // A push, pull or auto-pull that runs still means the old link.
+    let _guard = state.lock_project(&project_id).await?;
     let sql = "UPDATE projects SET github_last_sync_sha = CASE WHEN github_repo_full_name IS ?1 AND github_branch IS ?2 THEN github_last_sync_sha ELSE NULL END, \
                github_repo_full_name = ?1, github_branch = ?2, updated_at = ?3 WHERE id = ?4";
     state.db.execute(sql, (full.clone(), branch.clone(), now_iso(), project_id)).await?;
@@ -282,23 +317,26 @@ async fn pull(
     RawBody(raw): RawBody,
 ) -> Result<Json<Value>, AppError> {
     let (s, link, token) = ready_to_pull(&state, &headers, &project_id).await?;
-    let expect = pull_expect(&raw)?;
-    Ok(Json(run_pull(state, s.user_id, project_id, link.full, link.branch, token, expect).await?))
+    let req = pull_request(&raw)?;
+    Ok(Json(run_pull(state, s.user_id, project_id, link, token, req).await?))
 }
 
-/// D-410.3, D-415.1: what a pull body expects (`expectRemoteSha`, `expectLocal`).
-pub(super) struct PullExpect {
+/// D-410.3, D-415.1: what a pull body expects (`expectRemoteSha`, `expectLocal`), and the branch to switch to.
+#[derive(Default)]
+pub(super) struct PullRequest {
+    pub branch: Option<String>,
     pub remote_sha: Option<String>,
     pub local: Option<String>,
 }
 
 /// A blank body or absent fields are None.
-fn pull_expect(raw: &[u8]) -> Result<PullExpect, AppError> {
+fn pull_request(raw: &[u8]) -> Result<PullRequest, AppError> {
     if raw.trim_ascii().is_empty() {
-        return Ok(PullExpect { remote_sha: None, local: None });
+        return Ok(PullRequest::default());
     }
     let body = parse_body(raw)?;
-    Ok(PullExpect {
+    Ok(PullRequest {
+        branch: opt_str(&body, "branch")?.filter(|b| !b.is_empty()).map(String::from),
         remote_sha: opt_str(&body, "expectRemoteSha")?.map(String::from),
         local: opt_str(&body, "expectLocal")?.map(String::from),
     })
@@ -308,9 +346,11 @@ async fn pull_preview(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(project_id): Path<String>,
+    Query(mut q): Query<HashMap<String, String>>,
 ) -> Result<Json<Value>, AppError> {
     let (_, link, token) = ready_to_pull(&state, &headers, &project_id).await?;
-    Ok(Json(run_pull_preview(state, project_id, link.full, link.branch, link.last_sync, token).await?))
+    let branch = q.remove("branch").filter(|b| !b.is_empty());
+    Ok(Json(run_pull_preview(state, project_id, link, branch, token).await?))
 }
 
 async fn push(
@@ -329,7 +369,7 @@ async fn push(
         return Err(AppError::json(StatusCode::BAD_REQUEST, "Invalid branch name"));
     }
     let req = PushRequest { message, new_branch, open_pull_request };
-    Ok(Json(run_push(state, s.user_id, project_id, link.full, link.branch, link.last_sync, req).await?))
+    Ok(Json(run_push(state, s.user_id, project_id, link, req).await?))
 }
 
 async fn auto_pull(
@@ -347,24 +387,26 @@ async fn auto_pull(
     if link.last_sync.is_none() {
         return Ok(Json(json!({ "pulled": false, "reason": "never-synced" })));
     }
-    Ok(Json(run_auto_pull(state, s.user_id, project_id, link.full, link.branch, link.last_sync, token).await?))
+    Ok(Json(run_auto_pull(state, s.user_id, project_id, link, token).await?))
 }
 
 async fn check(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path((owner, repo)): Path<(String, String)>,
+    Query(mut q): Query<HashMap<String, String>>,
 ) -> Result<Json<Value>, AppError> {
     let s = authed(&state, &headers).await?;
     let token = connected_token(&state, &s.user_id).await?;
+    let asked = q.remove("branch").filter(|b| !b.is_empty());
     let gh = client(&state, &token);
     let result: Result<Value, GithubError> = async {
         let repo_data = gh.get_repo(&owner, &repo).await?;
         let default_branch = repo_data.get("default_branch").cloned().unwrap_or(Value::Null);
-        let branch = match &default_branch {
+        let branch = asked.unwrap_or_else(|| match &default_branch {
             Value::String(b) => b.clone(),
             other => other.to_string(),
-        };
+        });
         let head = gh.branch_head(&owner, &repo, &branch).await?;
         let tree = gh.get_tree(&owner, &repo, &head, "true").await?;
         let blobs = || tree_entries(&tree).filter(|i| str_of(i, "type") == Some("blob"));
@@ -398,16 +440,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn pull_expect_reads_the_body() {
+    fn pull_request_reads_the_body() {
         for blank in [&b""[..], b" \n\t ", b"{}"] {
-            let e = pull_expect(blank).unwrap();
+            let e = pull_request(blank).unwrap();
             assert_eq!((e.remote_sha, e.local), (None, None));
         }
-        let e = pull_expect(br#"{"expectRemoteSha":"x","expectLocal":"y"}"#).unwrap();
+        let e = pull_request(br#"{"expectRemoteSha":"x","expectLocal":"y"}"#).unwrap();
         assert_eq!((e.remote_sha.as_deref(), e.local.as_deref()), (Some("x"), Some("y")));
-        let e = pull_expect(br#"{"expectLocal":"y"}"#).unwrap();
+        let e = pull_request(br#"{"expectLocal":"y"}"#).unwrap();
         assert_eq!((e.remote_sha, e.local.as_deref()), (None, Some("y")));
-        match pull_expect(b"{oops") {
+        match pull_request(b"{oops") {
             Err(AppError::Json { status, .. }) => assert_eq!(status, StatusCode::BAD_REQUEST),
             _ => panic!("expected 400"),
         }

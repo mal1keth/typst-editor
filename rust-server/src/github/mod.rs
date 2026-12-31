@@ -195,6 +195,11 @@ impl GithubClient {
         self.get(format!("/user/repos?sort=updated&per_page=100&page={page}")).await
     }
 
+    /// One page of at most 100, like `list_repos`.
+    pub async fn list_branches(&self, owner: &str, repo: &str, page: u32) -> Result<Value, GithubError> {
+        self.get(format!("{}/branches?per_page=100&page={page}", repo_path(owner, repo))).await
+    }
+
     pub async fn get_repo(&self, owner: &str, repo: &str) -> Result<Value, GithubError> {
         self.get(repo_path(owner, repo)).await
     }

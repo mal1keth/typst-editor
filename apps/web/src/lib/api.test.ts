@@ -13,6 +13,8 @@ afterEach(() => {
   fetchMock.mockReset();
 });
 
+const seen = { remoteSha: "s", localSha: null, localToken: "l", unpushed: [] };
+
 /** Calls and the one request each must send: method, path and JSON body. */
 const requests: [() => Promise<unknown>, string, unknown?][] = [
   [() => api.auth.me(), "GET /auth/me"],
@@ -35,13 +37,13 @@ const requests: [() => Promise<unknown>, string, unknown?][] = [
   [() => api.files.move("p", "a", "b"), "POST /projects/p/move", { from: "a", to: "b" }],
   [() => api.files.duplicate("p", "a"), "POST /projects/p/duplicate", { from: "a" }],
   [() => api.github.repos(2), "GET /github/repos?page=2"],
-  [() => api.github.link("p", "o/r"), "POST /github/projects/p/github/link", { repoFullName: "o/r" }],
+  [() => api.github.branches("o/r", 1), "GET /github/repos/o/r/branches?page=1"],
+  [() => api.github.link("p", "o/r", "b"), "POST /github/projects/p/github/link", { repoFullName: "o/r", branch: "b" }],
   [() => api.github.unlink("p"), "POST /github/projects/p/github/unlink"],
   [() => api.github.pullPreview("p"), "GET /github/projects/p/github/pull/preview"],
-  [() => api.github.pull("p"), "POST /github/projects/p/github/pull"],
-  [() => api.github.pull("p", {}), "POST /github/projects/p/github/pull"],
-  [() => api.github.pull("p", { remoteSha: "s", local: "" }), "POST /github/projects/p/github/pull", { expectRemoteSha: "s", expectLocal: "" }],
-  [() => api.github.pull("p", { remoteSha: "", local: "l" }), "POST /github/projects/p/github/pull", { expectLocal: "l" }],
+  [() => api.github.pullPreview("p", "feat/ü&x"), "GET /github/projects/p/github/pull/preview?branch=feat%2F%C3%BC%26x"],
+  [() => api.github.pull("p", seen), "POST /github/projects/p/github/pull", { expectRemoteSha: "s", expectLocal: "l" }],
+  [() => api.github.pull("p", seen, "b"), "POST /github/projects/p/github/pull", { expectRemoteSha: "s", expectLocal: "l", branch: "b" }],
   [() => api.github.push("p", "msg"), "POST /github/projects/p/github/push", { commitMessage: "msg" }],
   [
     () => api.github.push("p", "msg", { newBranch: "b", openPullRequest: true }),
@@ -50,7 +52,7 @@ const requests: [() => Promise<unknown>, string, unknown?][] = [
   ],
   [() => api.github.status("p"), "GET /github/projects/p/github/status"],
   [() => api.github.autoPull("p"), "POST /github/projects/p/github/auto-pull"],
-  [() => api.github.checkRepo("o", "r"), "GET /github/repos/o/r/check"],
+  [() => api.github.checkRepo("o/r", "a/b"), "GET /github/repos/o/r/check?branch=a%2Fb"],
   [() => api.github.import("o/r", "main", "N"), "POST /github/import", { repoFullName: "o/r", branch: "main", projectName: "N" }],
   [() => api.shares.create("p", "read"), "POST /projects/p/shares", { permission: "read" }],
   [() => api.shares.list("p"), "GET /projects/p/shares"],

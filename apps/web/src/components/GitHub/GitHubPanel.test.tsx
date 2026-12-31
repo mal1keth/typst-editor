@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 const mocks = vi.hoisted(() => ({
   status: vi.fn(),
   repos: vi.fn(),
+  branches: vi.fn(),
   pullPreview: vi.fn(),
   pull: vi.fn(),
   push: vi.fn(),
@@ -18,6 +19,7 @@ vi.mock("@/lib/api", () => ({
     github: {
       status: mocks.status,
       repos: mocks.repos,
+      branches: mocks.branches,
       pullPreview: mocks.pullPreview,
       pull: mocks.pull,
       push: mocks.push,
@@ -97,7 +99,7 @@ describe("GitHubPanel pull", () => {
     });
     await mount();
     await click("Pull");
-    expect(mocks.pull).toHaveBeenCalledWith("p1", { remoteSha: "sha2", local: "tok0" });
+    expect(mocks.pull).toHaveBeenCalledWith("p1", expect.objectContaining({ remoteSha: "sha2", localToken: "tok0" }), undefined);
     expect(onPullComplete).toHaveBeenCalled();
   });
 
@@ -150,18 +152,45 @@ describe("GitHubPanel pull", () => {
     expect(mocks.pull).not.toHaveBeenCalled();
     await click("Pull");
     await click("Pull and replace");
-    expect(mocks.pull).toHaveBeenCalledWith("p1", { remoteSha: "sha2", local: "tok1" });
+    expect(mocks.pull).toHaveBeenCalledWith("p1", expect.objectContaining({ remoteSha: "sha2", localToken: "tok1" }), undefined);
   });
 
-  it("asks a generic confirmation when the server has no preview route", async () => {
-    mocks.pullPreview.mockRejectedValue(Object.assign(new Error("Not found"), { status: 404 }));
+  it("switches the branch, and asks first when that replaces something", async () => {
+    const seen = { remoteSha: "s", localSha: "l", localToken: "t", unpushed: [] as object[] };
+    mocks.branches.mockResolvedValue(["main", "feat/x"]);
+    mocks.pullPreview.mockResolvedValueOnce(seen);
     await mount();
+    await click("Change branch");
+    await click("main");
+    expect(mocks.pullPreview).not.toHaveBeenCalled();
+    await click("Change branch");
+    await click("feat/x");
+    expect(mocks.branches).toHaveBeenCalledWith("o/r", 1);
+    expect(mocks.pullPreview).toHaveBeenLastCalledWith("p1", "feat/x");
+    expect(mocks.pull).toHaveBeenLastCalledWith("p1", seen, "feat/x");
+
+    const asked = { ...seen, unpushed: [{ path: "a.typ", action: "update" }] };
+    mocks.pullPreview.mockResolvedValue(asked);
+    mocks.pull.mockClear();
+    await click("Change branch");
+    await click("feat/x");
+    expect(container.textContent).toContain("Switching to feat/x replaces them");
+    expect(mocks.pull).not.toHaveBeenCalled();
+    mocks.pull.mockRejectedValueOnce(Object.assign(new Error("Your files changed since the preview"), { status: 409 }));
+    await click("Switch and replace");
+    expect(mocks.pullPreview).toHaveBeenLastCalledWith("p1", "feat/x");
+    await click("Switch and replace");
+    expect(mocks.pull.mock.calls).toEqual([["p1", asked, "feat/x"], ["p1", asked, "feat/x"]]);
+  });
+
+  it("reads the link again when another tab switched it", async () => {
+    mocks.pullPreview.mockResolvedValue({ remoteSha: "s", localToken: "t", unpushed: [] });
+    mocks.pull.mockRejectedValueOnce(Object.assign(new Error("switched meanwhile"), { status: 412 }));
+    await mount();
+    mocks.status.mockResolvedValue({ linked: true, repoFullName: "o/r", branch: "other", inSync: true });
     await click("Pull");
-    expect(container.textContent).toContain("Pulling replaces your files with the GitHub version.");
-    await click("Pull and replace");
-    expect(mocks.pull).toHaveBeenCalledTimes(1);
-    expect(mocks.pull.mock.calls[0]).toEqual(["p1", undefined]);
-    expect(mocks.pull.mock.calls[0].length).toBe(2);
+    expect(container.textContent).toContain("switched meanwhile");
+    expect(container.textContent).toContain("Branch: other");
   });
 });
 

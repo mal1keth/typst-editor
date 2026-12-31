@@ -13,13 +13,13 @@ use serde_json::{json, Value};
 use tokio::sync::OwnedMutexGuard;
 
 use super::github::{
-    app_msg, check_pull_quota, client, connected_token, no_repo_access, set_sync, text_or, tree_blob_bytes, PullExpect,
-    Repo,
+    app_msg, check_pull_quota, client, connected_token, lock_linked, no_repo_access, set_sync, text_or, tree_blob_bytes, Linked,
+    PullRequest, Repo,
 };
 use crate::error::AppError;
 use crate::github::push_line_endings::{is_text_path, match_remote_line_endings, PushFile};
 use crate::github::staging::decode_blob_content;
-use crate::github::sync::{full_import, merge_pull, on_disk, plan_push, unpushed_before_pull};
+use crate::github::sync::{full_import, merge_pull, on_disk, plan_push, unpushed_before_pull, MergePull};
 use crate::github::{str_of, tree_blobs, GithubClient, GithubError};
 use crate::history::{record_edit, EditSource, FileChange, RecordEdit};
 use crate::http::json::{js_trim, opt_str};
@@ -69,38 +69,31 @@ pub(super) async fn run_pull(
     state: AppState,
     user_id: String,
     project_id: String,
-    full: String,
-    branch: String,
+    link: Linked,
     token: String,
-    expect: PullExpect,
+    req: PullRequest,
 ) -> Result<Value, AppError> {
     spawned(async move {
-        let r = Repo::parse(&full);
+        let r = Repo::parse(&link.full);
+        let branch = req.branch.as_ref().unwrap_or(&link.branch);
         let gh = client(&state, &token);
         let repo = r.repo()?;
         let changed = |msg: &str, head: &str| conflict(json!({ "error": msg, "remoteSha": head }));
-        let sha = gh.branch_head(&r.owner, repo, &branch).await?;
-        if expect.remote_sha.as_ref().is_some_and(|e| *e != sha) {
+        let sha = gh.branch_head(&r.owner, repo, branch).await?;
+        if req.remote_sha.as_ref().is_some_and(|e| *e != sha) {
             return Err(changed("The repository changed since the preview", &sha));
         }
         // D-301: flush, import and reload under one guard (shared with the flush, D-095).
-        let guard = state.lock_project(&project_id).await?;
+        let (guard, link) = lock_linked(&state, &project_id, &link).await?;
         state.collab.flush_locked(&guard, &project_id, None).await;
         // D-415.1: re-read the head and the local files under the guard; nothing is written yet.
-        let head = gh.branch_head(&r.owner, repo, &branch).await?;
+        let head = gh.branch_head(&r.owner, repo, branch).await?;
         if head != sha {
             return Err(changed("The repository changed since the preview", &head));
         }
-        if let Some(want) = &expect.local {
-            let pid = project_id.clone();
-            let last_sync: Option<String> = state
-                .db
-                .call(move |c| {
-                    Ok(c.query_row("SELECT github_last_sync_sha FROM projects WHERE id = ?1", [&pid], |r| r.get(0))?)
-                })
-                .await?;
-            let last_sync = last_sync.filter(|s| !s.is_empty());
-            let u = unpushed_before_pull(&state, &gh, &r.owner, repo, last_sync.as_deref(), &head, &project_id).await?;
+        if let Some(want) = &req.local {
+            let pushed = pushed_commit(&gh, &r.owner, repo, &link, branch).await;
+            let u = unpushed_before_pull(&state, &gh, &r.owner, repo, pushed, &head, &project_id).await?;
             if u.token != *want {
                 return Err(changed("Your files changed since the preview", &head));
             }
@@ -116,33 +109,43 @@ pub(super) async fn run_pull(
         state.thumbnails.notify_project_changed(&project_id);
         let summary = format!("Pulled {file_count} changed files from GitHub");
         record_pull(&state, &project_id, user_id, changes, summary).await;
-        set_sync(&state, &project_id, &sha).await?;
+        set_sync(&state, &project_id, branch, &sha).await?;
         Ok(json!({ "ok": true, "commitSha": sha, "fileCount": file_count }))
     })
     .await
+}
+
+/// The commit whose files count as pushed: the last sync. Not when the project leaves a branch that is gone from
+/// GitHub, because its commits may soon be as well.
+async fn pushed_commit<'a>(gh: &GithubClient, owner: &str, repo: &str, link: &'a Linked, to: &str) -> Option<&'a str> {
+    if to != link.branch && gh.branch_head(owner, repo, &link.branch).await.is_err() {
+        return None;
+    }
+    link.last_sync.as_deref()
 }
 
 /// D-410.2: the local files a pull would replace or remove that changed since the last sync.
 pub(super) async fn run_pull_preview(
     state: AppState,
     project_id: String,
-    full: String,
-    branch: String,
-    last_sync: Option<String>,
+    link: Linked,
+    branch: Option<String>,
     token: String,
 ) -> Result<Value, AppError> {
     spawned(async move {
         let failed = |m: String| AppError::json(StatusCode::INTERNAL_SERVER_ERROR, format!("Pull preview failed: {m}"));
         let gh_msg = |e: GithubError| failed(e.detail());
         state.collab.flush_project(&project_id).await;
-        let r = Repo::parse(&full);
+        let r = Repo::parse(&link.full);
+        let branch = branch.as_ref().unwrap_or(&link.branch);
         let gh = client(&state, &token);
         let repo = r.repo().map_err(gh_msg)?;
-        let head = gh.branch_head(&r.owner, repo, &branch).await.map_err(gh_msg)?;
-        let unpushed = unpushed_before_pull(&state, &gh, &r.owner, repo, last_sync.as_deref(), &head, &project_id)
+        let head = gh.branch_head(&r.owner, repo, branch).await.map_err(gh_msg)?;
+        let pushed = pushed_commit(&gh, &r.owner, repo, &link, branch).await;
+        let unpushed = unpushed_before_pull(&state, &gh, &r.owner, repo, pushed, &head, &project_id)
             .await
             .map_err(|e| failed(app_msg(&e)))?;
-        Ok(json!({ "remoteSha": head, "localSha": last_sync, "unpushed": unpushed.items, "localToken": unpushed.token }))
+        Ok(json!({ "remoteSha": head, "localSha": link.last_sync, "unpushed": unpushed.items, "localToken": unpushed.token }))
     })
     .await
 }
@@ -151,15 +154,13 @@ pub(super) async fn run_auto_pull(
     state: AppState,
     user_id: String,
     project_id: String,
-    full: String,
-    branch: String,
-    local: Option<String>,
+    link: Linked,
     token: String,
 ) -> Result<Value, AppError> {
     spawned(async move {
-        let r = Repo::parse(&full);
+        let r = Repo::parse(&link.full);
         let gh = client(&state, &token);
-        Ok(match auto_pull_inner(&state, &gh, &r, &branch, local, &project_id, &user_id).await {
+        Ok(match auto_pull_inner(&state, &gh, &r, &link, &project_id, &user_id).await {
             Ok(v) => v,
             Err(msg) => json!({ "pulled": false, "reason": "error", "error": msg }),
         })
@@ -171,50 +172,34 @@ async fn auto_pull_inner(
     state: &AppState,
     gh: &GithubClient,
     r: &Repo,
-    branch: &str,
-    local: Option<String>,
+    link: &Linked,
     project_id: &str,
     user_id: &str,
 ) -> Result<Value, String> {
     let gm = |e: GithubError| app_msg(&e.into());
     let am = |e: AppError| app_msg(&e);
     let repo = r.repo().map_err(gm)?;
-    let remote = gh.branch_head(&r.owner, repo, branch).await.map_err(gm)?;
-    if local.as_deref() == Some(remote.as_str()) {
+    let remote = gh.branch_head(&r.owner, repo, &link.branch).await.map_err(gm)?;
+    if link.last_sync.as_ref() == Some(&remote) {
         return Ok(json!({ "pulled": false, "reason": "in-sync" }));
     }
     // D-301: flush, import and reload under one guard (shared with the flush, D-095).
-    let guard = state.lock_project(project_id).await.map_err(am)?;
+    let (guard, now) = lock_linked(state, project_id, link).await.map_err(am)?;
+    let Some(old) = link.last_sync.as_ref().filter(|old| now.last_sync.as_ref() == Some(old)) else {
+        // A pull or a push finished meanwhile, so `remote` may be older than the files here.
+        return Ok(json!({ "pulled": false, "reason": "in-sync" }));
+    };
     state.collab.flush_locked(&guard, project_id, None).await;
-    // D-446.3: merge_pull reserves from its merge plan; a full import (no earlier sync) reserves here.
-    let reservation = match &local {
-        Some(_) => None,
-        None => {
-            let tree = gh.get_tree(&r.owner, repo, &remote, "true").await.map_err(gm)?;
-            let reserved = check_pull_quota(state, project_id, &tree).await;
-            Some(reserved.map_err(|e| {
-                tracing::warn!(project_id, "auto-pull skipped by the quota: {}", app_msg(&e));
-                app_msg(&e)
-            })?)
-        }
-    };
-    let mut conflicts: Vec<String> = Vec::new();
-    let imported = match &local {
-        Some(old) => merge_pull(state, gh, &r.owner, repo, old, &remote, project_id).await.map(|m| {
-            conflicts = m.conflicts;
-            (m.file_count, m.changes)
-        }),
-        None => full_import(state, gh, &r.owner, repo, &remote, project_id).await,
-    };
-    settle_open_documents(state, &guard, project_id, imported.is_ok()).await;
-    drop(reservation);
-    let (file_count, changes) = imported.map_err(am)?;
+    // D-446.3: merge_pull reserves the quota from its merge plan.
+    let pulled = merge_pull(state, gh, &r.owner, repo, old, &remote, project_id).await;
+    settle_open_documents(state, &guard, project_id, pulled.is_ok()).await;
+    let MergePull { file_count, changes, conflicts } = pulled.map_err(am)?;
     state.thumbnails.notify_project_changed(project_id);
     let summary = format!("Auto-pulled {file_count} changed files from GitHub");
     record_pull(state, project_id, user_id.to_string(), changes, summary).await;
     // D-415.2: all-or-nothing; the old sync stays while files diverge.
     if conflicts.is_empty() {
-        set_sync(state, project_id, &remote).await.map_err(am)?;
+        set_sync(state, project_id, &link.branch, &remote).await.map_err(am)?;
         Ok(json!({ "pulled": true, "commitSha": remote, "fileCount": file_count }))
     } else {
         Ok(json!({ "pulled": false, "reason": "diverged", "conflicts": conflicts }))
@@ -264,20 +249,18 @@ pub(super) async fn run_push(
     state: AppState,
     user_id: String,
     project_id: String,
-    full: String,
-    branch: String,
-    last_sync: Option<String>,
+    link: Linked,
     req: PushRequest,
 ) -> Result<Value, AppError> {
     spawned(async move {
         // The push reads files from disk: save open documents first.
         state.collab.flush_project(&project_id).await;
         let token = connected_token(&state, &user_id).await?;
-        let r = Repo::parse(&full);
+        let r = Repo::parse(&link.full);
         let gh = client(&state, &token);
         // Without this check a push would find no local files and delete every file in the repository.
-        let _guard = state.lock_project(&project_id).await?;
-        match push_inner(&state, &gh, &r, &branch, last_sync, &project_id, &req).await {
+        let (_guard, link) = lock_linked(&state, &project_id, &link).await?;
+        match push_inner(&state, &gh, &r, &link.branch, link.last_sync, &project_id, &req).await {
             Ok(v) => Ok(v),
             Err(PushErr::App(e)) => Err(e),
             Err(PushErr::Gh(e)) => {
@@ -403,7 +386,7 @@ async fn push_inner(
         gh.create_ref(owner, repo, &format!("refs/heads/{nb}"), &commit_sha).await?;
     } else {
         gh.update_ref(owner, repo, &format!("heads/{branch}"), &commit_sha).await?;
-        set_sync(state, project_id, &commit_sha).await?;
+        set_sync(state, project_id, branch, &commit_sha).await?;
     }
     let mut out = json!({
         "ok": true,
@@ -632,13 +615,9 @@ mod tests {
         let c1 = fake.commit("main", &[("a.typ", b"one")]);
         let c2 = fake.commit("main", &[("a.typ", b"two")]);
         let guard = state.project_locks.lock("p1").await;
-        let args = || (state.clone(), "u1".to_string(), "p1".to_string(), "o/r".to_string(), "main".to_string());
-        let (s, u, p, r, b) = args();
-        let pull = run_pull(s, u, p, r, b, "tok".into(), PullExpect { remote_sha: None, local: None });
-        let (s, u, p, r, b) = args();
-        let auto = run_auto_pull(s, u, p, r, b, Some(c1), "tok".into());
-        let (s, u, p, r, b) = args();
-        let push = run_push(s, u, p, r, b, Some(c2.clone()), req(None, false));
+        let pull = switch(&state, link("main", Some(&c1)), None);
+        let auto = auto_pull(&state, link("main", Some(&c1)));
+        let push = run_push(state.clone(), "u1".into(), "p1".into(), link("main", Some(&c2)), req(None, false));
         let delete = async {
             tokio::time::sleep(Duration::from_millis(200)).await;
             state.db.execute("DELETE FROM projects", []).await.unwrap();
@@ -675,7 +654,126 @@ mod tests {
     }
 
     async fn push(state: &AppState, r: PushRequest) -> Result<Value, AppError> {
-        run_push(state.clone(), "u1".into(), "p1".into(), "o/r".into(), "main".into(), last_sync_of(state).await, r).await
+        let link = link("main", last_sync_of(state).await.as_deref());
+        run_push(state.clone(), "u1".into(), "p1".into(), link, r).await
+    }
+
+    fn link(branch: &str, last_sync: Option<&str>) -> Linked {
+        Linked { full: "o/r".into(), branch: branch.into(), last_sync: last_sync.map(String::from) }
+    }
+
+    async fn auto_pull(state: &AppState, link: Linked) -> Result<Value, AppError> {
+        run_auto_pull(state.clone(), "u1".into(), "p1".into(), link, "tok".into()).await
+    }
+
+    /// A pull with `to` as the branch of its body.
+    async fn switch(state: &AppState, link: Linked, to: Option<&str>) -> Result<Value, AppError> {
+        let req = PullRequest { branch: to.map(String::from), ..Default::default() };
+        run_pull(state.clone(), "u1".into(), "p1".into(), link, "tok".into(), req).await
+    }
+
+    /// The branch and last sync the database has.
+    async fn synced(state: &AppState) -> (String, Option<String>) {
+        let sql = "SELECT github_branch, github_last_sync_sha FROM projects WHERE id = 'p1'";
+        state.db.query_opt(sql, [], |r| Ok((r.get(0)?, r.get(1)?))).await.unwrap().unwrap()
+    }
+
+    /// D-521: a push, an auto-pull and a pull meant for the old branch wait while the project is switched to another.
+    #[tokio::test]
+    async fn what_waits_for_a_switch_does_not_touch_the_old_branch_or_the_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fake = crate::github::fake::FakeGithub::start().await;
+        let state = push_state(&fake, tmp.path()).await;
+        let old = fake.commit("main", &[("a.typ", b"main")]);
+        let new = fake.commit("feat/ü", &[("a.typ", b"feature"), ("b.typ", b"b")]);
+        state.storage.write_file("p1", "a.typ", b"main").unwrap();
+        state.db.execute("UPDATE projects SET github_last_sync_sha = ?1", [old.clone()]).await.unwrap();
+
+        // The switch has the lock while it downloads; the others ask meanwhile.
+        fake.delay("GET", "/git/blobs/", 600);
+        let later = || tokio::time::sleep(Duration::from_millis(200));
+        let (switched, push, auto, pull) = tokio::join!(
+            switch(&state, link("main", Some(&old)), Some("feat/ü")),
+            async { later().await; run_push(state.clone(), "u1".into(), "p1".into(), link("main", Some(&old)), req(None, false)).await },
+            async { later().await; fake.commit("main", &[("a.typ", b"newer")]); auto_pull(&state, link("main", Some(&old))).await },
+            async { later().await; switch(&state, link("main", Some(&old)), None).await },
+        );
+        assert_eq!(switched.unwrap()["commitSha"], new);
+        for refused in [push, pull] {
+            assert!(matches!(refused, Err(AppError::Json { status: StatusCode::PRECONDITION_FAILED, .. })), "{refused:?}");
+        }
+        assert_eq!(auto.unwrap()["pulled"], false);
+        assert!(fake.created_blobs().is_empty() && fake.ref_updates().is_empty(), "nothing was pushed");
+        assert_eq!(state.storage.read_text("p1", "a.typ").unwrap().as_deref(), Some("feature"));
+        assert_eq!(synced(&state).await, ("feat/ü".into(), Some(new)));
+    }
+
+    /// An auto-pull that read an older head than the pull it waited for.
+    #[tokio::test]
+    async fn an_auto_pull_never_goes_back_to_an_older_commit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fake = crate::github::fake::FakeGithub::start().await;
+        let state = push_state(&fake, tmp.path()).await;
+        let c1 = fake.commit("main", &[("a.typ", b"one")]);
+        fake.commit("main", &[("a.typ", b"two")]);
+        state.db.execute("UPDATE projects SET github_last_sync_sha = ?1", [c1.clone()]).await.unwrap();
+        let guard = state.project_locks.lock("p1").await;
+        let meanwhile = async {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            state.storage.write_file("p1", "a.typ", b"three").unwrap();
+            state.db.execute("UPDATE projects SET github_last_sync_sha = 'c3'", []).await.unwrap();
+            drop(guard);
+        };
+        let (auto, ()) = tokio::join!(auto_pull(&state, link("main", Some(&c1))), meanwhile);
+        assert_eq!(auto.unwrap(), json!({ "pulled": false, "reason": "in-sync" }));
+        assert_eq!(state.storage.read_text("p1", "a.typ").unwrap().as_deref(), Some("three"));
+        assert_eq!(synced(&state).await.1.as_deref(), Some("c3"));
+    }
+
+    #[tokio::test]
+    async fn a_failed_switch_stays_on_the_old_branch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fake = crate::github::fake::FakeGithub::start().await;
+        let state = push_state(&fake, tmp.path()).await;
+        let old = fake.commit("main", &[("a.typ", b"main")]);
+        fake.commit("other", &[("a.typ", b"other")]);
+        state.storage.write_file("p1", "a.typ", b"main").unwrap();
+        state.db.execute("UPDATE projects SET github_last_sync_sha = ?1", [old.clone()]).await.unwrap();
+        let to_other = || switch(&state, link("main", Some(&old)), Some("other"));
+
+        assert!(switch(&state, link("main", Some(&old)), Some("gone")).await.is_err());
+        fake.fail("GET", "/git/blobs/", 500, "boom");
+        assert!(to_other().await.is_err());
+        assert_eq!(synced(&state).await, ("main".into(), Some(old.clone())), "nothing was written");
+        fake.clear_failures();
+
+        // The files are in place when their rows fail: they are no longer those of `old`, so no plain push.
+        state.db.execute("CREATE TRIGGER no_rows BEFORE INSERT ON project_files BEGIN SELECT RAISE(ABORT, 'no'); END", []).await.unwrap();
+        assert!(to_other().await.is_err());
+        assert_eq!(synced(&state).await, ("main".into(), None));
+        assert!(matches!(push(&state, req(None, false)).await, Err(AppError::Json { status: StatusCode::CONFLICT, .. })));
+        assert_eq!(fake.branch_sha("main"), Some(old));
+    }
+
+    /// Only what isn't on GitHub is asked about, unless the branch it was pushed to is gone.
+    #[tokio::test]
+    async fn the_question_before_a_switch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fake = crate::github::fake::FakeGithub::start().await;
+        let state = push_state(&fake, tmp.path()).await;
+        let old = fake.commit("main", &[("a.typ", b"main"), ("b.typ", b"b")]);
+        fake.commit("other", &[("a.typ", b"other")]);
+        for (path, text) in [("a.typ", "main"), ("b.typ", "b"), ("mine.typ", "mine")] {
+            state.storage.write_file("p1", path, text.as_bytes()).unwrap();
+        }
+        let asked = || async {
+            let link = link("main", Some(&old));
+            let v = run_pull_preview(state.clone(), "p1".into(), link, Some("other".into()), "tok".into()).await.unwrap();
+            v["unpushed"].as_array().unwrap().iter().map(|f| f["path"].as_str().unwrap().to_string()).collect::<Vec<_>>()
+        };
+        assert_eq!(asked().await, ["mine.typ"]);
+        fake.fail("GET", "/git/ref/heads%2Fmain", 404, "Not Found");
+        assert_eq!(asked().await, ["a.typ", "b.typ", "mine.typ"]);
     }
 
     async fn last_sync_of(state: &AppState) -> Option<String> {
@@ -791,23 +889,14 @@ mod tests {
     }
 
     async fn preview_token(state: &AppState, last_sync: Option<String>) -> String {
-        let v = run_pull_preview(state.clone(), "p1".into(), "o/r".into(), "main".into(), last_sync, "tok".into())
-            .await
-            .unwrap();
+        let link = link("main", last_sync.as_deref());
+        let v = run_pull_preview(state.clone(), "p1".into(), link, None, "tok".into()).await.unwrap();
         v["localToken"].as_str().unwrap().to_string()
     }
 
     async fn pull(state: &AppState, local: Option<String>) -> Result<Value, AppError> {
-        run_pull(
-            state.clone(),
-            "u1".into(),
-            "p1".into(),
-            "o/r".into(),
-            "main".into(),
-            "tok".into(),
-            PullExpect { remote_sha: None, local },
-        )
-        .await
+        let req = PullRequest { local, ..Default::default() };
+        run_pull(state.clone(), "u1".into(), "p1".into(), link("main", None), "tok".into(), req).await
     }
 
     #[tokio::test]
@@ -843,17 +932,7 @@ mod tests {
         let state = push_state(&fake, tmp.path()).await;
         let (c1, _c2) = moved(&fake, &state).await; // local a.typ "mine", remote a.typ unchanged
         let c3 = fake.commit("main", &[("a.typ", b"theirs-a"), ("b.typ", b"theirs")]);
-        let body = run_auto_pull(
-            state.clone(),
-            "u1".into(),
-            "p1".into(),
-            "o/r".into(),
-            "main".into(),
-            Some(c1.clone()),
-            "tok".into(),
-        )
-        .await
-        .unwrap();
+        let body = auto_pull(&state, link("main", Some(&c1))).await.unwrap();
         assert_eq!(body, json!({"pulled": false, "reason": "diverged", "conflicts": ["a.typ"]}));
         assert!(!fake.log().iter().any(|l| l.contains("/git/blobs/")));
         assert_eq!(state.storage.read_text("p1", "a.typ").unwrap().as_deref(), Some("mine"));
