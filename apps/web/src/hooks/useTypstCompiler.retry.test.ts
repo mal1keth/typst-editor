@@ -13,7 +13,7 @@ vi.mock("@/lib/render-doc", () => ({
 
 /** What each worker does with a compile, in the order they are made; the last one is used for all that follow. */
 let workers: ("script fails" | "compiler fails" | "files fail" | "document fails" | "font fails" | "crashes" | "works")[];
-let made: { sent: string[]; mounts: boolean[]; terminated: boolean }[];
+let made: { sent: string[]; mounts: boolean[]; mended: (true | undefined)[]; terminated: boolean }[];
 let hook: ReturnType<typeof import("./useTypstCompiler").useTypstCompiler>;
 let root: Root;
 let files: FileEntry[];
@@ -27,16 +27,18 @@ class FakeWorker {
   sent: string[] = [];
   /** Whether each compile asked for the files. */
   mounts: boolean[] = [];
+  mended: (true | undefined)[] = [];
   terminated = false;
   plan = workers.length > 1 ? workers.shift()! : workers[0];
   constructor() {
     made.push(this);
     if (this.plan === "script fails") setTimeout(() => this.onerror?.("no script"), 5);
   }
-  postMessage({ id, type, needsMount }: { id: number; type: string; needsMount: boolean }) {
+  postMessage({ id, type, needsMount, mended }: { id: number; type: string; needsMount: boolean; mended?: true }) {
     this.sent.push(type);
     if (type !== "compile" || this.plan === "script fails") return;
     this.mounts.push(needsMount);
+    this.mended.push(mended);
     const reply = {
       "compiler fails": { type: "error", error: "Importing a module script failed.", notLoaded: "compiler" },
       "files fail": { type: "error", error: "Could not load", notLoaded: "files" },
@@ -45,6 +47,7 @@ class FakeWorker {
       crashes: { type: "error", error: "unreachable" },
       works: { type: "compiled", success: true, result: new Uint8Array(1), kind: "full", generation: 1 },
     }[this.plan];
+    if (this.plan !== "compiler fails" && this.plan !== "files fail") this.onmessage?.({ data: { id, type: "started" } });
     if (this.plan === "files fail" || this.plan === "font fails") this.plan = "works";
     setTimeout(() => this.terminated || this.onmessage?.({ data: { id, ...reply } }), answerAfter);
   }
@@ -73,6 +76,7 @@ beforeEach(() => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   vi.stubGlobal("Worker", FakeWorker);
   for (const method of ["error", "warn"] as const) vi.spyOn(console, method).mockImplementation(() => {});
+  localStorage.clear();
   made = [];
   files = [];
   answerAfter = 0;
@@ -173,12 +177,86 @@ it("compiles again when a font is deleted after the preview has given up on a cr
   workers = ["crashes"];
   await open();
   for (let i = 0; i < 5; i++) await wait(1000);
-  expect(state().error).toContain("unreachable");
+  expect(state().error).toContain("may have run out of memory");
   workers = ["works"];
   files = [{ path: "good.ttf", isDirectory: false, sizeBytes: 1 }];
   await act(async () => refresh());
   await wait(300);
   expect(state()).toMatchObject({ error: null, pages: 1 });
+});
+
+const compiles = () => made.flatMap((w) => w.sent).filter((type) => type === "compile").length;
+const MARK = "typst-compiling:project:p";
+
+it("compiles nothing by itself after a compile that ended the tab, until it is asked to", async () => {
+  localStorage.setItem(MARK, "1");
+  workers = ["works"];
+  await open();
+  await act(async () => hook.triggerCompile());
+  files = [{ path: "a.ttf", isDirectory: false, sizeBytes: 1 }];
+  await act(async () => refresh());
+  await wait(5000);
+  expect([hook.held, compiles()]).toEqual([true, 0]);
+  expect(localStorage.getItem(MARK)).toBe("1");
+  await act(async () => hook.compileNow());
+  await wait(300);
+  expect(state()).toEqual(DRAWN);
+  expect([hook.held, compiles(), localStorage.length]).toEqual([false, 1, 0]);
+  await act(async () => hook.triggerCompile());
+  await wait(5000);
+  expect(compiles()).toBe(2);
+  expect(made.at(-1)!.mended).toEqual([true, undefined]);
+});
+
+it.each(["works", "document fails", "font fails", "crashes"] as const)("marks the document while it compiles, and no longer once it %s", async (plan) => {
+  workers = [plan, "works"];
+  answerAfter = 1000;
+  await open();
+  await wait(300);
+  expect(Object.keys(localStorage)).toEqual([MARK]);
+  for (let i = 0; i < 5; i++) await wait(1000);
+  expect(localStorage.length).toBe(0);
+});
+
+it("takes the mark away when the page is left or the compile takes too long", async () => {
+  workers = ["works"];
+  answerAfter = 1e9;
+  await open();
+  await wait(300);
+  expect(localStorage.length).toBe(1);
+  window.dispatchEvent(new Event("pagehide"));
+  expect(localStorage.length).toBe(0);
+  await act(async () => hook.triggerCompile());
+  await wait(60_000);
+  await wait(1000);
+  expect(localStorage.length).toBe(1);
+  await wait(60_000);
+  expect(localStorage.length).toBe(0);
+});
+
+it("doesn't wait for another document's mark, nor without storage", async () => {
+  for (const key of ["project:other", "share:p", "template:p"]) localStorage.setItem(`typst-compiling:${key}`, "1");
+  workers = ["works"];
+  await open();
+  expect(state()).toEqual(DRAWN);
+  expect(localStorage.length).toBe(3);
+  await act(async () => root.render(null));
+  vi.stubGlobal("localStorage", undefined);
+  await open();
+  expect(state()).toEqual(DRAWN);
+});
+
+it("marks the document for a PDF too, and says what a crash may mean", async () => {
+  localStorage.setItem(MARK, "1");
+  workers = ["crashes"];
+  await open();
+  const { makePdf } = await import("./useTypstCompiler");
+  answerAfter = 1000;
+  const pdf = makePdf("p", "main.typ", null, null, { shareToken: "s" }).catch((e: Error) => e.message);
+  expect(localStorage.getItem("typst-compiling:share:s")).toBe("1");
+  await wait(1000);
+  expect(await pdf).toContain("may have run out of memory");
+  expect(Object.keys(localStorage)).toEqual([MARK]);
 });
 
 it("stops when the editor closes", async () => {
