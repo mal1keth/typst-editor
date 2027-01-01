@@ -49,3 +49,19 @@ it("keeps its zoom and its place when it moves to another window or gets another
   expect(popup.scroller.scrollTop).toBeCloseTo((300 + gap + 75) * 1.1);
   await popup.close();
 });
+
+it("says why there is no preview, with a button, when it waits to be asked for", async () => {
+  const host = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(host);
+  const compile = vi.fn();
+  const show = (onCompile?: () => void) =>
+    act(async () => root.render(<PreviewPanel view={{ current: { zoom: 1 } }} error={null} compiling={false} retrying={false} pages={[]} doc={null} onCompile={onCompile} />));
+  await show(compile);
+  const status = host.querySelector('[role="status"]')!;
+  expect(status.textContent).toContain("used up this device's memory");
+  act(() => status.querySelector("button")!.click());
+  expect(compile).toHaveBeenCalledTimes(1);
+  await show();
+  expect(host.querySelector('[role="status"]')!.textContent).toBe("Start typing to see preview");
+  await act(async () => root.unmount());
+});

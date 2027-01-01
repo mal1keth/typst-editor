@@ -297,7 +297,10 @@ fn replay(records: &[Record<'_>], doc: &Doc, text: &TextRef, disk: &str, max_cla
                 let change: Change = serde_json::from_slice(change).ok()?;
                 apply(update)?;
                 owners.commit_claims(&change.sid, &change.claims, max_claims);
-                editors.push(change.editor);
+                // Without a session it is the server's own: a text from outside.
+                if !change.sid.is_empty() {
+                    editors.push(change.editor);
+                }
             }
             (SAVING, _) => {
                 in_save = (now(), editors.len(), true);

@@ -3,6 +3,7 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { MemoryRouter } from "react-router";
+import { EditorView } from "@codemirror/view";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 /** The latest props of each child that is stubbed out below, by name. */
@@ -23,6 +24,8 @@ vi.mock("@/components/Editor/EditorPanel", () => ({
     return <textarea readOnly value={props.initialContent} />;
   },
 }));
+// The language needs wasm, which does not load under jsdom.
+vi.mock("@/components/Editor/editorTheme", () => ({ paperTheme: [], paperHighlight: [], typstLanguage: () => [] }));
 vi.mock("@/components/Preview/PreviewPanel", () => ({ PreviewPanel: () => null }));
 vi.mock("@/components/FileTree/FileTree", () => ({ FileTree: (props: any) => ((child.tree = props), null) }));
 vi.mock("@/components/GitHub/GitHubPanel", () => ({ GitHubPanel: (props: any) => ((child.github = props), null) }));
@@ -43,6 +46,7 @@ vi.mock("@/lib/download", () => ({
 vi.mock("@/hooks/useTypstCompiler", () => ({
   TYPST_VERSION: "0.14",
   makePdf: (...args: any[]) => child.makePdf(...args),
+  resetWorker: () => child.resetWorker(),
   useTypstCompiler: () => ({
     error: null,
     compiling: false,
@@ -51,6 +55,8 @@ vi.mock("@/hooks/useTypstCompiler", () => ({
     pages: [],
     doc: child.doc,
     triggerCompile: () => child.compile(),
+    held: child.held,
+    compileNow: () => child.compileNow(),
     jumpFromClick: async () => null,
     locateCursor: async () => [],
     textAt: () => null,
@@ -77,6 +83,7 @@ vi.mock("@/lib/collaboration/yjs-setup", () => ({
 
 import { api, ApiError, type ProjectWithFiles } from "@/lib/api";
 import { useProjectStore } from "@/stores/projectStore";
+import { editorExtensions } from "@/components/Editor/editorExtensions";
 import { EditorLayout } from "./EditorLayout";
 
 let root: Root;
@@ -116,7 +123,7 @@ beforeEach(() => {
   window.alert = vi.fn();
   useProjectStore.setState(useProjectStore.getInitialState(), true);
   Object.assign(collab, { owns: false, saved: true, released: 0 });
-  Object.assign(child, { doc: null, export: undefined, fonts: { families: [], problems: [] }, notices: [], notePresyncSave: vi.fn(), insertText: vi.fn(), downloadText: vi.fn(), downloadBlob: vi.fn(), makePdf: vi.fn(), compile: vi.fn() });
+  Object.assign(child, { doc: null, export: undefined, fonts: { families: [], problems: [] }, notices: [], notePresyncSave: vi.fn(), insertText: vi.fn(), downloadText: vi.fn(), downloadBlob: vi.fn(), makePdf: vi.fn(), compile: vi.fn(), compileNow: vi.fn(), resetWorker: vi.fn(), held: false });
   vi.spyOn(api.projects, "get").mockResolvedValue({
     id: "p",
     name: "Doc",
@@ -166,6 +173,17 @@ it("says which fonts can't be used, until it is dismissed", async () => {
   expect(host.textContent).not.toContain("a.ttf");
 });
 
+it.each([{ ctrlKey: true }, { metaKey: true }])("compiles once on %o and Enter in the editor, and leaves the text alone", async (mod) => {
+  await open();
+  child.compileNow.mockClear();
+  const view = new EditorView({ doc: "one\ntwo", extensions: editorExtensions({ readOnly: false }), parent: document.body });
+  const key = new KeyboardEvent("keydown", { key: "Enter", keyCode: 13, bubbles: true, cancelable: true, ...mod });
+  await act(async () => void view.contentDOM.dispatchEvent(key));
+  expect([view.state.doc.toString(), key.defaultPrevented]).toEqual(["one\ntwo", true]);
+  expect(child.compileNow).toHaveBeenCalledTimes(1);
+  view.destroy();
+});
+
 describe("EditorLayout: Download PDF", () => {
   it("saves the PDF with the typed text, then compiles the preview again, also when it failed", async () => {
     await open();
@@ -183,6 +201,18 @@ describe("EditorLayout: Download PDF", () => {
     expect(notice("PDF export failed: offline")).toContain("border-danger");
     expect(child.compile).toHaveBeenCalledTimes(2);
     expect(child.downloadBlob).toHaveBeenCalledTimes(1);
+    expect(child.resetWorker).not.toHaveBeenCalled();
+  });
+
+  it("gets a new compiler after a failure while the preview waits for a click, which only a click ends", async () => {
+    child.held = true;
+    await open();
+    child.makePdf.mockRejectedValue(new Error("crashed"));
+    await act(async () => child.toolbar.onExportPdf());
+    expect(child.resetWorker).toHaveBeenCalledTimes(1);
+    expect(child.compileNow).not.toHaveBeenCalled();
+    child.toolbar.onCompile();
+    expect(child.compileNow).toHaveBeenCalledTimes(1);
   });
 
   it("says when it was made offline; a PDF for the link may not be", async () => {

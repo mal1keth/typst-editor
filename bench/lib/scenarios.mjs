@@ -538,7 +538,7 @@ export async function scenarioZoom({ page, gapMs = 1000 }) {
       const obs = await obsBetween(page, clickT - 1, tEnd);
       const ev = obs ? obs.event.filter((e) => e.startTime >= clickT - 2 && e.startTime <= clickT + 100 && /^(pointer|mouse|click)/.test(e.name)) : [];
       const lf = obs ? summarizeLoaf(obs.loaf, obs.longtask) : null;
-      const zoomText = await page.locator(`section[aria-label="Preview"] button[aria-label="Reset zoom"]`).textContent().catch(() => null);
+      const zoomText = await page.locator(`section[aria-label="Preview"] button[aria-label^="Zoom, "]`).textContent({ timeout: 1000 }).catch(() => null);
       out.clicks.push({
         label,
         zoom: zoomText,

@@ -19,7 +19,6 @@ interface Made {
 interface World {
   page_count(): number;
   get_pdf(pages: Uint32Array, standard: string | undefined, tagged: boolean): Made;
-  free(): void;
 }
 
 const refused = (message: string): Made => ({ diagnostics: [{ path: "", range: "", severity: "error", message }] });
@@ -29,11 +28,7 @@ const NEEDS_TAGS = /^(ua-|a-\da)/;
 
 export function exportPdf(c: TypstCompiler, mainFilePath: string, options?: PdfOptions): Made {
   const { compiler } = c as unknown as { compiler: { snapshot(root: string, mainFilePath: string): World } };
-  const world = compiler.snapshot("/", mainFilePath);
-  const made = exportWorld(world, options);
-  // Not in a `finally`: after a crash of the compiler this throws too, and would hide what happened.
-  world.free();
-  return made;
+  return exportWorld(compiler.snapshot("/", mainFilePath), options); // compilerMemory frees it
 }
 
 function exportWorld(world: World, { pages = "", standard }: PdfOptions = {}): Made {

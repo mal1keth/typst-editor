@@ -3,6 +3,7 @@ import { beforeAll, expect, it, vi } from "vitest";
 import { standards } from "@/components/Layout/ExportDialog";
 import { compiler, pdfFonts } from "@/test/compiler";
 import { readBytes } from "@/test/node";
+import { compilerMemory } from "./compilerMemory";
 import { exportPdf, type PdfOptions } from "./exportPdf";
 import { setProjectFonts } from "./projectFonts";
 
@@ -45,16 +46,33 @@ const pdf = (text: string, options?: PdfOptions) => new TextDecoder("latin1").de
 const refusal = (text: string, options: PdfOptions) => made(text, options).diagnostics?.[0]?.message;
 const pages = (text: string) => Number(/\/Count (\d+)/.exec(text)?.[1]);
 
-it("frees the compiled document, whether there is a PDF or not", () => {
-  const { compiler: raw } = c as unknown as { compiler: { snapshot(...args: unknown[]): { free(): void } } };
-  const snapshot = vi.spyOn(raw, "snapshot");
-  for (const [text, options] of [[THREE_PAGES], [THREE_PAGES, { pages: "9" }], ["#nothing"], [UNTAGGABLE]] as [string, PdfOptions?][]) {
-    made(text, options);
-    // A freed object can't be used.
-    expect(() => snapshot.mock.results.at(-1)!.value.page_count()).toThrow();
-  }
-  expect(snapshot).toHaveBeenCalledTimes(4);
-  snapshot.mockRestore();
+it("works between previews with compilerMemory, which frees every compiled document once", async () => {
+  const c = await compiler();
+  await setProjectFonts(c, new Map(), []);
+  const { compiler: raw } = c as unknown as { compiler: Parameters<typeof compilerMemory>[0] };
+  const freed: ReturnType<typeof vi.spyOn>[] = [];
+  const take = raw.snapshot;
+  raw.snapshot = (...args) => {
+    const world = take.apply(raw, args);
+    freed.push(vi.spyOn(world, "free"));
+    return world;
+  };
+  const tidy = compilerMemory(raw, { buffer: new ArrayBuffer(0) });
+  const results: boolean[] = [];
+  await c.withIncrementalServer(async (incrementalServer) => {
+    const preview = async () => !!(await c.compile({ mainFilePath: "/main.typ", root: "/", diagnostics: "full", incrementalServer })).result;
+    const pdf = (options?: PdfOptions) => async () => !!exportPdf(c, "/main.typ", options).result;
+    for (const [text, run] of [
+      ["One", pdf()], ["One", preview], ["One", pdf({ pages: "1", standard: "a-2u" })], ["One", pdf({ pages: "9" })],
+      ["$ x $", pdf({ standard: "ua-1" })], ["#nothing", pdf()], [UNTAGGABLE, pdf()], ["Two", preview], ["Two", pdf()],
+    ] as const) {
+      c.addSource("/main.typ", text);
+      results.push(await run());
+      tidy(results.at(-1)!);
+    }
+  });
+  expect(results).toEqual([true, true, true, false, false, false, true, true, true]);
+  expect(freed.map((free) => free.mock.calls.length)).toEqual(results.map(() => 1));
 });
 
 it("takes the pages asked for, all of them with tags", () => {
