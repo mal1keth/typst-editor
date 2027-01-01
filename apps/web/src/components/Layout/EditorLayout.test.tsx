@@ -3,6 +3,7 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { MemoryRouter } from "react-router";
+import { EditorView } from "@codemirror/view";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 /** The latest props of each child that is stubbed out below, by name. */
@@ -23,6 +24,8 @@ vi.mock("@/components/Editor/EditorPanel", () => ({
     return <textarea readOnly value={props.initialContent} />;
   },
 }));
+// The language needs wasm, which does not load under jsdom.
+vi.mock("@/components/Editor/editorTheme", () => ({ paperTheme: [], paperHighlight: [], typstLanguage: () => [] }));
 vi.mock("@/components/Preview/PreviewPanel", () => ({ PreviewPanel: () => null }));
 vi.mock("@/components/FileTree/FileTree", () => ({ FileTree: (props: any) => ((child.tree = props), null) }));
 vi.mock("@/components/GitHub/GitHubPanel", () => ({ GitHubPanel: (props: any) => ((child.github = props), null) }));
@@ -79,6 +82,7 @@ vi.mock("@/lib/collaboration/yjs-setup", () => ({
 
 import { api, ApiError, type ProjectWithFiles } from "@/lib/api";
 import { useProjectStore } from "@/stores/projectStore";
+import { editorExtensions } from "@/components/Editor/editorExtensions";
 import { EditorLayout } from "./EditorLayout";
 
 let root: Root;
@@ -166,6 +170,17 @@ it("says which fonts can't be used, until it is dismissed", async () => {
   expect(host.textContent).toContain("a.ttf can't be read");
   await act(async () => [...host.querySelectorAll("button")].find((b) => b.textContent === "Dismiss")!.click());
   expect(host.textContent).not.toContain("a.ttf");
+});
+
+it.each([{ ctrlKey: true }, { metaKey: true }])("compiles once on %o and Enter in the editor, and leaves the text alone", async (mod) => {
+  await open();
+  child.compileNow.mockClear();
+  const view = new EditorView({ doc: "one\ntwo", extensions: editorExtensions({ readOnly: false }), parent: document.body });
+  const key = new KeyboardEvent("keydown", { key: "Enter", keyCode: 13, bubbles: true, cancelable: true, ...mod });
+  await act(async () => void view.contentDOM.dispatchEvent(key));
+  expect([view.state.doc.toString(), key.defaultPrevented]).toEqual(["one\ntwo", true]);
+  expect(child.compileNow).toHaveBeenCalledTimes(1);
+  view.destroy();
 });
 
 describe("EditorLayout: Download PDF", () => {

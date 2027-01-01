@@ -30,7 +30,8 @@ export function editorExtensions(opts: {
     typstLanguage(),
     collabEditorExtension(),
     editorSearch(),
-    keymap.of([...defaultKeymap, indentWithTab]),
+    // Mod-Enter compiles (EditorLayout); here it would also put an empty line into the text.
+    keymap.of([...defaultKeymap.filter((b) => b.key !== "Mod-Enter"), indentWithTab]),
     EditorView.updateListener.of((u) => opts.onUpdate?.(u)),
     EditorState.readOnly.of(opts.readOnly),
     EditorView.editable.of(!opts.readOnly),
