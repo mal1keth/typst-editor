@@ -2960,7 +2960,8 @@ After each compile, once its result or error is sent (`compilerMemory.ts`):
    Nor does a compile of an unchanged text, like a PDF: it takes the stored document whole, and what it consists of would grow old unused.
 3. After 120 million letters given to the compiler, about 550 MB (up to twice that in Chinese or Japanese), the old versions of all texts are dropped (`evict_sources`).
 Measured in Chromium on the 4-core server, memory of the whole tab: 97 pages 0.64 GB opened, 1.15 after 80 letters; 294 pages 1.05 and 1.67 (before: 3.5 after 60, then the crash);
-491 pages with formulas 2.1 and 2.87, level from letter 90 to 130. A letter takes as long as before.
+491 pages with formulas 2.1 and 2.87, level from letter 90 to 130. In plain text a letter takes as long as before (0.8 s at 294 pages). With formulas
+and tables it takes 2.1 s instead of 1.7 at 491 pages, from the letter on at which old results are first dropped, and with every number tried in point 2.
 Price: the first letter in a part that was left for longer lays that part out anew. A part is what stands between page breaks. In the test documents it is
 the whole text after the contents: 1.5 s at 97 pages, 5 s at 294, 9 s at 491, once, instead of 0.3, 1 and 2.4. Every number does this, as typing always
 is many compiles; a higher one only makes it rarer, hence 30 while there is room. Typst's own `watch` has 10; here 10 still filled the memory at 491 pages.

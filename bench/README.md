@@ -14,7 +14,7 @@ node bench/summarize.mjs bench/results/<timestamp>   # rebuild summary + charts 
 The report of the last full run (5 December 2026) is in git: `git show d062ef9:docs/perf-report-2026-12-05.md`.
 
 Requirements: Google Chrome installed (`/Applications/Google Chrome.app`; Playwright drives it with
-`channel: "chrome"` and never downloads its own browsers), `pnpm install` done at the repo root
+`channel: "chrome"` and never downloads its own browsers; `CHROME_PATH=/usr/bin/chromium` names another), `pnpm install` done at the repo root
 (for `playwright-core`), network access to cdn.jsdelivr.net (the compiler and renderer WASM now come from the
 app server; jsDelivr still serves the default fonts and the reference oracle's own copy of the WASM) and, for fixtures and the native baseline, github.com (Typst CLI 0.14.2 is
 downloaded once to `bench/.cache/` and checked against the release's sha256).
