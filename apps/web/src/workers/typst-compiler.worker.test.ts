@@ -5,13 +5,16 @@ vi.mock("@myriaddreamin/typst.ts", async (original) => ({
   ...(await original<object>()),
   createTypstCompiler: () => {
     const files: Record<string, string> = {};
-    const compiler = { jump_from_click() {}, clear_jump() {}, evict, snapshot: () => ({ free: freed }) };
+    const compiler = { jump_from_click() {}, clear_jump() {}, evict, add_source() {}, snapshot: () => ({ free: freed }) };
     return {
       compiler,
       init: () => start(),
       reset: async () => {},
       withIncrementalServer: (run: (server: object) => Promise<void>) => run({ setAttachDebugInfo() {}, reset() {} }),
-      addSource: (path: string, text: string) => void (files[path] = text),
+      addSource: (path: string, text: string) => {
+        files[path] = text;
+        (compiler.add_source as (path: string, text: string) => void)(path, text);
+      },
       mapShadow: (path: string, bytes: Uint8Array) => void (files[path] = new TextDecoder().decode(bytes)),
       setFonts: (fonts: { families: string[] }) => void (projectFonts = fonts.families.slice(0, -21)),
       unmapShadow: (path: string) => void delete files[path],
@@ -368,7 +371,7 @@ it("stops giving the compiler its fonts anew after fifty texts without a font", 
 });
 
 it.each([
-  ["each preview and PDF", [false, true], ["compiled", "free", "evict 30", "compiled", "free", "evict 30"]],
+  ["each preview and PDF", [false, true], ["compiled", "free", "evict 30", "compiled", "free"]],
   ["a compile without one of its fonts", [false], ["error", "free", "evict 30"]],
 ])("frees the compiler's memory after %s, once the answer is sent", async (_, pdfs, expected) => {
   const done: string[] = [];

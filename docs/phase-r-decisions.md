@@ -2953,9 +2953,11 @@ a compile was made from. A document of 294 pages took 40 MB per letter; after 77
 was no preview for 9 s. At 491 pages with formulas and tables Download PDF failed after fewer than 20 compiles, in three runs of three.
 After each compile, once its result or error is sent (`compilerMemory.ts`):
 1. The snapshot is freed. Without this the next point frees only half.
-2. Results that the last 30 compiles didn't use are dropped (`evict`, D-560), from 1 GB on those the last 2 didn't use. After a compile
-   that ends with an error it is 10 instead of 2: Typst stops at a wrong word or an open bracket before it uses any result, so each letter of a half-typed
-   formula would count against all of them. Not without an end, as an error found during layout (a missing label) leaves results as a good compile does.
+2. Results that the last 30 compiles didn't use are dropped (`evict`, D-560), from 1 GB on those the last 2 didn't use.
+   Compiles that end with an error don't count, up to ten in a row: Typst stops at a wrong word or an open bracket before it uses any result, so after a
+   few letters of a half-typed formula all results would go, and the next good letter took 10 s at 491 pages. Not without an end, as an error found
+   during layout (a missing label) leaves results as a good compile does.
+   Nor does a compile of an unchanged text, like a PDF: it takes the stored document whole, and what it consists of would grow old unused.
 3. After 120 million letters given to the compiler, about 550 MB (up to twice that in Chinese or Japanese), the old versions of all texts are dropped (`evict_sources`).
 Measured in Chromium on the 4-core server, memory of the whole tab: 97 pages 0.64 GB opened, 1.15 after 80 letters; 294 pages 1.05 and 1.67 (before: 3.5 after 60, then the crash);
 491 pages with formulas 2.1 and 2.87, level from letter 90 to 130. A letter takes as long as before.

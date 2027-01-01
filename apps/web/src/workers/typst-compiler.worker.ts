@@ -20,7 +20,8 @@ import { FilesPrefetch, filesAllUrl, fetchFilesAll, type FilesAll } from "./file
 import { PackagePrefetcher, PrefetchingPackageRegistry, scanPackageImports } from "./packagePrefetch";
 
 let compiler: TypstCompiler | null = null;
-let leftovers: ReturnType<typeof compilerMemory> | null = null;
+/** Drops what the last compile left in the compiler's memory. */
+let tidy: ReturnType<typeof compilerMemory> | null = null;
 let mounted = false;
 /** The files-all URL whose files are in the compiler. */
 let loadedUrl = "";
@@ -185,7 +186,7 @@ async function ensureCompiler(perf: PerfLog | null): Promise<TypstCompiler> {
 
   // Started already, the module only gives back its exports.
   const { memory } = await (await getWrapper()).default();
-  leftovers = compilerMemory((c as unknown as { compiler: Parameters<typeof compilerMemory>[0] }).compiler, memory);
+  tidy = compilerMemory((c as unknown as { compiler: Parameters<typeof compilerMemory>[0] }).compiler, memory);
   compiler = c;
   init?.end();
   return c;
@@ -359,7 +360,6 @@ async function handleMessage(e: MessageEvent) {
       for (const [path, text] of typed) {
         c.addSource("/" + path, text);
         jump.setSource(path, text);
-        leftovers?.given(text);
         if (!loaded.has(path)) loaded.set(path, undefined);
       }
       addSource?.end();
@@ -441,7 +441,7 @@ async function handleMessage(e: MessageEvent) {
         },
         result ? [result.buffer] : [],
       );
-      leftovers?.tidy(!!result);
+      tidy?.(!!result);
       if (result && inc && !markupFontsAsked) {
         markupFontsAsked = true;
         void preloadFonts(MARKUP_FONTS.filter((name) => !isLoaded(name)));
@@ -479,7 +479,7 @@ async function handleMessage(e: MessageEvent) {
     const notLoaded = caught instanceof LoadError ? caught.what : undefined;
     self.postMessage({ id: msg.id, type: "error", error: errorMsg, notLoaded, ...(perf && { perf: perf.report() }) });
     // After a crash the page replaces the worker, and the compiler can't be called any more.
-    if (!(caught instanceof WebAssembly.RuntimeError)) leftovers?.tidy(false);
+    if (!(caught instanceof WebAssembly.RuntimeError)) tidy?.(true);
   }
 }
 
