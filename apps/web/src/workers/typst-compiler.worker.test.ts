@@ -354,13 +354,17 @@ it("stops giving the compiler its fonts anew after fifty texts without a font", 
   expect(given).toBe(51);
 });
 
-it("frees the compiler's memory after each preview and PDF, once it is sent", async () => {
+it.each([
+  ["each preview and PDF", [false, true], ["compiled", "free", "evict 30", "compiled", "free", "evict 30"]],
+  ["a compile without one of its fonts", [false], ["error", "free", "evict 30"]],
+])("frees the compiler's memory after %s, once the answer is sent", async (_, pdfs, expected) => {
   const done: string[] = [];
-  evict = (maxAge) => void done.push(`evict ${maxAge > 0}`);
+  evict = (maxAge) => void done.push(`evict ${maxAge}`);
   freed.mockImplementation(() => void done.push("free"));
-  server = online;
-  const worker = Object.assign(new Worker(""), { onmessage: (e: MessageEvent) => void done.push(e.data.type) });
-  for (const pdf of [false, false, true]) worker.postMessage({ type: "compile", projectId: "p", mainFilePath: "main.typ", pdf });
-  await vi.advanceTimersByTimeAsync(0);
-  expect(done.filter((what) => what !== "started")).toEqual(Array(3).fill(["compiled", "free", "evict true"]).flat());
+  server = answer(["noto.typ"]);
+  if (expected[0] === "error") fontServer.mockImplementation(offline);
+  const worker = Object.assign(new Worker(""), { onmessage: (e: MessageEvent) => e.data.type !== "started" && done.push(e.data.type) });
+  for (const pdf of pdfs) worker.postMessage({ type: "compile", projectId: "p", mainFilePath: "noto.typ", pdf });
+  await vi.advanceTimersByTimeAsync(5000);
+  expect(done).toEqual(expected);
 });

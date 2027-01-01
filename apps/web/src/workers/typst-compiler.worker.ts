@@ -439,7 +439,7 @@ async function handleMessage(e: MessageEvent) {
         },
         result ? [result.buffer] : [],
       );
-      leftovers?.tidy();
+      leftovers?.tidy(!!result);
       if (result && inc && !markupFontsAsked) {
         markupFontsAsked = true;
         void preloadFonts(MARKUP_FONTS.filter((name) => !isLoaded(name)));
@@ -476,6 +476,8 @@ async function handleMessage(e: MessageEvent) {
     if (msg.pdf && fonts.length && why !== null) errorMsg = `${why}A font of the project may be damaged: ${fonts.join(", ")}`;
     const notLoaded = caught instanceof LoadError ? caught.what : undefined;
     self.postMessage({ id: msg.id, type: "error", error: errorMsg, notLoaded, ...(perf && { perf: perf.report() }) });
+    // After a crash the page replaces the worker, and the compiler can't be called any more.
+    if (!(caught instanceof WebAssembly.RuntimeError)) leftovers?.tidy(false);
   }
 }
 

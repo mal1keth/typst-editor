@@ -11,7 +11,9 @@ interface RawCompiler {
 const ROOMY = { below: 2 ** 30, keepCompiles: 30 };
 /** With 10, a document of 490 pages still filled the 4 GB. */
 const KEEP_COMPILES = 2;
-/** Each letter given to the compiler takes some 4.5 bytes, so this is about 550 MB. */
+/** A compile that ends with an error, as while a formula is being typed, mostly uses no results, so they stay longer. */
+const KEEP_COMPILES_FAILED = 10;
+/** Each letter given to the compiler takes some 4.5 bytes, so this is about 550 MB, in Chinese or Japanese up to twice that. */
 const KEEP_LETTERS = 120e6;
 
 /**
@@ -29,11 +31,12 @@ export function compilerMemory(raw: RawCompiler, memory: { buffer: ArrayBufferLi
     given(text: string) {
       letters += text.length;
     },
-    /** Call after a compile, once its result is sent. */
-    tidy() {
-      snapshot?.free();
+    /** Call after a compile, once its result is sent. Does nothing if the message ended before the compile. */
+    tidy(success: boolean) {
+      if (!snapshot) return;
+      snapshot.free();
       snapshot = null;
-      raw.evict?.(memory.buffer.byteLength < ROOMY.below ? ROOMY.keepCompiles : KEEP_COMPILES);
+      raw.evict?.(memory.buffer.byteLength < ROOMY.below ? ROOMY.keepCompiles : success ? KEEP_COMPILES : KEEP_COMPILES_FAILED);
       if (letters < KEEP_LETTERS) return;
       raw.evict_sources?.(); // the next compile may take as long as the first
       letters = 0;

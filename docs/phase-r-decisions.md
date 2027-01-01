@@ -2936,14 +2936,16 @@ Limits: Linux only. Not a setting. The preview in the browser has no such limit.
 Why: typing filled its memory. Typst keeps every result (`comemo`), the compiler every version of a text, and typst.ts never frees the snapshot
 a compile was made from. A document of 294 pages took 40 MB per letter; after 77 the 4 GB were full, the compiler died ("unreachable"), and there
 was no preview for 9 s. At 491 pages with formulas and tables Download PDF failed after fewer than 20 compiles, in three runs of three.
-After each compile, once its result is sent (`compilerMemory.ts`):
+After each compile, once its result or error is sent (`compilerMemory.ts`):
 1. The snapshot is freed. Without this the next point frees only half.
-2. Results that the last 30 compiles didn't use are dropped (`evict`, D-560), from 1 GB on those the last 2 didn't use.
-3. After 120 million letters given to the compiler, about 550 MB, the old versions of all texts are dropped (`evict_sources`).
+2. Results that the last 30 compiles didn't use are dropped (`evict`, D-560), from 1 GB on those the last 2 didn't use. After a compile
+   that ends with an error it is 10 instead of 2: Typst stops at a wrong word or an open bracket before it uses any result, so each letter of a half-typed
+   formula would count against all of them. Not without an end, as an error found during layout (a missing label) leaves results as a good compile does.
+3. After 120 million letters given to the compiler, about 550 MB (up to twice that in Chinese or Japanese), the old versions of all texts are dropped (`evict_sources`).
 Measured in Chromium on the 4-core server, memory of the whole tab: 97 pages 0.64 GB opened, 1.15 after 80 letters; 294 pages 1.05 and 1.67 (before: 3.5 after 60, then the crash);
 491 pages with formulas 2.1 and 2.87, level from letter 90 to 130. A letter takes as long as before.
 Price: the first letter in a part that was left for longer lays that part out anew. A part is what stands between page breaks. In the test documents it is
 the whole text after the contents: 1.5 s at 97 pages, 5 s at 294, 9 s at 491, once, instead of 0.3, 1 and 2.4. Every number does this, as typing always
 is many compiles; a higher one only makes it rarer, hence 30 while there is room. Typst's own `watch` has 10; here 10 still filled the memory at 491 pages.
-After point 3 a text in another file than the one typed in may take as long as at the first compile, once.
+After point 3 one compile may take as long as the first. With everything in one file it didn't; with the text in an included file it did.
 An older compiler has neither method, and the app works with it as before.
