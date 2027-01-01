@@ -2921,6 +2921,19 @@ Before, a template whose first render hit `THUMBNAIL_TIMEOUT_MS` on a busy machi
 Only a timeout is retried, as any other error would come again. Two tries, as a template that is simply too slow holds up the queue for the whole timeout each time.
 Not a setting. A restart forgets the pending retry; start-up schedules missing pictures itself, an outdated one waits for the next change.
 
+## D-560: Our compiler exports some pages, a standard, and PDFs without tags, and can forget old results
+Decision: `jump.patch` adds two methods to the compile result. `page_count()` counts the pages; `get_pdf(pages, standard, tagged)` takes page
+numbers from 1 (none: the whole document), one name as `typst compile --pdf-standard` has them, and whether to write tags. Upstream's
+`get_artifact` always exports the whole document as PDF 1.7 with tags.
+1. A document that can't be exported like this gives diagnostics with file and place, as one that doesn't compile does. `get_artifact` throws a debug text without either.
+2. A PDF of some pages has no tags, as with Typst's `--pages`. So PDF/UA-1 and PDF/A-1a, -2a and -3a need the whole document.
+3. One standard, not a list: Typst refuses two of PDF/A and PDF/UA at once, and each of them brings its PDF version along.
+4. Two methods on the compiler drop what is kept of earlier compiles: `evict(max_age)` the results Typst stores, `evict_sources()` every earlier
+   version of the files' texts. `typst watch` does the first after each compile, typst.ts does neither, and its `reset()` clears only cached files.
+   So a preview of 294 pages filled the 4 GB after 77 letters. Measured over 120 compiles of 209 KB of text: 39 MB grew to 383; to 264 with
+   `evict(10)`; to 140 when each compile's world was freed too; the rest is mostly the texts. When to call them is the app's choice.
+   After `evict_sources()` one compile may take as long as a first one (280 pages in Node: 1.2 s instead of 0.2).
+
 ## D-562: The Typst that draws thumbnails gets 1 GB of memory
 Why: with `measure(body)` where `measure(it.body)` was meant, in a template's `show figure` rule, two figures are enough for Typst to grow without end.
 It takes a gigabyte in about a second, and the 20 s timeout came far too late: a run like it stopped the whole machine.

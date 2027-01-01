@@ -1,9 +1,10 @@
 # typst-ts-compiler (patched typst.ts compiler)
 
-Upstream typst.ts `v0.7.0-rc2` (pinned in `UPSTREAM`) plus `jump.patch`, which adds four methods to the
+Upstream typst.ts `v0.7.0-rc2` (pinned in `UPSTREAM`) plus `jump.patch`, which adds six methods to the
 wasm `TypstCompiler`: `jump_from_click(page, x, y)`, `jump_from_cursor(path, utf16_offset)`, `text_at(page, x, y)` and
 `clear_jump()` (preview click to source, and source cursor to preview position, via `typst-ide`; the text item box under a
-preview point). Nothing from
+preview point), and `evict(max_age)` and `evict_sources()`, which drop what is kept of earlier compiles (D-560). To the compile result (`TypstCompileWorld`) it adds `page_count()` and
+`get_pdf(pages, standard, tagged)`, as upstream's PDF export takes no options (D-560). Nothing from
 upstream is vendored; the build clones it.
 
 ## Getting the compiler
@@ -114,6 +115,16 @@ successful paged compile. Item 2: `jump_from_cursor` takes a UTF-16 `offset`, so
 Item 3 caveats: `FileId` interning in `jump_from_cursor` is never freed (pass only project paths), and build.sh's lock
 is a best-effort mkdir lock (it can race only if a build is SIGKILLed while others wait). `reset()` does not clear the
 jump state; the app calls `clear_jump()` when it remounts a project.
+
+Four things of earlier compiles stay in the wasm memory for good unless the caller drops them; `reset()` clears none of them:
+- Typst's stored results. `evict(max_age)` (`comemo::evict`) drops those not used between its last `max_age + 1` calls; 0 drops all.
+- Every version of a file's text, some three times its size each. `evict_sources()` drops them. The next compile parses a changed
+  file as a whole and may take as long as a first one (280 pages: 1.2 s instead of 0.2), so call it rarely. There is no age
+  to give: `SourceCache::evict` has one, but tinymist never notes when a file was last read, so it would drop all the same.
+- The document of a `TypstCompileWorld`, until its `free()`. typst.ts's `compile()` leaves that to JavaScript's garbage collector.
+- In an incremental server, the bytes of every item it has seen, until its own `reset()` or `free()`.
+
+Neither method touches the jump state or an incremental server.
 
 H-002: `text_at(page, x, y)` gives `undefined` or `{ x, y, w, h }` (pt, page coordinates, top-left origin, `w > 0`, `h > 0`):
 the axis-aligned page-space box of the topmost text item whose box contains the point. An item box runs from the item position
