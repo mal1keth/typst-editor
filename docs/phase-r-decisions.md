@@ -2932,6 +2932,21 @@ It takes a gigabyte in about a second, and the 20 s timeout came far too late: a
 `templates/check.sh` compiles every template within the same limit, and the slip, so a new Typst that needs more or aborts with other words is noticed.
 Limits: Linux only. Not a setting. The preview in the browser has no such limit.
 
+## D-563: After a compile that ended the tab, the next one waits for a click
+Why: a document can make Typst take memory without end (D-562 has an example). Where the tab has less than the compiler's own limit of 4 GB, the whole
+tab dies. The first compile starts by itself, in Manual mode too, so it died again about a second after each opening, and nobody could mend the document.
+1. `localStorage` has a mark for the document while the worker compiles, for a PDF too. Any answer takes it away, as do a timeout and leaving the page.
+   It is set when the worker has the compiler and the project's files, so a tab closed while these load leaves none.
+2. If the mark is there when the document is opened, nothing compiles by itself: not the first compile, not typing in Live mode, not a new font. Where the
+   preview would be, it says why, with a Compile button. After a click on Compile, or Ctrl+Enter, everything is as before.
+   That compile takes the editor's text over the server's, which may not have the last words yet and would end the tab again.
+3. A project, a share link and a template each have a mark of their own. Without storage nothing changes.
+4. A crash that the page survives says "The compiler crashed. It may have run out of memory. …" instead of "unreachable". The compiler's words are in the console.
+Tried in Chromium held to 1.6 GB: the tab dies 1.7 s after the first opening, the next one stays, and the line can be mended.
+Limits: a wrong mark, from a tab the system closed or a second tab in the middle of a compile, costs one click. Each browser finds out for itself, by one crash.
+A mark that is lost, as when a second tab gets its answer meanwhile, costs one more crash.
+The mark goes when the worker answers. A tab that dies after that, while the preview draws a very long document, leaves none and compiles again at the next opening.
+
 ## D-570: The preview's compiler forgets what it no longer needs
 Why: typing filled its memory. Typst keeps every result (`comemo`), the compiler every version of a text, and typst.ts never frees the snapshot
 a compile was made from. A document of 294 pages took 40 MB per letter; after 77 the 4 GB were full, the compiler died ("unreachable"), and there

@@ -351,9 +351,10 @@ async function handleMessage(e: MessageEvent) {
       // Skip if just mounted — the file is already in the VFS from the mount,
       // and double-calling addSource() for the same path triggers a WASM bug in
       // typst.ts 0.7.0-rc2 where labels get registered twice. A PDF takes it: the text
-      // may not be saved yet, and the reset below clears the labels.
+      // may not be saved yet, and the reset below clears the labels. So does the first
+      // compile after one that ended the tab, or it would compile the same text again.
       const typed = new Map<string, string>(msg.unsaved);
-      if ((!justMounted || msg.pdf) && msg.activeFilePath && msg.activeFileContent !== null) typed.set(msg.activeFilePath, msg.activeFileContent);
+      if ((!justMounted || msg.pdf || msg.mended) && msg.activeFilePath && msg.activeFileContent !== null) typed.set(msg.activeFilePath, msg.activeFileContent);
       const addSource = perf?.begin("tp:worker:add-source");
       for (const [path, text] of typed) {
         c.addSource("/" + path, text);
@@ -362,6 +363,7 @@ async function handleMessage(e: MessageEvent) {
         if (!loaded.has(path)) loaded.set(path, undefined);
       }
       addSource?.end();
+      if (msg.mended) await c.reset();
 
       await retryMissingFont(c, msg.activeFileContent);
       onFontLoad(started); // the page gives a compile some time, which a font on a slow line starts anew
