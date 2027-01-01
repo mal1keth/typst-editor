@@ -2932,6 +2932,7 @@ numbers from 1 (none: the whole document), one name as `typst compile --pdf-stan
    version of the files' texts. `typst watch` does the first after each compile, typst.ts does neither, and its `reset()` clears only cached files.
    So a preview of 294 pages filled the 4 GB after 77 letters. Measured over 120 compiles of 209 KB of text: 39 MB grew to 383; to 264 with
    `evict(10)`; to 140 when each compile's world was freed too; the rest is the texts. When to call them is the app's choice.
+   After `evict_sources()` one compile may take as long as a first one (280 pages in Node: 1.2 s instead of 0.2).
 
 ## D-562: The Typst that draws thumbnails gets 1 GB of memory
 Why: with `measure(body)` where `measure(it.body)` was meant, in a template's `show figure` rule, two figures are enough for Typst to grow without end.

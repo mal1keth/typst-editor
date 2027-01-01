@@ -119,7 +119,8 @@ jump state; the app calls `clear_jump()` when it remounts a project.
 Three things of earlier compiles stay in the wasm memory for good unless the caller drops them; `reset()` clears none of them:
 - Typst's stored results. `evict(max_age)` (`comemo::evict`) drops those not used between its last `max_age + 1` calls; 0 drops all.
 - Every version of a file's text, some three times its size each. `evict_sources()` drops them. The next compile parses a changed
-  file as a whole and can reuse little, so call it rarely.
+  file as a whole and may take as long as a first one (280 pages: 1.2 s instead of 0.2), so call it rarely. There is no age
+  to give: `SourceCache::evict` has one, but tinymist never notes when a file was last read, so it would drop all the same.
 - The document of a `TypstCompileWorld`, until its `free()`. typst.ts's `compile()` leaves that to JavaScript's garbage collector.
 Neither method touches the jump state or an incremental server.
 

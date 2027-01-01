@@ -52,28 +52,46 @@ test("evict keeps the memory level while a text changes", () => {
 test("evict_sources drops the earlier texts of a long file", () => {
   const evict = () => raw(driver).evict(2);
   const both = (i) => (evict(), i % 10 === 9 && raw(driver).evict_sources());
+  growth(LITERAL, evict); // fills what the test before left free
+  const without = growth(LITERAL, evict) + growth(LITERAL, evict);
   growth(LITERAL, both);
-  const level = growth(LITERAL, both);
-  growth(LITERAL, evict);
-  const without = growth(LITERAL, evict);
-  console.log(`MB more after 30 compiles: ${level} with evict_sources, ${without} without`);
-  assert.ok(level < 8 && without > 12);
+  const level = growth(LITERAL, both) + growth(LITERAL, both);
+  console.log(`MB more after 60 compiles: ${level} with evict_sources, ${without} without`);
+  assert.ok(level < 8 && without > 20);
 });
 
-test("after both, clicks still work, and the next compile and what is new in it are right", async () => {
+test("after both, what is still held works, and so do the next compile, what is new in it and clicks", async () => {
   const srv = raw(driver).create_incr_server();
   const first = compile(`Before\n\n${LITERAL}`, srv);
-  const click = raw(driver).jump_from_click(0, 100, 100);
-  assert.equal(click.path, "main.typ");
+  /** From the page to the text, and from there back to the page. */
+  const clicks = () => {
+    const to = raw(driver).jump_from_click(0, 100, 100);
+    assert.equal(to.path, "main.typ");
+    const back = raw(driver).jump_from_cursor(to.path, to.offset);
+    assert.ok(back.length > 0);
+    return { to, back };
+  };
+  const before = clicks();
+  const held = raw(driver).snapshot("/", "/main.typ");
+  const pages = held.page_count();
+  const unused = raw(driver).snapshot("/", "/main.typ"); // compiles only after the texts are gone
   raw(driver).evict(0);
   raw(driver).evict_sources();
-  assert.deepEqual(raw(driver).jump_from_click(0, 100, 100), click);
+  assert.deepEqual(clicks(), before);
+  assert.ok(pages > 10);
+  for (const world of [held, unused]) {
+    assert.equal(world.page_count(), pages);
+    assert.ok(world.get_pdf(new Uint32Array(), undefined, true).result.length > 1e4);
+    world.free();
+  }
   const delta = compile(`After\n\n${LITERAL}`, srv);
+  assert.equal(clicks().to.offset, before.to.offset - 1); // "After" is one letter shorter
   const whole = compile(`After\n\n${LITERAL}`, raw(driver).create_incr_server());
   const draw = async (...parts) =>
     (await loadRenderer()).runWithSession(async (session) => {
       parts.forEach((data, i) => session.manipulateData({ action: i ? "merge" : "reset", data }));
-      return session.renderSvg({});
+      // Without the letters' shapes: a session keeps those that are no longer used.
+      return (await session.renderSvg({})).replace(/<(defs|style)[^]*?<\/\1>/g, "");
     });
   const drawn = await draw(first, delta);
   assert.ok(drawn.length > 1e5);
