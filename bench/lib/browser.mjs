@@ -58,7 +58,7 @@ export class BenchBrowser {
     // A persistent context uses a real on-disk profile, so the HTTP cache behaves as for a user
     // (an off-the-record context from browser.newContext() would not keep the 9 MB compiler WASM).
     this.context = await chromium.launchPersistentContext(this.profileDir, {
-      channel: "chrome",
+      ...(process.env.CHROME_PATH ? { executablePath: process.env.CHROME_PATH } : { channel: "chrome" }),
       headless: !this.headed,
       viewport: VIEWPORT,
       deviceScaleFactor: DEVICE_SCALE_FACTOR,
