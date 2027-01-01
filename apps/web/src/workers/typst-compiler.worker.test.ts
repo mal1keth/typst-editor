@@ -5,7 +5,9 @@ vi.mock("@myriaddreamin/typst.ts", async (original) => ({
   ...(await original<object>()),
   createTypstCompiler: () => {
     const files: Record<string, string> = {};
+    const compiler = { jump_from_click() {}, clear_jump() {}, evict, snapshot: () => ({ free: freed }) };
     return {
+      compiler,
       init: () => start(),
       reset: async () => {},
       withIncrementalServer: (run: (server: object) => Promise<void>) => run({ setAttachDebugInfo() {}, reset() {} }),
@@ -14,6 +16,7 @@ vi.mock("@myriaddreamin/typst.ts", async (original) => ({
       setFonts: (fonts: { families: string[] }) => void (projectFonts = fonts.families.slice(0, -21)),
       unmapShadow: (path: string) => void delete files[path],
       compile: async () => {
+        compiler.snapshot();
         if ("/crashes.typ" in files) for (const font of usedFonts) font();
         if ("/crashes.typ" in files) throw new WebAssembly.RuntimeError("Unreachable code should not be executed");
         try {
@@ -34,6 +37,7 @@ let projectFonts: string[];
 let usedFonts: (() => unknown)[] = [];
 const FONT_HEAD = "\0".repeat(12);
 vi.mock("@typst-editor/typst-ts-web-compiler", () => ({
+  default: async () => ({ memory: new WebAssembly.Memory({ initial: 1 }) }),
   get_font_info: (bytes: Uint8Array) => {
     const family = new TextDecoder().decode(bytes.subarray(12));
     return { info: family === "damaged" ? [] : [{ family }], conditions: [family] };
@@ -64,6 +68,10 @@ let unsaved: [string, string][];
 vi.mock("@/lib/collaboration/registry", () => ({ unsavedTexts: () => unsaved }));
 let makePdf: typeof import("@/hooks/useTypstCompiler").makePdf;
 const onOffline = vi.fn();
+/** Drops the compiler's old results; older compilers don't have it. */
+let evict: ((maxAge: number) => void) | undefined;
+/** Frees what a compile was made from. */
+const freed = vi.fn();
 
 const fontName = (url: string | URL) => String(url).split("/").pop()!;
 const offline = () => {
@@ -94,6 +102,8 @@ beforeEach(async () => {
   vi.resetModules();
   onOffline.mockClear();
   start = async () => {};
+  evict = undefined;
+  freed.mockReset();
   fontServer.mockReset().mockReturnValue({ status: 200, response: new TextEncoder().encode("OTTO").buffer });
   unsaved = [];
   projectFonts = [];
@@ -342,4 +352,15 @@ it("stops giving the compiler its fonts anew after fifty texts without a font", 
     if (usedFonts !== before) given++;
   }
   expect(given).toBe(51);
+});
+
+it("frees the compiler's memory after each preview and PDF, once it is sent", async () => {
+  const done: string[] = [];
+  evict = (maxAge) => void done.push(`evict ${maxAge > 0}`);
+  freed.mockImplementation(() => void done.push("free"));
+  server = online;
+  const worker = Object.assign(new Worker(""), { onmessage: (e: MessageEvent) => void done.push(e.data.type) });
+  for (const pdf of [false, false, true]) worker.postMessage({ type: "compile", projectId: "p", mainFilePath: "main.typ", pdf });
+  await vi.advanceTimersByTimeAsync(0);
+  expect(done.filter((what) => what !== "started")).toEqual(Array(3).fill(["compiled", "free", "evict true"]).flat());
 });

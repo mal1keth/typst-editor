@@ -11,6 +11,7 @@ import { compilerWasmUrl } from "@/lib/typst-wasm";
 import { FIRST_FONTS, FONT_WAIT_MS, MARKUP_FONTS, isLoaded, missingFont, onFontLoad, preloadFonts } from "./appFonts";
 import { fontList, resetFonts, setProjectFonts, usedProjectFonts } from "./projectFonts";
 import { isFontPath } from "@/lib/fileKinds";
+import { compilerMemory } from "./compilerMemory";
 import { createJumpState, type RawJump } from "./jumpState";
 import type { WorkerPerf, WorkerResource } from "@/lib/perf";
 import { encodeFilePath } from "@/lib/api";
@@ -19,6 +20,7 @@ import { FilesPrefetch, filesAllUrl, fetchFilesAll, type FilesAll } from "./file
 import { PackagePrefetcher, PrefetchingPackageRegistry, scanPackageImports } from "./packagePrefetch";
 
 let compiler: TypstCompiler | null = null;
+let leftovers: ReturnType<typeof compilerMemory> | null = null;
 let mounted = false;
 /** The files-all URL whose files are in the compiler. */
 let loadedUrl = "";
@@ -166,9 +168,10 @@ async function ensureCompiler(perf: PerfLog | null): Promise<TypstCompiler> {
 
   const fonts = preloadFonts(FIRST_FONTS); // along with the compiler
   const c = createTypstCompiler();
+  const getWrapper = () => import("@typst-editor/typst-ts-web-compiler");
   await c.init({
     getModule: () => compilerWasmUrl,
-    getWrapper: () => import("@typst-editor/typst-ts-web-compiler"),
+    getWrapper,
     beforeBuild: [
       initOptions.withAccessModel(accessModel),
       initOptions.withPackageRegistry(packageRegistry),
@@ -180,6 +183,9 @@ async function ensureCompiler(perf: PerfLog | null): Promise<TypstCompiler> {
   await fonts;
   wait?.end();
 
+  // Started already, the module only gives back its exports.
+  const { memory } = await (await getWrapper()).default();
+  leftovers = compilerMemory((c as unknown as { compiler: Parameters<typeof compilerMemory>[0] }).compiler, memory);
   compiler = c;
   init?.end();
   return c;
@@ -352,6 +358,7 @@ async function handleMessage(e: MessageEvent) {
       for (const [path, text] of typed) {
         c.addSource("/" + path, text);
         jump.setSource(path, text);
+        leftovers?.given(text);
         if (!loaded.has(path)) loaded.set(path, undefined);
       }
       addSource?.end();
@@ -432,6 +439,7 @@ async function handleMessage(e: MessageEvent) {
         },
         result ? [result.buffer] : [],
       );
+      leftovers?.tidy();
       if (result && inc && !markupFontsAsked) {
         markupFontsAsked = true;
         void preloadFonts(MARKUP_FONTS.filter((name) => !isLoaded(name)));
