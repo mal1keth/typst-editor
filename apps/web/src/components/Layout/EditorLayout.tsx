@@ -37,7 +37,7 @@ import { useMediaQuery } from "@/hooks/useMediaQuery";
 import { downloadBlob } from "@/lib/download";
 import { pdfFileName } from "@/lib/fileName";
 import { useSourceJump } from "@/hooks/useSourceJump";
-import { useTypstCompiler, makePdf, TYPST_VERSION } from "@/hooks/useTypstCompiler";
+import { useTypstCompiler, makePdf, resetWorker, TYPST_VERSION } from "@/hooks/useTypstCompiler";
 import { api, ApiError } from "@/lib/api";
 import { textHash } from "@/lib/textHash";
 import { isBinaryPath, pastedImageName } from "@/lib/fileKinds";
@@ -312,7 +312,7 @@ export function EditorLayout({
 
   const activeBinary = !!activeFilePath && isBinaryPath(activeFilePath);
   const loadKey = `${projectId}|${shareToken ?? ""}|${templateSlug ?? ""}`;
-  const { error, compiling, retrying, diagnostics, clearDiagnostics, pages, doc, triggerCompile, jumpFromClick, locateCursor, textAt, otherReferences, fonts } =
+  const { error, compiling, retrying, diagnostics, clearDiagnostics, pages, doc, triggerCompile, held, compileNow, jumpFromClick, locateCursor, textAt, otherReferences, fonts } =
     useTypstCompiler(
       projectId,
       activeBinary ? null : activeFilePath,
@@ -336,12 +336,12 @@ export function EditorLayout({
     const handler = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
         e.preventDefault();
-        triggerCompile();
+        compileNow();
       }
     };
     window.addEventListener('keydown', handler);
     return () => window.removeEventListener('keydown', handler);
-  }, [triggerCompile]);
+  }, [compileNow]);
 
   const [autoPullStatus, setAutoPullStatus] = useState<{ text: string; ms: number } | null>(null);
 
@@ -774,8 +774,12 @@ export function EditorLayout({
         contentRef.current,
         { shareToken, templateSlug },
         onOffline,
-      ).finally(triggerCompile),
-    [currentProject, projectId, activeFilePath, activeBinary, shareToken, templateSlug, triggerCompile],
+      ).catch((e) => {
+        // The compile below replaces a crashed compiler, but not while the preview waits for a click.
+        if (held) resetWorker();
+        throw e;
+      }).finally(triggerCompile),
+    [currentProject, projectId, activeFilePath, activeBinary, shareToken, templateSlug, triggerCompile, held],
   );
 
   const handleExportPdf = useCallback(async () => {
@@ -980,7 +984,7 @@ export function EditorLayout({
   const headerTools: EditorHeaderTools = {
     exportPdf: handleExportPdf,
     exportingPdf,
-    canExport: !!doc,
+    canExport: !!doc || held,
     errorCount: error ? 1 : 0,
     showingErrors: showCompilerOutput,
     toggleErrors: handleErrorsButton,
@@ -1019,6 +1023,7 @@ export function EditorLayout({
       error={error}
       compiling={compiling}
       retrying={retrying}
+      onCompile={held ? compileNow : undefined}
       pages={pages}
       doc={doc}
       onPageClick={
@@ -1064,7 +1069,7 @@ export function EditorLayout({
         onGitHub={handleToggleGitHub}
         onCompilerOutput={handleErrorsButton}
         onCompileModeChange={setCompileMode}
-        onCompile={triggerCompile}
+        onCompile={compileNow}
         onHistory={!readOnly ? handleToggleHistory : undefined}
         onComments={mayComment ? handleToggleComments : undefined}
         showingComments={showComments && !sidebarCollapsed}
