@@ -21,7 +21,7 @@ The Typst compiler runs in the browser as WebAssembly ([typst.ts](https://github
 
 ### Live preview
 
-Out of the box the editor compiles when you ask, with <kbd>Ctrl</kbd>/<kbd>Cmd</kbd>+<kbd>Enter</kbd>. Flip the toolbar to Live and it recompiles as you type instead. Zoom in and out or fit the page, move the preview to its own window, or present it full screen. Read errors in the compiler panel, and press **Download PDF** when you're done. Pages can also be saved as PNG or SVG.
+Out of the box the editor compiles when you ask, with <kbd>Ctrl</kbd>/<kbd>Cmd</kbd>+<kbd>Enter</kbd>. Flip the toolbar to Live and it recompiles as you type instead. Zoom in and out or fit the page, move the preview to its own window, or present it full screen. Read errors in the compiler panel, and press **Download PDF** when you're done. The More menu exports single pages, archive formats such as PDF/A, and pictures (PNG or SVG).
 
 ### Jump between source and PDF
 

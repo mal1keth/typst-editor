@@ -2921,6 +2921,25 @@ Before, a template whose first render hit `THUMBNAIL_TIMEOUT_MS` on a busy machi
 Only a timeout is retried, as any other error would come again. Two tries, as a template that is simply too slow holds up the queue for the whole timeout each time.
 Not a setting. A restart forgets the pending retry; start-up schedules missing pictures itself, an outdated one waits for the next change.
 
+## D-561: Export: some pages, or a PDF standard
+Decision:
+1. Download PDF stays one click for the whole document as PDF 1.7. More > "Export as PDF, PNG or SVG" is the dialog that was there for images, now with
+   PDF first. Its script loads when it is opened.
+2. Pages are written as before (`1-3, 5`, `4-`, `-2`; nothing means all) and count from the first page, whatever number is printed on it, as in Typst's
+   `--pages`. For a PDF the worker checks them against the text it exports, not against the preview, which can be older in Manual mode. A page
+   that doesn't exist is an error with the number of pages; nothing is left out without a word.
+3. One standard at a time, all that Typst 0.14.2 has. PDF/A-2u is recommended: like 2b it keeps the look, and its text can be searched. Typst's
+   manual advises it over 2b too. The "a" levels want a description for every image and formula, so few documents pass as they are.
+4. A document that breaks the standard gives no file. The dialog stays open with Typst's reason, hint, file and line. Every PDF error has the
+   file and line now, and says how many more there are after five.
+5. When Typst stops with "internal error: parent group" (a table or figure that breaks near floating ones), the PDF is made again without tags. A PDF
+   without them reads the same but is worse for screen readers; before, there was none at all. PDF/UA-1 and PDF/A-1a, -2a and -3a need tags, so
+   there the error says that instead. They also need the whole document (D-560).
+6. The PDF behind a public link (D-501) stays the whole document without a standard.
+7. While the preview waits for a click after a crash (D-563), only Download PDF is there; the dialog comes with the preview.
+First visit: 1.1 kB more of 7.6 MB of scripts and compiler (compiler +1.5, its worker +0.6, page script -1.0), packed.
+Not checked: the files with a PDF/A or PDF/UA validator. That they conform rests on Typst's own checks.
+
 ## D-562: The Typst that draws thumbnails gets 1 GB of memory
 Why: with `measure(body)` where `measure(it.body)` was meant, in a template's `show figure` rule, two figures are enough for Typst to grow without end.
 It takes a gigabyte in about a second, and the 20 s timeout came far too late: a run like it stopped the whole machine.

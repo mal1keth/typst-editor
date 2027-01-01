@@ -14,6 +14,7 @@ import { isFontPath } from "@/lib/fileKinds";
 import { retryLater } from "@/lib/retryLater";
 import { unsavedTexts } from "@/lib/collaboration/registry";
 import type { JumpTarget, PreviewPosition, TextBox } from "@/lib/jump";
+import type { PdfOptions } from "@/workers/exportPdf";
 import { openLiveDoc, runOnRenderer, type LiveDoc, type RenderDoc } from "@/lib/render-doc";
 
 /** The Typst release inside the installed @myriaddreamin/typst.ts packages, as shown to users. */
@@ -63,6 +64,8 @@ function getRenderer(): Promise<TypstRenderer> {
 // ---------------------------------------------------------------------------
 /** A compiler diagnostic as typst.ts reports it with `diagnostics: "full"`. */
 interface WorkerDiagnostic {
+  /** The package the path is in, "" for the project. */
+  package?: string;
   path: string;
   severity: string;
   range: string;
@@ -632,6 +635,13 @@ export function useTypstCompiler(
   };
 }
 
+/** "main.typ, line 3: what is wrong. Hint: what to do about it" */
+function errorText({ package: pkg = "", path, range, message }: WorkerDiagnostic): string {
+  const file = (pkg + path).replace(/^\//, "");
+  const place = file && `${file}${range && `, line ${parseInt(range) + 1}`}: `;
+  return place + message.replace(", hints: ", ". Hint: ");
+}
+
 /**
  * The document as a PDF. The worker asks the server for the project's files again, since its copies of files that
  * aren't open may be old; one just left whose edits the server may not have yet is taken as it was left.
@@ -646,10 +656,12 @@ export async function makePdf(
   activeFileContent: string | null,
   source: { shareToken?: string; templateSlug?: string },
   onOffline?: () => void,
+  pdfOptions?: PdfOptions,
 ): Promise<Blob> {
   const result = await sendToWorker({
     type: "compile",
     pdf: true,
+    pdfOptions,
     // A template's page gets no live updates: its PDF has the files it was opened with, as shown.
     needsMount: !source.templateSlug,
     projectId,
@@ -664,10 +676,8 @@ export async function makePdf(
   });
 
   if (!result.success || !result.result) {
-    const messages = (result.diagnostics ?? [])
-      .filter((d) => d.severity === "error")
-      .map((d) => d.message || String(d))
-      .slice(0, 5);
+    const messages = (result.diagnostics ?? []).filter((d) => d.severity === "error").map(errorText);
+    if (messages.length > 5) messages.splice(5, Infinity, `and ${messages.length - 5} more`);
     throw new Error(messages.join("\n") || "Compilation failed with errors");
   }
 

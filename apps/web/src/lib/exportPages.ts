@@ -8,20 +8,6 @@ export type PageFormat = "png" | "svg";
 /** 300 dots per inch; less for a page too large for one canvas. */
 const PNG_SCALE = 300 / 72;
 
-/** The pages, from 0, that "1-3, 5" or "4-" names; all for an empty text, null when it makes no sense. */
-export function parsePages(text: string, count: number): number[] | null {
-  const pages = new Set<number>();
-  for (const part of (text.trim() || "1-").split(",")) {
-    const m = /^\s*(?:(\d+)|(\d+)?\s*-\s*(\d+)?)\s*$/.exec(part);
-    if (!m || (!m[1] && !m[2] && !m[3])) return null;
-    const from = Number(m[1] ?? m[2] ?? 1);
-    const to = Number(m[1] ?? m[3] ?? count);
-    if (from < 1 || to < from || to > count) return null;
-    for (let page = from; page <= to; page++) pages.add(page - 1);
-  }
-  return [...pages].sort((a, b) => a - b);
-}
-
 /** The pages of the renderer's one SVG of the whole document, each as a file that doesn't need a browser to show it. */
 export function splitSvg(source: string, pages: readonly number[]): string[] {
   const all = new DOMParser().parseFromString(source, "image/svg+xml").documentElement;

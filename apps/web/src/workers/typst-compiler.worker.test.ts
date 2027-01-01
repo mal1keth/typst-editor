@@ -5,7 +5,7 @@ vi.mock("@myriaddreamin/typst.ts", async (original) => ({
   ...(await original<object>()),
   createTypstCompiler: () => {
     const files: Record<string, string> = {};
-    const compiler = { jump_from_click() {}, clear_jump() {}, evict, add_source() {}, snapshot: () => ({ free: freed }) };
+    const compiler = { jump_from_click() {}, clear_jump() {}, evict, add_source() {}, snapshot: () => ({ page_count: () => 1, get_pdf: (...args: unknown[]) => (pdfAskedWith(...args), made()), free: freed }) };
     return {
       compiler,
       init: () => start(),
@@ -18,10 +18,15 @@ vi.mock("@myriaddreamin/typst.ts", async (original) => ({
       mapShadow: (path: string, bytes: Uint8Array) => void (files[path] = new TextDecoder().decode(bytes)),
       setFonts: (fonts: { families: string[] }) => void (projectFonts = fonts.families.slice(0, -21)),
       unmapShadow: (path: string) => void delete files[path],
-      compile: async () => {
-        compiler.snapshot();
+      compile: async () => (compiler.snapshot(), made()),
+    };
+    function made() {
         if ("/crashes.typ" in files) for (const font of usedFonts) font();
         if ("/crashes.typ" in files) throw new WebAssembly.RuntimeError("Unreachable code should not be executed");
+        if ("/badfont.typ" in files) {
+          for (const font of usedFonts) font();
+          return { diagnostics: [{ path: "", severity: "error", range: "", message: "failed to process font Two (bad table), hints: make sure the font is valid" }] };
+        }
         try {
           if ("/noto.typ" in files) usedFonts.at(-4)!();
         } catch {
@@ -30,11 +35,11 @@ vi.mock("@myriaddreamin/typst.ts", async (original) => ({
         return "/fails.typ" in files
           ? { diagnostics: [{ path: "/fails.typ", severity: "error", range: "0:7-0:16", message: NO_FILE }] }
           : { result: new TextEncoder().encode(JSON.stringify(files)) };
-      },
-    };
+    }
   },
 }));
 
+const pdfAskedWith = vi.fn();
 /** The families the compiler was last given, without the app's 21, which come last; a font file here is the head of one without tables, then the name of its family or "damaged". */
 let projectFonts: string[];
 let usedFonts: (() => unknown)[] = [];
@@ -187,7 +192,17 @@ it.each([
   await vi.advanceTimersByTimeAsync(0);
   expect(replies.mock.lastCall![0].data.diagnostics).toMatchObject([{ path: "/fails.typ", message }]);
   vi.resetModules();
-  expect(await pdf()).toBe(message);
+  expect(await pdf()).toBe(`fails.typ, line 1: ${message.replace(", hints: ", ". Hint: ")}`);
+});
+
+it("makes a PDF of the whole document without a standard unless it is asked for something else", async () => {
+  server = online;
+  await pdf();
+  expect(pdfAskedWith.mock.lastCall).toEqual([new Uint32Array(), undefined, true]);
+  const made = makePdf("p", "main.typ", "main.typ", "typed", {}, undefined, { pages: "2", standard: "a-2u" });
+  await expect(made).rejects.toThrow("Write pages between 1 and 1");
+  await makePdf("p", "main.typ", "main.typ", "typed", {}, undefined, { pages: "1", standard: "a-2u" });
+  expect(pdfAskedWith.mock.lastCall).toEqual([new Uint32Array(), "a-2u", true]);
 });
 
 it("forgets the copy of a file that has become too large", async () => {
@@ -263,13 +278,18 @@ it("gives the compiler the project's fonts as they are now, for the preview and 
   server = withFonts({ "b.OTF": "Three" });
   expect((await preview()).families).toEqual(["Three"]);
   expect(projectFonts).toEqual(["Three"]);
-  // Compiled with a font that makes the compiler crash.
+  // Compiled with a font that can't go into a PDF, then with one that makes the compiler crash.
   const fine = server;
-  server = async (...args) => {
+  const also = (path: string): typeof server => async (...args) => {
     const all = await (await fine(...args)).json();
-    return Response.json({ ...all, files: [...all.files, { path: "crashes.typ", content: "", binary: false }] });
+    return Response.json({ ...all, files: [...all.files, { path, content: "", binary: false }] });
   };
+  server = also("badfont.typ");
+  expect(await pdf()).toBe("failed to process font Two (bad table). A font of the project may be damaged: b.OTF");
+  server = also("crashes.typ");
+  freed.mockClear();
   expect(await pdf()).toBe("A font of the project may be damaged: b.OTF");
+  expect(freed).not.toHaveBeenCalled(); // a crashed compiler can't be called any more
   server = withFonts({ "c.ttf": "damaged" }, ["b.OTF", "big.png"]);
   expect(await preview()).toEqual({
     families: [],
