@@ -287,7 +287,9 @@ it("gives the compiler the project's fonts as they are now, for the preview and 
   server = also("badfont.typ");
   expect(await pdf()).toBe("failed to process font Two (bad table). A font of the project may be damaged: b.OTF");
   server = also("crashes.typ");
+  freed.mockClear();
   expect(await pdf()).toBe("A font of the project may be damaged: b.OTF");
+  expect(freed).not.toHaveBeenCalled(); // a crashed compiler can't be called any more
   server = withFonts({ "c.ttf": "damaged" }, ["b.OTF", "big.png"]);
   expect(await preview()).toEqual({
     families: [],
