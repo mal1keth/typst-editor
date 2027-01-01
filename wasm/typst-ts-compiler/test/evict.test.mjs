@@ -54,7 +54,7 @@ test("evict_sources drops the earlier texts of a long file", () => {
   const both = (i) => (evict(), i % 10 === 9 && raw(driver).evict_sources());
   growth(LITERAL, evict); // fills what the test before left free
   const without = growth(LITERAL, evict) + growth(LITERAL, evict);
-  growth(LITERAL, both);
+  for (let i = 0; i < 4; i++) growth(LITERAL, both); // more than what the first call frees
   const level = growth(LITERAL, both) + growth(LITERAL, both);
   console.log(`MB more after 60 compiles: ${level} with evict_sources, ${without} without`);
   assert.ok(level < 8 && without > 20);
@@ -74,14 +74,16 @@ test("after both, what is still held works, and so do the next compile, what is 
   const before = clicks();
   const held = raw(driver).snapshot("/", "/main.typ");
   const pages = held.page_count();
-  const unused = raw(driver).snapshot("/", "/main.typ"); // compiles only after the texts are gone
+  driver.addSource("/b.typ", "Not read before the texts are gone");
+  driver.addSource("/other.typ", '#include "b.typ"');
+  const unused = raw(driver).snapshot("/", "/other.typ");
   raw(driver).evict(0);
   raw(driver).evict_sources();
   assert.deepEqual(clicks(), before);
   assert.ok(pages > 10);
-  for (const world of [held, unused]) {
-    assert.equal(world.page_count(), pages);
-    assert.ok(world.get_pdf(new Uint32Array(), undefined, true).result.length > 1e4);
+  for (const [world, count] of [[held, pages], [unused, 1]]) {
+    assert.equal(world.page_count(), count);
+    assert.match(Buffer.from(world.get_pdf(new Uint32Array(), undefined, true).result).toString("latin1"), /^%PDF/);
     world.free();
   }
   const delta = compile(`After\n\n${LITERAL}`, srv);

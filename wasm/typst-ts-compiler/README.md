@@ -116,12 +116,14 @@ Item 3 caveats: `FileId` interning in `jump_from_cursor` is never freed (pass on
 is a best-effort mkdir lock (it can race only if a build is SIGKILLed while others wait). `reset()` does not clear the
 jump state; the app calls `clear_jump()` when it remounts a project.
 
-Three things of earlier compiles stay in the wasm memory for good unless the caller drops them; `reset()` clears none of them:
+Four things of earlier compiles stay in the wasm memory for good unless the caller drops them; `reset()` clears none of them:
 - Typst's stored results. `evict(max_age)` (`comemo::evict`) drops those not used between its last `max_age + 1` calls; 0 drops all.
 - Every version of a file's text, some three times its size each. `evict_sources()` drops them. The next compile parses a changed
   file as a whole and may take as long as a first one (280 pages: 1.2 s instead of 0.2), so call it rarely. There is no age
   to give: `SourceCache::evict` has one, but tinymist never notes when a file was last read, so it would drop all the same.
 - The document of a `TypstCompileWorld`, until its `free()`. typst.ts's `compile()` leaves that to JavaScript's garbage collector.
+- In an incremental server, the bytes of every item it has seen, until its own `reset()` or `free()`.
+
 Neither method touches the jump state or an incremental server.
 
 H-002: `text_at(page, x, y)` gives `undefined` or `{ x, y, w, h }` (pt, page coordinates, top-left origin, `w > 0`, `h > 0`):
