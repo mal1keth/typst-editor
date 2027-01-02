@@ -104,7 +104,7 @@ impl Client {
     async fn close_after_texts(&mut self) -> (u16, String) {
         loop {
             match self.next().await {
-                Message::Text(_) => continue,
+                Message::Text(_) | Message::Binary(_) => continue,
                 Message::Close(Some(f)) => return (f.code, f.reason.as_str().to_owned()),
                 other => panic!("expected a close, got {other:?}"),
             }
@@ -261,7 +261,7 @@ async fn world() -> World {
     World { _dir: dir, state, collab, log, gone }
 }
 
-const V2: &str = "v=2";
+const V3: &str = "v=3";
 
 #[test]
 fn query_params_are_read_like_hono() {
@@ -279,36 +279,28 @@ fn query_params_are_read_like_hono() {
 async fn the_version_is_checked_first() {
     let w = world().await;
     let main = format!("/ws/yjs/{PROJECT}/main.typ");
-    for q in ["", "v=1", "v=4", "v=", "v=2.0", "v=3.0", "v=03", "token=x"] {
+    for q in ["", "v=1", "v=2", "v=4", "v=", "v=3.0", "v=03", "token=x"] {
         assert_eq!(w.decide(&main, q, Some("owner")).await.unwrap_err(), (CLOSE_POLICY, OUT_OF_DATE), "{q}");
     }
     // Before authorization and before the path.
     assert_eq!(w.decide(&main, "v=1", None).await.unwrap_err(), (CLOSE_POLICY, OUT_OF_DATE));
     assert_eq!(w.decide("/ws/yjs/..%2F/main.typ", "v=1", Some("owner")).await.unwrap_err(), (CLOSE_POLICY, OUT_OF_DATE));
-    assert_eq!(w.decide(&main, V2, Some("owner")).await.unwrap().wire, Wire::V2);
-    assert_eq!(w.decide(&main, "v=3", Some("owner")).await.unwrap().wire, Wire::V3);
-    // D-211 Q2: a resume request counts on v3 only, and needs both parameters.
+    // D-211 Q2: a resume request needs both parameters.
     let resume = |a: Accepted| a.resume;
     assert_eq!(
         resume(w.decide(&main, "v=3&lineage=abc&sv=AQID", Some("owner")).await.unwrap()),
         Some(Resume { lineage: "abc".into(), sv: vec![1, 2, 3] })
     );
-    assert_eq!(resume(w.decide(&main, "v=2&lineage=abc&sv=AQID", Some("owner")).await.unwrap()), None);
     assert_eq!(resume(w.decide(&main, "v=3&lineage=abc", Some("owner")).await.unwrap()), None);
 }
 
 #[tokio::test]
-async fn binary_messages_go_to_the_actor_by_protocol() {
+async fn binary_messages_go_to_the_actor_as_bytes() {
     let w = world().await;
-    let mut v3 = w.open("main.typ", "v=3", Some("owner")).await;
-    v3.text().await;
-    v3.send_raw(Ok(Message::Binary(vec![2, 0, 0, 0, 0].into())));
-    let id = 1;
-    w.wait_log(&format!("binary {id} [2, 0, 0, 0, 0]")).await;
-    let mut v2 = w.open("main.typ", V2, Some("owner")).await;
-    v2.text().await;
-    v2.send_raw(Ok(Message::Binary(b"{\"a\":1}".to_vec().into())));
-    w.wait_log("frame 2 {\"a\":1}").await;
+    let mut a = w.open("main.typ", V3, Some("owner")).await;
+    a.text().await;
+    a.send_raw(Ok(Message::Binary(vec![2, 0, 0, 0, 0].into())));
+    w.wait_log("binary 1 [2, 0, 0, 0, 0]").await;
 }
 
 #[tokio::test]
@@ -316,8 +308,8 @@ async fn refusals_before_attach_are_1008_unauthorized() {
     let w = world().await;
     let unauthorized = Err((CLOSE_POLICY, UNAUTHORIZED));
     let main = format!("/ws/yjs/{PROJECT}/main.typ");
-    assert_eq!(w.decide(&main, V2, None).await.map(|_| ()), unauthorized);
-    assert_eq!(w.decide(&main, V2, Some("stranger")).await.map(|_| ()), unauthorized);
+    assert_eq!(w.decide(&main, V3, None).await.map(|_| ()), unauthorized);
+    assert_eq!(w.decide(&main, V3, Some("stranger")).await.map(|_| ()), unauthorized);
     for path in [
         "/ws/yjs/..%2F/main.typ",
         "/ws/yjs/..%2F..%2F/db.sqlite",
@@ -331,28 +323,28 @@ async fn refusals_before_attach_are_1008_unauthorized() {
         "/ws/yjs/proj1/",
         "/ws/yjs/doesNotExist123/main.typ",
     ] {
-        assert_eq!(w.decide(path, &format!("{V2}&shareToken=rl"), Some("owner")).await.map(|_| ()), unauthorized, "{path}");
+        assert_eq!(w.decide(path, &format!("{V3}&shareToken=rl"), Some("owner")).await.map(|_| ()), unauthorized, "{path}");
     }
     // The client encodes the path once; it is decoded once.
-    let a = w.decide("/ws/yjs/proj1/dir%2Fsub%20file%20%C3%A9.typ", V2, Some("owner")).await.unwrap();
+    let a = w.decide("/ws/yjs/proj1/dir%2Fsub%20file%20%C3%A9.typ", V3, Some("owner")).await.unwrap();
     assert_eq!(a.file_path, "dir/sub file é.typ");
 
     // H3: ?token= alone works; the cookie wins; an unusable cookie is not replaced.
     let owner = jwt(&w.state, "owner");
-    let a = w.decide(&main, &format!("{V2}&token={owner}"), None).await.unwrap();
+    let a = w.decide(&main, &format!("{V3}&token={owner}"), None).await.unwrap();
     assert_eq!(a.auth.user.unwrap().user_id, "owner");
     let stranger = jwt(&w.state, "stranger");
-    let a = w.decide(&main, &format!("{V2}&token={stranger}"), Some("owner")).await.unwrap();
+    let a = w.decide(&main, &format!("{V3}&token={stranger}"), Some("owner")).await.unwrap();
     assert_eq!(a.auth.identity, "user:owner");
     let mut headers = HeaderMap::new();
     headers.insert(COOKIE, "token=garbage".parse().unwrap());
-    let q = format!("{V2}&token={owner}");
+    let q = format!("{V3}&token={owner}");
     assert_eq!(prepare(&w.state, &main, Some(&q), &headers, None).await.map(|_| ()), unauthorized);
     // An empty cookie counts as none.
     headers.insert(COOKIE, "token=".parse().unwrap());
     assert!(prepare(&w.state, &main, Some(&q), &headers, None).await.is_ok());
     // ?session= is carried as sent.
-    let a = w.decide(&main, &format!("{V2}&session=abcdefgh12"), Some("owner")).await.unwrap();
+    let a = w.decide(&main, &format!("{V3}&session=abcdefgh12"), Some("owner")).await.unwrap();
     assert_eq!(a.session.as_deref(), Some("abcdefgh12"));
 }
 
@@ -364,7 +356,7 @@ async fn a_refused_socket_gets_only_its_close() {
     c.hang_up();
     (&mut c.task).await.unwrap();
     assert!(c.drain().await.is_empty());
-    let mut c = w.open("main.typ", V2, None).await;
+    let mut c = w.open("main.typ", V3, None).await;
     assert_eq!(c.close().await, (CLOSE_POLICY, UNAUTHORIZED.to_owned()));
     c.hang_up();
     c.task.await.unwrap();
@@ -377,19 +369,19 @@ async fn a_refused_socket_gets_only_its_close() {
 async fn open_refusals_follow_o1() {
     let w = world().await;
     // A folder is not a file.
-    let mut c = w.open("folder", V2, Some("owner")).await;
+    let mut c = w.open("folder", V3, Some("owner")).await;
     assert_eq!(c.close().await, (CLOSE_POLICY, NOT_A_FILE.to_owned()));
     // A path through a file cannot be opened (ENOTDIR is not "missing").
-    let mut c = w.open("main.typ/x.typ", V2, Some("owner")).await;
+    let mut c = w.open("main.typ/x.typ", V3, Some("owner")).await;
     assert_eq!(c.close().await, (CLOSE_POLICY, CANNOT_OPEN.to_owned()));
     // Missing: refused for a guest owner, opened as missing for a real one.
-    let decision = w.decide("/ws/yjs/guestproj/new.typ", V2, Some("guest")).await;
+    let decision = w.decide("/ws/yjs/guestproj/new.typ", V3, Some("guest")).await;
     let mut c = start(&w.collab, decision);
     assert_eq!(c.close().await, (CLOSE_POLICY, FILE_NOT_FOUND.to_owned()));
-    let decision = w.decide("/ws/yjs/guestproj/main.typ", V2, Some("guest")).await;
+    let decision = w.decide("/ws/yjs/guestproj/main.typ", V3, Some("guest")).await;
     let mut c = start(&w.collab, decision);
     assert!(c.text().await.starts_with(r#"{"type":"sync""#));
-    let mut c = w.open("new.typ", V2, Some("owner")).await;
+    let mut c = w.open("new.typ", V3, Some("owner")).await;
     assert!(c.text().await.starts_with(r#"{"type":"sync""#));
     assert!(w.log().iter().any(|l| l.contains("proj1:new.typ") && l.contains("missing=true")));
     assert!(w.log().iter().any(|l| l.contains("guestproj:main.typ") && l.contains("missing=false")));
@@ -401,32 +393,32 @@ async fn open_refusals_follow_o1() {
 async fn a_deleted_path_is_refused_when_missing_but_not_when_on_disk() {
     let w = world().await;
     w.collab.discard(PROJECT, Some("gone.typ")).await;
-    let mut c = w.open("gone.typ", V2, Some("owner")).await;
+    let mut c = w.open("gone.typ", V3, Some("owner")).await;
     assert_eq!(c.close().await, (CLOSE_POLICY, FILE_DELETED.to_owned()));
     // An ancestor folder covers its descendants.
     w.collab.discard(PROJECT, Some("old")).await;
-    let mut c = w.open("old/a.typ", V2, Some("owner")).await;
+    let mut c = w.open("old/a.typ", V3, Some("owner")).await;
     assert_eq!(c.close().await, (CLOSE_POLICY, FILE_DELETED.to_owned()));
     // On disk, a tombstone never refuses (main.typ exists in the world).
     w.collab.discard(PROJECT, Some("main.typ")).await;
-    let mut c = w.open("main.typ", V2, Some("owner")).await;
+    let mut c = w.open("main.typ", V3, Some("owner")).await;
     assert!(c.text().await.starts_with(r#"{"type":"sync""#));
     // Another path in the same project is untouched.
-    let mut c = w.open("fresh.typ", V2, Some("owner")).await;
+    let mut c = w.open("fresh.typ", V3, Some("owner")).await;
     assert!(c.text().await.starts_with(r#"{"type":"sync""#));
 }
 
 #[tokio::test]
 async fn attach_gives_sync_then_presence_and_conn_details() {
     let w = world().await;
-    let mut a = w.open("main.typ", &format!("{V2}&session=tab-0001"), Some("owner")).await;
+    let mut a = w.open("main.typ", &format!("{V3}&session=tab-0001"), Some("owner")).await;
     assert_eq!(a.text().await, r#"{"type":"sync","gen":1}"#);
     assert_eq!(
         a.text().await,
         r#"{"type":"presence","users":[{"userId":"owner","displayName":"Owner","avatarUrl":"https://a/o.png"}]}"#
     );
     // A read link: read permission, the link's read identity (D-086), a random session.
-    let decision = w.decide(&format!("/ws/yjs/{PROJECT}/ro.typ"), &format!("{V2}&shareToken=rl"), None).await;
+    let decision = w.decide(&format!("/ws/yjs/{PROJECT}/ro.typ"), &format!("{V3}&shareToken=rl"), None).await;
     let mut r = start(&w.collab, decision);
     assert_eq!(r.text().await, r#"{"type":"sync","gen":2}"#);
     assert!(r.text().await.contains("__anonymous__"));
@@ -436,23 +428,23 @@ async fn attach_gives_sync_then_presence_and_conn_details() {
     // D-086: an anonymous read link is `read:link:<linkId>`.
     assert!(log[1].starts_with("attach 2 proj1:ro.typ conn=2 missing=false perm=Read id=read:link:l1 seq="), "{log:?}");
     // A second socket on the same file joins the same actor.
-    let mut b = w.open("main.typ", V2, Some("writer")).await;
+    let mut b = w.open("main.typ", V3, Some("writer")).await;
     assert_eq!(b.text().await, r#"{"type":"sync","gen":1}"#);
 }
 
 #[tokio::test]
 async fn frames_are_forwarded_and_closes_are_clean() {
     let w = world().await;
-    let mut a = w.open("main.typ", V2, Some("owner")).await;
+    let mut a = w.open("main.typ", V3, Some("owner")).await;
     a.text().await;
     a.text().await;
-    let decision = w.decide(&format!("/ws/yjs/{PROJECT}/main.typ"), &format!("{V2}&shareToken=rl"), None).await;
+    let decision = w.decide(&format!("/ws/yjs/{PROJECT}/main.typ"), &format!("{V3}&shareToken=rl"), None).await;
     let mut r = start(&w.collab, decision);
     r.text().await;
     r.text().await;
     a.text().await; // presence: r joined
     a.send(r#"{"type":"update","data":[1]}"#);
-    a.send_raw(Ok(Message::Binary(b"{\"type\":\"x\"}".to_vec().into())));
+    a.send(r#"{"type":"x"}"#);
     a.send_raw(Ok(Message::Ping(Vec::new().into())));
     r.send(r#"{"type":"update","data":[2]}"#); // read-only: dropped
     w.wait_log("frame 1 {\"type\":\"x\"}").await;
@@ -474,7 +466,7 @@ async fn frames_are_forwarded_and_closes_are_clean() {
 async fn oversize_messages_close_1009() {
     let w = world().await;
     let max = w.collab.limits().max_message_bytes;
-    let mut a = w.open("main.typ", V2, Some("owner")).await;
+    let mut a = w.open("main.typ", V3, Some("owner")).await;
     a.text().await;
     a.text().await;
     // Exactly the limit is accepted; one byte more closes (the guard without maxPayload).
@@ -491,7 +483,7 @@ async fn oversize_messages_close_1009() {
     assert_eq!(frames[0].len(), "frame 1 ".len() + max);
 
     // The transport's capacity error closes 1009 too.
-    let mut b = w.open("main.typ", V2, Some("owner")).await;
+    let mut b = w.open("main.typ", V3, Some("owner")).await;
     b.text().await;
     b.text().await;
     b.send_raw(Err(axum::Error::new(std::io::Error::other("Space limit exceeded: Message too long: 9 > 8"))));
@@ -503,7 +495,7 @@ async fn oversize_messages_close_1009() {
 #[tokio::test]
 async fn the_writer_counts_queued_bytes_and_the_send_rule_closes_1013() {
     let w = world().await;
-    let mut a = w.open("main.typ", V2, Some("owner")).await;
+    let mut a = w.open("main.typ", V3, Some("owner")).await;
     a.text().await;
     a.text().await;
     // S1/S2's rule on a writer whose socket does not read.
@@ -541,7 +533,7 @@ async fn the_writer_sends_binary_outs_as_binary_messages_and_returns_queued_to_z
     let (out, queued, mut sent, writer) = start_writer(Arc::default());
     assert!(push_checked(&out, &queued, Out::Binary(bytes::Bytes::from_static(&[1, 2, 3])), 100));
     let (head, shared, tail) = (bytes::Bytes::from_static(b"h"), bytes::Bytes::from(vec![7u8; 100 * 1024]), bytes::Bytes::from_static(b"t"));
-    let sync = Out::SyncBin { head: head.clone(), shared: shared.clone(), tail: tail.clone(), fragment: 32 * 1024 };
+    let sync = Out::Sync { head: head.clone(), shared: shared.clone(), tail: tail.clone(), fragment: 32 * 1024 };
     let n = sync.queued_bytes();
     assert_eq!(n, 2 + 32 * 1024);
     queued.fetch_add(n, Ordering::SeqCst);
@@ -557,7 +549,7 @@ async fn the_writer_sends_binary_outs_as_binary_messages_and_returns_queued_to_z
 #[tokio::test]
 async fn shutdown_closes_sockets_1001_and_refuses_new_ones() {
     let w = world().await;
-    let mut a = w.open("main.typ", V2, Some("owner")).await;
+    let mut a = w.open("main.typ", V3, Some("owner")).await;
     a.text().await;
     a.text().await;
     w.state.shutdown.trigger();
@@ -565,7 +557,7 @@ async fn shutdown_closes_sockets_1001_and_refuses_new_ones() {
     a.hang_up();
     a.task.await.unwrap();
     w.wait_log("detach 1").await;
-    let mut b = w.open("main.typ", V2, Some("owner")).await;
+    let mut b = w.open("main.typ", V3, Some("owner")).await;
     assert_eq!(b.close().await, (CLOSE_GOING_AWAY, SHUTTING_DOWN.to_owned()));
     w.collab.flush_all().await;
     assert!(w.log().contains(&"shutdown proj1:main.typ".to_owned()));
@@ -575,14 +567,14 @@ async fn shutdown_closes_sockets_1001_and_refuses_new_ones() {
 async fn a_gone_actor_is_replaced_once() {
     let w = world().await;
     w.gone.lock().unwrap().insert(1);
-    let mut a = w.open("main.typ", V2, Some("owner")).await;
+    let mut a = w.open("main.typ", V3, Some("owner")).await;
     assert_eq!(a.text().await, r#"{"type":"sync","gen":2}"#);
     // Both gone: the socket is told to come back later.
     w.gone.lock().unwrap().extend([3, 4]);
-    let mut b = w.open("ro.typ", V2, Some("owner")).await;
+    let mut b = w.open("ro.typ", V3, Some("owner")).await;
     assert_eq!(b.close().await, (CLOSE_TRY_AGAIN, SERVER_BUSY.to_owned()));
     // The next open starts afresh.
-    let mut c = w.open("ro.typ", V2, Some("owner")).await;
+    let mut c = w.open("ro.typ", V3, Some("owner")).await;
     assert_eq!(c.text().await, r#"{"type":"sync","gen":5}"#);
 }
 
@@ -595,11 +587,11 @@ async fn the_http_facing_calls_reach_the_right_documents() {
     std::fs::write(w.state.storage.projects_dir().join("proj2/main.typ"), "q").unwrap();
     let mut sockets = Vec::new();
     for file in ["main.typ", "dir/a.typ", "ro.typ"] {
-        let mut c = w.open(file, V2, Some("owner")).await;
+        let mut c = w.open(file, V3, Some("owner")).await;
         c.text().await;
         sockets.push(c);
     }
-    let decision = w.decide("/ws/yjs/proj2/main.typ", V2, Some("owner")).await;
+    let decision = w.decide("/ws/yjs/proj2/main.typ", V3, Some("owner")).await;
     let mut other = start(&w.collab, decision);
     other.text().await;
 
@@ -629,7 +621,7 @@ async fn the_http_facing_calls_reach_the_right_documents() {
     assert_eq!(discards, 3);
     assert_eq!(w.collab.live_text("proj2", "main.typ").await.as_deref(), Some("live proj2:main.typ"));
     // A discarded document is not reused: a new socket gets a new actor.
-    let mut again = w.open("main.typ", V2, Some("owner")).await;
+    let mut again = w.open("main.typ", V3, Some("owner")).await;
     assert_eq!(again.text().await, r#"{"type":"sync","gen":5}"#);
 }
 

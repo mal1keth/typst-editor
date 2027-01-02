@@ -1,6 +1,6 @@
 //! The memory ledger covers what one update frame needs while it is admitted: a counting allocator measures the peak
-//! while a frame is parsed and admitted exactly as the document actor does. The charge is 8x a v2 frame (D-117) or
-//! 4 x 8 = 32x a v3 frame (D-222), plus what the scan and the estimate report to the meter (D-215).
+//! while a frame is parsed and admitted exactly as the document actor does. The charge is 4 x 8 = 32x the frame (D-117,
+//! D-222), plus what the scan and the estimate report to the meter (D-215).
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::collections::HashMap;
@@ -8,7 +8,6 @@ use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 
 use typst_editor_server::config::Config;
 use typst_editor_server::ws::limits::Limits;
-use typst_editor_server::ws::protocol::{parse_client_frame, ClientFrame};
 use typst_editor_server::ws::scan::KnownDeletes;
 use typst_editor_server::ws::validate::{self, Owners, Verdict};
 use typst_editor_server::ws::wire::{encode_frame, parse_update_frame};
@@ -104,19 +103,6 @@ fn server_with(update: Option<&[u8]>) -> Doc {
     doc
 }
 
-fn json_frame(data: &[u8]) -> String {
-    let mut s = String::with_capacity(data.len() * 4 + 40);
-    s.push_str("{\"type\":\"update\",\"data\":[");
-    for (i, b) in data.iter().enumerate() {
-        if i > 0 {
-            s.push(',');
-        }
-        s.push_str(&b.to_string());
-    }
-    s.push_str("],\"seq\":1}");
-    s
-}
-
 fn varuint(mut n: u64, out: &mut Vec<u8>) {
     while n > 0x7f {
         out.push(0x80 | (n & 0x7f) as u8);
@@ -190,25 +176,18 @@ fn the_ledger_charge_covers_every_frame() {
     owned.commit_claims("s", &[7], 64);
     assert!(limits.max_new_structs >= 132_000 && limits.max_new_ranges >= 132_000, "a frame below has to be estimated");
     let mut over = Vec::new();
-    // Sends `update` as a v2 and as a v3 frame to a server that holds `base`.
+    // Sends `update` to a server that holds `base`.
     let mut check = |shape: &str, n: u64, update: &[u8], base: Option<&[u8]>, owners: &Owners| {
         let server = server_with(base);
-        let text = json_frame(update);
-        let bin = encode_frame(2, &[b"{\"seq\":1}", update]);
-        let v2 = measure(|| {
-            let ClientFrame::Update { data, .. } = parse_client_frame(&text, usize::MAX) else { panic!("not an update") };
-            admit(&server, &data, &limits, owners)
-        });
-        let v3 = measure(|| admit(&server, parse_update_frame(&bin).expect("v3 frame").data, &limits, owners));
-        for (wire, frame, factor, (peak, (verdict, metered))) in
-            [("v2", text.len(), 1, v2), ("v3", bin.len(), limits.binary_frame_factor as usize, v3)]
-        {
-            assert!(!matches!(verdict, Verdict::Invalid(_) | Verdict::Nothing), "{wire} {shape} {n}: not estimated");
-            let used = (frame + peak) as f64 / (frame * 8 * factor + metered as usize) as f64;
-            println!("{wire} {shape} {n}: a frame of {frame} bytes holds {used:.2} of its charge");
-            if used > 1.0 {
-                over.push(format!("{wire} {shape} {n}: {used:.2}"));
-            }
+        let frame = encode_frame(2, &[b"{\"seq\":1}", update]);
+        let (peak, (verdict, metered)) =
+            measure(|| admit(&server, parse_update_frame(&frame).expect("v3 frame").data, &limits, owners));
+        assert!(!matches!(verdict, Verdict::Invalid(_) | Verdict::Nothing), "{shape} {n}: not estimated");
+        let charge = frame.len() * 8 * limits.binary_frame_factor as usize + metered as usize;
+        let used = (frame.len() + peak) as f64 / charge as f64;
+        println!("{shape} {n}: a frame of {} bytes holds {used:.2} of its charge", frame.len());
+        if used > 1.0 {
+            over.push(format!("{shape} {n}: {used:.2}"));
         }
     };
 
@@ -217,7 +196,7 @@ fn the_ledger_charge_covers_every_frame() {
         let before = state(&tab);
         tab.get_or_insert_text("content").insert(&mut tab.transact_mut(), 0, "ab");
         let after = state(&tab);
-        // A v2 tab sends its whole state with every keystroke.
+        // A tab whose sync gave it nothing of what it holds sends its whole state.
         check("whole state, one insert new", n, &after, Some(&before), &owned);
         check("whole state, all of it new", n, &after, None, &Owners::new());
     }

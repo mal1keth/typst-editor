@@ -241,7 +241,7 @@ mod tests {
     }
 
     fn parts(method: Method, headers: &[(&str, &str)]) -> Parts {
-        let mut b = axum::http::Request::builder().method(method).uri("/ws/yjs/p/main.typ?v=2");
+        let mut b = axum::http::Request::builder().method(method).uri("/ws/yjs/p/main.typ?v=3");
         for (k, v) in headers {
             b = b.header(*k, *v);
         }

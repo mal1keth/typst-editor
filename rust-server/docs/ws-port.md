@@ -1,4 +1,4 @@
-# The collaboration WebSocket (`/ws/yjs`, protocols v2 and v3): how it works
+# The collaboration WebSocket (`/ws/yjs`): how it works
 
 The architecture, the protections, why it is built this way, the measured numbers and the open points. The limits and
 their calibration are in [ws-limits.md](ws-limits.md). D-numbers are in
@@ -6,19 +6,15 @@ their calibration are in [ws-limits.md](ws-limits.md). D-numbers are in
 
 ## 1. Protocol
 
-v2 (D-058.1) has the `?v=2` gate, per-tab `?session=` ids, a lineage per document (kept over restarts, D-512),
-`seq` on updates, `saved` acknowledgements and `savedSeq`, `missing`/`diskHash` in `sync`, based restores answered
-by `restored`, history entries for restores, and the 1013/1008 limits. Updates are Yjs v1 updates as JSON number
-arrays in text frames.
-
-The server also speaks v3 (D-211): it accepts `?v=2` and `?v=3`; any other `v` is 1008 OUT_OF_DATE. v3 uses binary frames (a tag byte, then sections of a 4-byte
+The server speaks v3 (D-211, D-553) and closes a socket with any other `v`, or none, with 1008 "This page is out of date. Reload it to
+keep editing." Messages are binary frames (a tag byte, then sections of a 4-byte
 big-endian length and bytes; headers are small JSON objects): the server sends one sync (header, update, state
 vector) and relays (header, update); a writer sends updates as (header with `seq`, update), or with a `base` for a
 restore. A tab that already held the document may reconnect with `lineage` and `sv` and be sent only what it lacks;
 the server may always answer with a full sync instead (`full:true`). `saved`, `applied`, `restored`, `presence`,
-`awareness`, `peers` (D-502) and `recovery` are JSON text frames. The web client speaks v3 only (D-212): it sends only what changed
-(a keystroke is tens of bytes), resumes from its state vector, and closes 4002 for a sync it cannot merge. v2 is kept for
-tabs opened before v3 was deployed; removing it is the owner's call.
+`awareness`, `peers` (D-502) and `recovery` are JSON text frames. Each tab has a `?session=` id and each document a lineage,
+kept over restarts (D-512). The web client sends only what changed (a keystroke is tens of bytes), resumes from its state vector, and
+closes 4002 for a sync it cannot merge.
 
 ## 2. Architecture
 
@@ -50,10 +46,10 @@ relief with no sockets), reset (see Refusals) or discard (the file was deleted, 
    (`YJS_APPLY_DEADLINE_MS`). Since the split-offset patch, no frame the default limits admit comes near it on the M1
    (the slowest, wideDelete(1.5M), 109 ms); it is the backstop for what the estimate misses.
 4. **Budgets** (`budget.rs`, AB:34-47 copied): session 2,000 ms / 200 ms/s, identity 6,000 / 600, process
-   cores × 2,000 ms / 700 ms/s per core (D-070, D-093.3; `YJS_PROCESS_BUDGET_CORES`). v2 frames are charged their reduce + estimate + apply
-   time (D-068.3, `YJS_V2_CHARGE=reduced`); the process bucket charges every frame's full time and sheds the identity
-   that spent most in the last 10 s. Every frame is charged, at least 20 µs (D-083.4). The time a frame's writes to the document's file take is
-   charged to nobody (D-512). Identities are per account,
+   cores × 2,000 ms / 700 ms/s per core (D-070, D-093.3; `YJS_PROCESS_BUDGET_CORES`). A frame is charged its own
+   full time (D-093); the process bucket also charges what it waited, and sheds the identity
+   that spent most in the last 10 s. Every frame is charged, at least 20 µs (D-083.4). The time a
+   frame's writes to the document's file take is charged to nobody (D-512). Identities are per account,
    per share link (`links:<minter>:<linkId>`, with a parent `links:<minter>` of 4 buckets) and per reader
    (`read:user:<id>`, `read:link:<id>`) (D-086). Strikes (D-074): an identity's first costly frame in 5 minutes resets
    the document, its second closes only the sender and starts a 5-minute cooldown.
@@ -68,7 +64,7 @@ relief with no sockets), reset (see Refusals) or discard (the file was deleted, 
    `YJS_DOC_INFLIGHT_BYTES`, `YJS_PROCESS_INFLIGHT_BYTES`).
 7. **Awareness** (D-056, D-078): frames over 64 KiB are dropped (not closed); relay is limited by a per-identity
    byte bucket (`YJS_AWARENESS_BURST_BYTES` 8 MiB, `YJS_AWARENESS_REFILL_BYTES` 65,536/s). The relay says who sent it,
-   and v3 sockets are told who else is in the file (`peers`, D-502). A socket whose cursor others see is
+   and the sockets are told who else is in the file (`peers`, D-502). A socket whose cursor others see is
    pinged every 15 s and closed 1013 "Connection lost; reconnect" after three pings without an answer (D-551).
 8. **Send rules**: a socket that has not read what it was sent is closed 1013 "Too much data waiting to be sent;
    reconnect" past `YJS_SYNC_BUFFER_BYTES` (8 MiB); a presence broadcast allows a member its own connect backlog on
@@ -96,13 +92,13 @@ Numbers are constants in the named files unless ws-limits.md lists an environmen
     waiting counts toward its own 120 s (D-121.2). Control-frame bytes count toward the stall rule (a pinging
     socket can keep a fragment alive only up to the 120 s lifetime).
 12. **Fragmented zero-copy writes and the write-stall rule** (D-102, `sink.rs`): a message over 32 KiB goes out as
-    Text plus Continue frames split on character boundaries, each a `Bytes` slice of the shared message (never a
+    a Binary frame and Continue frames (a text is split on character boundaries), each a `Bytes` slice of the shared message (never a
     copy). A socket holds at most one fragment beyond the shared message. While output is pending, at least 16 KiB
     per 30 s must be written, or the connection is dropped. D-087's exempt connect backlog is bounded by this.
     Each socket is charged 48 KiB in the ledger.
 13. **Shared sync payload** (D-121.4, replacing D-103; `Out::Sync { head, shared, tail }`): the connect sync is a
-    per-socket head (the JSON fields before `data`), the document's cached `data` as one shared `Arc<str>`, and a
-    static tail. The sink slices the shared part into fragments zero-copy; the shared part is counted once in the
+    per-socket head (the frame's header), the document's cached update as one shared `Bytes`, and a tail (the
+    state vector). The sink slices the shared part into fragments zero-copy; the shared part is counted once in the
     document's estimate, and per socket only the head, tail and one in-flight fragment are queued.
 14. **Socket caps** (D-104, D-121.6, `caps.rs`, checked after `prepare`, held for the socket's life, refused
     1013): 256 per client IP, 64 per identity (shared link identities exempt), and 1,000 per project, which
@@ -170,17 +166,15 @@ Numbers are constants in the named files unless ws-limits.md lists an environmen
     D-100). Calibration: [ws-estimator-r3.md](ws-estimator-r3.md).
 
 25. **Protocol v3** (D-211, `ws/wire.rs`): binary frames with the layout above; the shared full sync is built once
-    per document for v3 sockets (D-121.4 for binary: per socket only the head, the tail and one in-flight fragment
-    are queued; the v2 JSON cache is separate and lazy, so a v2-only document is unchanged). **Diff sync**: a socket's first sync, with a matching lineage and a readable `sv` (at most 4,096 URL-safe base64
+    per document (D-121.4: per socket only the head, the tail and one in-flight fragment are queued). **Diff sync**: a socket's first sync, with a matching lineage and a readable `sv` (at most 4,096 URL-safe base64
     characters, decoded by the scan's own reader, never by yrs), is answered with `full:false` and only the missing
     updates, if that diff is at most 32 KiB (`DIFF_SYNC_MAX_BYTES`, D-226); otherwise, and for every later sync of the
     socket, it is the shared full sync. A diff is private to the socket, never cached, and charged inside the
     connect-sync charge. The sync header is `lineage, full, diskHash?, savedSeq?, missing?, readOnly?, ackApplied?,
     recovery?`; a relay header is `{}` or `{"restore":true,"replaced":<bool>}` where D-204 sends its restore JSON.
-    **Apply or close**: a v3 writer's frame with a bad layout, header, `seq` or `base`, or a text frame of type
-    "update", closes the socket 1008 MALFORMED (v2 keeps its silent ignores); readers' frames are dropped on both.
-    **Charge**: a v3 update frame charges session and identity its own full time (`V2Charge::Full`);
-    `YJS_V2_CHARGE` governs v2 sockets only. Message limits are opcode-independent. A resume whose `sv` lacks more
+    **Apply or close**: a writer's frame with a bad layout, header, `seq` or `base`, or a text frame of type
+    "update", closes the socket 1008 MALFORMED; readers' frames are dropped.
+    Message limits are opcode-independent. A resume whose `sv` lacks more
     clock units than `DIFF_SYNC_MAX_BYTES` gets the full sync without a diff encode (D-228).
 
 26. **Scan and estimate memory in the ledger** (D-215, `scan.rs`, `cost.rs`): the walk's own vectors (struct records,
@@ -234,10 +228,10 @@ Numbers are constants in the named files unless ws-limits.md lists an environmen
 - **A separate process applies each change first** (D-048). An apply cannot be cancelled and a Rust thread cannot be
   killed, so only a process can be stopped half way. The main server then applies only what the process has already
   applied, so it never holds part of an update, and a kill needs no forced reset.
-- **A change is checked by what it adds** (D-049), because a v2 tab sends its whole document with every keystroke.
+- **A change is checked by what it adds** (D-049), because a tab may send again what the server already has.
 - **The cost limits are measured on yrs** (ws-limits.md), not taken from Yjs, whose slow cases differ.
 - **A refused change resets the document** (D-051): the sender reconnects to a new, simple document and sends one restore,
-  which is cheap. Without the reset a v2 tab would send the same refused state for ever.
+  which is cheap. Without the reset the tab would send the same refused state for ever.
 
 ## 5. Measured
 
@@ -245,7 +239,7 @@ One release build, under HEAVY_EXCLUSIVE, on the macOS M1 Pro (8 cores, 16 GB),
 2026-12-18. The 1-minute load was 3-8 before each file. The latency rows ran under the `taskpolicy -c background`
 emulation. It measured **2.76× (one thread) and 5.39× (four concurrent threads)** slower than unclamped, with a box
 capacity of 1.38 ps-CPU-s/s. Every other row ran at the machine's own speed. Honest typists are v3 unless a row says v2 (D-223).
-Attackers and flooders are v2 JSON, as before. `YJS_APPLY_WORKERS=2`, 60 s of attack, 6 attacker identities, and 3
+Attackers and flooders are v2 JSON. Protocol v2 has been removed since (D-553). `YJS_APPLY_WORKERS=2`, 60 s of attack, 6 attacker identities, and 3
 N4 flood identities streaming 8 MiB frames with no update.
 
 ### 5.1 Sustained attack at the emulated slowdown (`latency.test.ts`)
@@ -298,11 +292,11 @@ What this shows:
   in 183 ms instead of the 1009 size cap. v3 refusals are as fast or faster (no JSON to parse). The typist on another document had p99 8.0 ms (max 63.1, 578
   keystrokes). The empty-frame flood was closed after 110,000 frames in 655 ms, with no RSS growth. The I12a
   replace-all reached saved in 294 ms. In the I12a V2_MAX whole-state typing, the 265 keystrokes had p99 426.6 ms (max
-  511.2) and the tab was never closed (no p99 bound; see section 6).
+  511.2) and the tab was never closed (no p99 bound; such frames went with protocol v2).
 - **Memory row (D-092): met.** Budget 45 MiB. At the refusal RSS was 36.8 + 28.9 = 65.7 MiB, against a limit of 84.3
   (idle 12.3).
 - **In-flight rows: met.** 4 v2 streamers against a 40 MiB budget: peak 85.9 MiB of 204.4, no honest growth refused.
-  32 v2 frames of ~7 MB: all saved, within idle + budget × 1.6 (the row prints no number). **32 v3 binary frames
+  32 frames of ~7 MB of protocol v2 (gone since D-553): all saved, within idle + budget × 1.6 (the row prints no number). **32 v3 binary frames
   (D-216, D-222): peak 1,237.8 MB** at the 1536 MiB budget, against 2,467.4 MB, all 32 saved.
 - **Scan expansion (D-215; run with `MallocSpaceEfficient=1` on macOS, D-231): met.** 16 sockets each sent one
   8.00 MB frame of 2,000,000 structs, with a 512 MiB budget. Peak RSS was 106.5 MB against 831.5 MB, and all 16 were
@@ -323,6 +317,4 @@ The limits a user or operator can meet are in [`docs/operations.md`](../../docs/
 - Many tiny frames can fill the small-frame lane (D-219); each needs a permit and pays the 20 µs floor.
 - The string term under-predicts a walk over non-ASCII text (about 0.8 ns per byte): a 6 MB block of 2-byte characters
   cut 150,000 times takes about 45 ms, well inside the deadline.
-- Whole-state v2 typing on the largest document had p99 426.6 ms in the last run and 82.7 ms in the one before. The tab
-  was never closed, and only v2 tabs send whole-state frames.
 - macOS keeps freed large blocks, so the memory row for scans runs there with `MallocSpaceEfficient=1` (D-231).

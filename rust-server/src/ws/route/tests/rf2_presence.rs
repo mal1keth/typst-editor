@@ -43,7 +43,7 @@ async fn rf2_revoke_during_open_closes_the_socket() {
     let l = log.clone();
     let collab = Collab::with_spawner(collab_deps(&state), Arc::new(move |s: ActorSpawn| slow_actor(s, l.clone())));
     let path = format!("/ws/yjs/{PROJECT}/main.typ");
-    let d = decide(&state, &path, "v=2&shareToken=wl&session=anonAAAA1", None).await;
+    let d = decide(&state, &path, "v=3&shareToken=wl&session=anonAAAA1", None).await;
     assert_eq!(d.as_ref().ok().and_then(|a| a.auth.link_id.clone()).as_deref(), Some("l2"));
     let mut c = start(&collab, d);
     tokio::time::sleep(Duration::from_millis(200)).await;
@@ -81,6 +81,7 @@ async fn rf2_join_does_not_close_a_member_still_downloading() {
         .iter()
         .filter_map(|m| match m {
             Message::Text(t) => serde_json::from_str::<serde_json::Value>(t.as_str()).ok(),
+            Message::Binary(b) => Some(crate::ws::wire::testing::shown(b)),
             _ => None,
         })
         .map(|v| v["type"].as_str().unwrap_or_default().to_owned())

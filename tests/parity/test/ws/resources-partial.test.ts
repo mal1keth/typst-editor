@@ -24,7 +24,7 @@ const SLACK_MS = 5_000;
 
 interface RawConn {
   ws: WebSocket;
-  /** Resolves with the first `sync` message (rejects if the socket closes first). */
+  /** Resolves with the sync (rejects if the socket closes first). */
   sync: Promise<unknown>;
   /** Resolves when the socket closes: its code and when. */
   closed: Promise<{ code: number; at: number }>;
@@ -32,17 +32,15 @@ interface RawConn {
 
 /** A /ws/yjs socket from `ip` (X-Real-IP, D-022) with a share link token. */
 function rawConnect(server: TestServer, projectId: string, token: string, ip: string): RawConn {
-  const url = `${server.wsBase}/ws/yjs/${projectId}/${FILE}?v=2&shareToken=${encodeURIComponent(token)}`;
+  const url = `${server.wsBase}/ws/yjs/${projectId}/${FILE}?v=3&shareToken=${encodeURIComponent(token)}`;
   const ws = new WebSocket(url, { headers: { "X-Real-IP": ip } });
   ws.on("error", () => {});
   const closed = new Promise<{ code: number; at: number }>((resolve) => {
     ws.on("close", (code) => resolve({ code, at: Date.now() }));
   });
   const sync = new Promise<unknown>((resolve, reject) => {
-    ws.on("message", (data) => {
-      const msg = JSON.parse(String(data)) as { type?: string };
-      if (msg.type === "sync") resolve(msg);
-    });
+    // The sync is the first binary message.
+    ws.on("message", (data, isBinary) => isBinary && resolve(data));
     ws.on("close", (code) => reject(new Error(`closed ${code} before sync`)));
   });
   sync.catch(() => {});
@@ -219,7 +217,7 @@ describe("D-121.1/D-121.2: partial frames under ping and budget attacks", () => 
     const after = reader.messages.length;
     const start = Date.now();
     for (let seq = 1; seq <= 2; seq++) {
-      insertAndSend(writer, doc, 0, "y".repeat(330_000), { seq });
+      insertAndSend(writer, doc, 0, "y".repeat(1_200_000), { seq });
     }
     const first = await reader.next("update", { after, ms: 10_000 });
     await reader.next("update", { after: reader.messages.indexOf(first) + 1, ms: Math.max(1, 10_000 - (Date.now() - start)) });
@@ -287,10 +285,10 @@ describe("D-130.1: eviction picks the IP holding the most, then its slowest hold
     // The stalled frames turn evictable.
     await new Promise((r) => setTimeout(r, 1_000));
 
-    // The honest update (~600 KiB of JSON), written as one text frame at 32 KiB per 100 ms.
+    // The honest update (~600 KiB), written as one binary frame at 32 KiB per 100 ms.
     const before = Y.encodeStateVector(doc);
-    doc.getText("content").insert(0, "y".repeat(150_000));
-    const frame = rawFrame(0x81, Buffer.from(updateFrame(Y.encodeStateAsUpdate(doc, before), { seq: 1 })));
+    doc.getText("content").insert(0, "y".repeat(600_000));
+    const frame = rawFrame(0x82, updateFrame(Y.encodeStateAsUpdate(doc, before), { seq: 1 }));
     const after = reader.messages.length;
     const socket = rawSocket(writer.ws);
     const start = Date.now();
@@ -370,10 +368,10 @@ describe("D-134.1: a steadily progressing upload is never evicted while a stalle
     // The stalled frames turn evictable.
     await new Promise((r) => setTimeout(r, 1_000));
 
-    // The honest update (~1.2 MiB of JSON), written as one text frame at 32 KiB per 100 ms.
+    // The honest update (~1.2 MiB), written as one binary frame at 32 KiB per 100 ms.
     const before = Y.encodeStateVector(doc);
-    doc.getText("content").insert(0, "y".repeat(300_000));
-    const frame = rawFrame(0x81, Buffer.from(updateFrame(Y.encodeStateAsUpdate(doc, before), { seq: 1 })));
+    doc.getText("content").insert(0, "y".repeat(1_200_000));
+    const frame = rawFrame(0x82, updateFrame(Y.encodeStateAsUpdate(doc, before), { seq: 1 }));
     expect(frame.length).toBeGreaterThan(MIB);
     const after = reader.messages.length;
     const socket = rawSocket(writer.ws);
@@ -459,10 +457,10 @@ describe("D-208: among protected holders the slowest is evicted first", () => {
     for (const c of attackers) trickle(c);
     await new Promise((r) => setTimeout(r, 1_000));
 
-    // The honest update (~2 MiB of JSON), written as one text frame at 100 KiB per 100 ms.
+    // The honest update (~2 MiB), written as one binary frame at 100 KiB per 100 ms.
     const before = Y.encodeStateVector(doc);
-    doc.getText("content").insert(0, "y".repeat(450_000));
-    const frame = rawFrame(0x81, Buffer.from(updateFrame(Y.encodeStateAsUpdate(doc, before), { seq: 1 })));
+    doc.getText("content").insert(0, "y".repeat(1_800_000));
+    const frame = rawFrame(0x82, updateFrame(Y.encodeStateAsUpdate(doc, before), { seq: 1 }));
     expect(frame.length).toBeGreaterThan(MIB);
     const after = reader.messages.length;
     const socket = rawSocket(writer.ws);
@@ -642,7 +640,7 @@ describe.skipIf(process.env.PARITY_FINAL_RUN !== "1")(
   "D-127 (final run, release): an idle writer socket does not keep its largest frame's buffer",
   () => {
     const N = 10;
-    const CHARS = 2_000_000;
+    const CHARS = 8_000_000;
     const PARTS = 128;
 
     afterAll(stopAll);

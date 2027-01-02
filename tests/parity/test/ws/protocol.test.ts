@@ -1,4 +1,4 @@
-// Protocol v2 of /ws/yjs over bare sockets (plan §1 rows C1-C9, S2, S4, L6): restores and
+// Protocol v3 of /ws/yjs over bare sockets (plan §1 rows C1-C9, S2, S4, L6): restores and
 // their history, limits on full syncs, malformed and incomplete updates, the awareness relay,
 // what is broadcast, the restore budget, and the flush before a GitHub push.
 // The timers and buffer sizes are env at server start (D-055), so each test starts its own server.
@@ -320,10 +320,10 @@ describe("refused restores", () => {
   });
 
   it("a socket that does not read its syncs is closed with 1013 instead of queuing more", async () => {
-    // The file is 2 MiB, so the first refused sync (about 8 MB of JSON) already fills the 64 KiB allowance and the
+    // The file is 7 MiB, so the first refused sync already fills the 64 KiB allowance and the
     // second restore is cut off by the buffer, well before the restore limit (5).
     const r = await start({ ...SLOW, YJS_SYNC_BUFFER_BYTES: String(64 * 1024) });
-    const projectId = project(r, { [FILE]: "x".repeat(2 * 1024 * 1024) });
+    const projectId = project(r, { [FILE]: "x".repeat(7 * 1024 * 1024) });
     const raw = openRaw(r, projectId);
     await nth(raw, "sync", 1, 15_000);
 
@@ -342,26 +342,6 @@ describe("refused restores", () => {
 // ── M3: malformed and incomplete updates ──────────────────────────────
 
 describe("updates the server cannot use", () => {
-  it("an update whose data or base is not an array is ignored, and the socket keeps working", async () => {
-    const r = await start(SLOW);
-    const projectId = project(r);
-    const raw = openRaw(r, projectId, { session: "tab-bad-0123456" });
-    const sync = await nth(raw, "sync");
-
-    raw.send({ type: "update", data: 2, seq: 1 });
-    raw.send({ type: "update", data: "ab", seq: 2 });
-    raw.send({ type: "update", data: { length: 2 }, seq: 3 });
-    raw.send({ type: "update", base: 1, data: [0, 0], seq: 4 });
-    raw.send({ type: "update", base: "ab", data: [0, 0], seq: 5 });
-    raw.send({ type: "update", base: null, data: [0, 0], seq: 6 });
-    await sleep(300);
-    expect(raw.messages.map((m) => m.type).filter((t) => t !== "presence")).toEqual(["sync"]);
-
-    raw.send(noop(7));
-    expect(await nth(raw, "saved")).toEqual({ type: "saved", lineage: sync.lineage, diskHash: hash(INITIAL), seq: 7 });
-    expect(raw.ws.readyState).toBe(OPEN);
-  });
-
   it("an update with missing dependencies closes the socket with 1008 and is never acknowledged", async () => {
     const r = await start(FAST_SAVE);
     const projectId = project(r);
@@ -402,15 +382,6 @@ describe("frames the server ignores", () => {
 
     raw.send(noop(3));
     expect(await nth(raw, "saved")).toEqual({ type: "saved", lineage: sync.lineage, diskHash: hash(INITIAL), seq: 3 });
-  });
-
-  it("a binary frame is read as JSON like a text frame", async () => {
-    const r = await start(SLOW);
-    const projectId = project(r);
-    const raw = openRaw(r, projectId, { session: "tab-bin-0123456" });
-    const sync = await nth(raw, "sync");
-    raw.sendRaw(Buffer.from(JSON.stringify(noop(5)), "utf8"));
-    expect(await nth(raw, "saved")).toEqual({ type: "saved", lineage: sync.lineage, diskHash: hash(INITIAL), seq: 5 });
   });
 
   it("a read-only socket's text frames are ignored: a malformed or long one causes no close", async () => {
@@ -481,19 +452,6 @@ describe("restore base", () => {
     w.send({ ...u, base });
     expect((await nth(w, "restored")).replaced).toBe(true); // no ref
     expect(ofType(w, "sync")).toHaveLength(1);
-  });
-
-  it("an undecodable base is ignored, but still counts as a restore", async () => {
-    // Plan §1 C3, C4: the restore is counted before its base is read.
-    const { w, sync, doc } = await restoreSetup();
-    const u = edit(doc, (t) => t.insert(11, "!"), 1);
-    for (let i = 0; i < 5; i++) w.send({ ...u, base: [5] });
-    await sleep(300);
-    expect(w.messages.map((m) => m.type).filter((t) => t !== "presence")).toEqual(["sync"]);
-    expect(w.ws.readyState).toBe(OPEN);
-    w.send(restore(sync, "Hello world?", { seq: 2 })); // a sixth restore, valid this time
-    expect(await w.closed).toEqual({ code: 1013, reason: TOO_MANY_RESTORES_REASON });
-    expect(ofType(w, "restored")).toHaveLength(0);
   });
 });
 
@@ -758,9 +716,9 @@ describe("broadcasts", () => {
     const aDoc = docOf(aSync);
 
     b.pause();
-    // Each broadcast is about 160 KB of JSON; the kernel's buffers fill, then the server's.
+    // Each broadcast is about 160 KB; the kernel's buffers fill, then the server's.
     for (let i = 0; i < 60; i++) {
-      const text = String.fromCharCode(97 + (i % 26)).repeat(40 * 1024);
+      const text = String.fromCharCode(97 + (i % 26)).repeat(160 * 1024);
       a.send(edit(aDoc, (t) => t.insert(0, text), i + 1));
     }
     await sleep(500);

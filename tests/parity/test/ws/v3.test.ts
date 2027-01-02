@@ -1,7 +1,7 @@
-// Protocol v3 of /ws/yjs (binary frames) against the server, which speaks v2 and v3 (D-211).
+// Protocol v3 of /ws/yjs (binary frames) against the server, which speaks no other (D-211, D-553).
 // Written from "Wire format v3" in docs/reconnect-duplication-2026-12-04.md (PR #14) and the
 // Stage C plan §1 (Q2, Q5-Q10, Q12, Q14), with an in-file codec: it uses no server code.
-import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import * as Y from "yjs";
 import { authCookie } from "../../src/auth.js";
 import {
@@ -24,7 +24,7 @@ import {
   type V3Options,
 } from "../../src/ws3.js";
 import { startServer, stopAll, type TestServer } from "../../src/server.js";
-import { connect, serverText, settle, textHash, type WsConn } from "../../src/ws.js";
+import { serverText, settle, textHash } from "../../src/ws.js";
 
 const FILE = "main.typ";
 const INITIAL = "Hello world";
@@ -106,22 +106,6 @@ function v3(projectId: string, name: string, o: V3Options = {}): V3Conn {
   return c;
 }
 
-interface V2Conn {
-  conn: WsConn;
-  /** How many binary messages arrived. */
-  binaryCount(): number;
-}
-
-function v2(projectId: string, name: string): V2Conn {
-  const conn = connect(server, projectId, FILE, { cookie: ownerCookie, session: session(name) });
-  sockets.push(conn);
-  let binary = 0;
-  conn.ws.on("message", (_d, isBinary) => {
-    if (isBinary) binary++;
-  });
-  return { conn, binaryCount: () => binary };
-}
-
 const project = (files: Record<string, string> = { [FILE]: INITIAL }) =>
   createProject(server, db, ownerId, files);
 
@@ -180,22 +164,13 @@ describe("protocol v3", () => {
   // ── 2: the version gate ─────────────────────────────────────────────
 
   describe("the version gate", () => {
-    it.each(["4", "3.0", "03"])("?v=%s is closed 1008 out of date, with no message", async (v) => {
+    it.each(["2", "4", "3.0", "03"])("?v=%s is closed 1008 out of date, with no message", async (v) => {
       const p = project();
       const c = v3(p, "gate", { v });
       expect(await c.closed).toEqual({ code: 1008, reason: OUT_OF_DATE });
       expect(c.messages).toHaveLength(0);
     });
 
-    it("?v=2 still gets a JSON sync and no binary message", async () => {
-      const p = project();
-      const o = v2(p, "v2");
-      const sync = await o.conn.next("sync");
-      expect(sync.lineage).toBeTypeOf("string");
-      await sleep(300);
-      expect(o.binaryCount()).toBe(0);
-      expect(o.conn.messages.some((m) => m.type === "<unparsed>")).toBe(false);
-    });
   });
 
   // ── 3: resuming with a state vector ─────────────────────────────────
@@ -280,54 +255,34 @@ describe("protocol v3", () => {
   // ── 4: typing and relays ────────────────────────────────────────────
 
   describe("typing", () => {
-    it("a v3 writer's update is relayed to v3 and v2 observers, then applied and saved", async () => {
+    it("a writer's update is relayed, then applied and saved", async () => {
       const p = project();
       const o3 = v3(p, "obs3");
-      const o2 = v2(p, "obs2");
       const w = v3(p, "writer");
       await o3.next("sync");
-      await o2.conn.next("sync");
       const doc = docOf(asBinary(await w.next("sync")));
       const u = edit(doc, (t) => t.insert(t.length, "!"));
       w.sendBinary(updateV3(u, { seq: 1 }));
       const relay = asBinary(await o3.next("update"));
       expect(relay.headerText).toBe("{}");
       expect(equalBytes(relay.update, u)).toBe(true);
-      const json = await o2.conn.next("update");
-      expect(json).toEqual({ type: "update", data: Array.from(u) });
       const applied = (await w.next("applied")) as Extract<V3Msg, { kind: "text" }>;
       expect(applied.msg.seq).toBe(1);
       const saved = (await w.next("saved")) as Extract<V3Msg, { kind: "text" }>;
       expect(saved.msg.seq).toBe(1);
       expect(w.messages.filter((m) => m.kind === "update")).toHaveLength(0);
-      expect(o2.binaryCount()).toBe(0);
     });
 
-    it("a v2 writer's update reaches a v3 observer as tag 2 with an empty header", async () => {
-      const p = project();
-      const o3 = v3(p, "obs3");
-      const w = v2(p, "writer2");
-      await o3.next("sync");
-      const doc = new Y.Doc();
-      Y.applyUpdate(doc, Uint8Array.from((await w.conn.next("sync")).data ?? []));
-      const u = edit(doc, (t) => t.insert(0, ">"));
-      w.conn.send({ type: "update", data: Array.from(u), seq: 1 });
-      const relay = asBinary(await o3.next("update"));
-      expect(relay.headerText).toBe("{}");
-      expect(equalBytes(relay.update, u)).toBe(true);
-    });
   });
 
   // ── 5: restores ─────────────────────────────────────────────────────
 
   describe("restore", () => {
-    it("is answered with restored and relayed with the restore header in both protocols", async () => {
+    it("is answered with restored and relayed with the restore header", async () => {
       const p = project();
       const o3 = v3(p, "obs3");
-      const o2 = v2(p, "obs2");
       const w = v3(p, "writer");
       await o3.next("sync");
-      await o2.conn.next("sync");
       const sync = asBinary(await w.next("sync"));
       const doc = docOf(sync);
       const u = edit(doc, (t) => t.insert(t.length, "?"));
@@ -337,8 +292,6 @@ describe("protocol v3", () => {
       const relay = asBinary(await o3.next("update"));
       expect(relay.headerText).toBe('{"restore":true,"replaced":false}');
       expect(equalBytes(relay.update, u)).toBe(true);
-      const json = await o2.conn.next("update");
-      expect(JSON.stringify(json)).toContain('"restore":true,"replaced":false');
     });
 
     it("a stale base gets a full binary sync, with no close and no restored", async () => {
@@ -463,37 +416,19 @@ describe("protocol v3", () => {
     });
   });
 
-  it("the log has one line for each v2 socket, without ids, and none for a v3 one", async () => {
-    const lines = () => server.output().split("\n").filter((l) => l.includes("protocol v2 socket"));
-    const before = lines().length;
-    const p = project();
-    await v2(p, "count-a").conn.next("sync");
-    await v3(p, "count-b").next("sync");
-    await v2(p, "count-c").conn.next("sync");
-    await vi.waitFor(() => expect(lines().length).toBeGreaterThanOrEqual(before + 2));
-    await sleep(200);
-    const added = lines().slice(before);
-    expect(added).toHaveLength(2);
-    for (const l of added) expect(l.trim()).toMatch(/^INFO typst_editor_server::ws::route: Yjs: a protocol v2 socket connected$/);
-  });
-
   // ── 8: awareness stays text ─────────────────────────────────────────
 
   describe("awareness", () => {
-    it("a v3 writer's awareness frame reaches a v2 and a v3 observer as the same text", async () => {
+    it("a writer's awareness frame reaches an observer as text", async () => {
       const p = project();
       const o3 = v3(p, "obs3");
-      const o2 = v2(p, "obs2");
       const w = v3(p, "writer");
       await o3.next("sync");
-      await o2.conn.next("sync");
       await w.next("sync");
       const aware = { type: "awareness", data: [1, 2, 3] };
       w.sendText(JSON.stringify(aware));
       const a3 = (await o3.next("awareness")) as Extract<V3Msg, { kind: "text" }>;
-      const a2 = await o2.conn.next("awareness");
       expect(a3.msg).toMatchObject(aware);
-      expect(a2).toEqual(a3.msg);
     });
 
     it("the cursor of a connection that answers no ping goes, and it is closed; one that answers stays (D-551)", async () => {

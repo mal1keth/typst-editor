@@ -16,7 +16,7 @@ const IDENTITY_REASON = "Too many connections for this account; close some tabs"
 
 interface Conn {
   ws: WebSocket;
-  /** Resolves with the first `sync` message, or null if the socket closed first. */
+  /** Whether the sync came before the socket closed. */
   opened: Promise<boolean>;
   closed: Promise<{ code: number; reason: string }>;
 }
@@ -24,7 +24,7 @@ interface Conn {
 /** A /ws/yjs socket from `ip` (X-Real-IP, D-022), by cookie or share link token. */
 function open(server: TestServer, projectId: string, ip: string, auth: { cookie?: string; token?: string }): Conn {
   const share = auth.token ? `&shareToken=${encodeURIComponent(auth.token)}` : "";
-  const ws = new WebSocket(`${server.wsBase}/ws/yjs/${projectId}/${FILE}?v=2${share}`, {
+  const ws = new WebSocket(`${server.wsBase}/ws/yjs/${projectId}/${FILE}?v=3${share}`, {
     headers: { "X-Real-IP": ip, ...(auth.cookie ? { Cookie: auth.cookie } : {}) },
   });
   ws.on("error", () => {});
@@ -32,9 +32,8 @@ function open(server: TestServer, projectId: string, ip: string, auth: { cookie?
     ws.on("close", (code, reason) => resolve({ code, reason: reason.toString() }));
   });
   const opened = new Promise<boolean>((resolve) => {
-    ws.on("message", (data) => {
-      if ((JSON.parse(String(data)) as { type?: string }).type === "sync") resolve(true);
-    });
+    // The sync is the first binary message.
+    ws.on("message", (_data, isBinary) => isBinary && resolve(true));
     ws.on("close", () => resolve(false));
   });
   return { ws, opened, closed };

@@ -74,10 +74,10 @@ describe("D-101/D-102: per-permission transport limits", () => {
   });
 
   it("a plain GET to /ws/yjs/* answers axum's 400 for a missing upgrade", async () => {
-    const res = await request(server, "GET", "/ws/yjs/abc/main.typ?v=2");
+    const res = await request(server, "GET", "/ws/yjs/abc/main.typ?v=3");
     expect(res.status).toBe(400);
     expect(res.text).toBe("Connection header did not include 'upgrade'");
-    const noKey = await request(server, "GET", "/ws/yjs/abc/main.typ?v=2", {
+    const noKey = await request(server, "GET", "/ws/yjs/abc/main.typ?v=3", {
       headers: { connection: "Upgrade", upgrade: "websocket", "sec-websocket-version": "13" },
     });
     expect(noKey.status).toBe(400);

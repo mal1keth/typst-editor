@@ -25,7 +25,6 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
 use super::limits::Limits;
-use crate::config::V2Charge;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BudgetRefusal {
@@ -35,10 +34,10 @@ pub enum BudgetRefusal {
     Stop,
 }
 
-/// The measured parts of one v2 update frame, in milliseconds (D-068.3).
+/// The measured parts of one update frame, in milliseconds.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct FrameParts {
-    /// The JSON parse of the frame.
+    /// The parse of the frame.
     pub parse_ms: f64,
     /// The whole-frame scan (`scan::scan_update_v1`).
     pub scan_ms: f64,
@@ -48,8 +47,6 @@ pub struct FrameParts {
     /// D-093.1: the time the frame waited for its apply slot (behind other jobs) and the pipe. Only
     /// the process bucket sees it; the session, the identity and the spend record never do.
     pub wait_ms: f64,
-    /// The frame carried no new content after reduction (a repeated state).
-    pub nothing_new: bool,
     /// D-119.2: the frame is expensive (its prediction was above `large_frame_ms`, D-093.2): while the
     /// process bucket is in debt, keys that sent an expensive frame in the spend window are shed first.
     pub expensive: bool,
@@ -62,19 +59,10 @@ impl FrameParts {
         self.own_ms() + self.wait_ms
     }
 
-    /// The frame's own time (D-093.1): everything but the wait.
+    /// The frame's own time: everything but the wait. What the session and identity budgets and the identity's
+    /// spend record are charged (D-093.1, D-093.3).
     pub fn own_ms(&self) -> f64 {
         self.parse_ms + self.scan_ms + self.rest_ms
-    }
-
-    /// What the session and identity budgets and the identity's spend record are charged (D-068.3,
-    /// D-093.3): under `Reduced`, the parse and scan every honest whole-state frame pays are left
-    /// out, unless the frame had nothing new; under `Full`, its own time. Never the wait (D-093.1).
-    pub fn session_ms(&self, mode: V2Charge) -> f64 {
-        match mode {
-            V2Charge::Reduced if !self.nothing_new => self.rest_ms,
-            _ => self.own_ms(),
-        }
     }
 }
 
@@ -667,10 +655,9 @@ impl Budgets {
         self.charge_writer(sid, identity, ms, ms, expensive)
     }
 
-    /// Charge one update frame (D-068.3): [FrameParts::session_ms] under `mode` to the session and
-    /// the identity, [FrameParts::full_ms] to the process.
-    pub fn charge_frame(&self, sid: &str, identity: &str, parts: &FrameParts, mode: V2Charge) -> Result<(), BudgetRefusal> {
-        self.charge_writer(sid, identity, parts.session_ms(mode), parts.full_ms(), parts.expensive)
+    /// Charge one update frame: [FrameParts::own_ms] to the session and the identity, [FrameParts::full_ms] to the process.
+    pub fn charge_frame(&self, sid: &str, identity: &str, parts: &FrameParts) -> Result<(), BudgetRefusal> {
+        self.charge_writer(sid, identity, parts.own_ms(), parts.full_ms(), parts.expensive)
     }
 
     /// `ms` to the session, the identity and its spend record; `process_ms` to the process.
@@ -1086,97 +1073,17 @@ mod tests {
         assert_eq!(b.charge("s", "u", 20.0), Err(BudgetRefusal::SlowDown));
     }
 
-    /// WS-13's C6 keystroke on a V2_MAX document at its p99 (ms): parse 30.3, admit 24.5 (most of it the scan).
-    fn keystroke(nothing_new: bool) -> FrameParts {
-        FrameParts { parse_ms: 30.3, scan_ms: 20.0, rest_ms: 4.5, nothing_new, ..Default::default() }
-    }
-
+    // An update frame is charged its own time: 2,000 / 54.8 = 36.5, so the 37th back-to-back one is refused, then 1008 by strikes.
     #[test]
-    fn frame_parts_split() {
-        let k = keystroke(false);
-        assert!((k.full_ms() - 54.8).abs() < 1e-9);
-        assert_eq!(k.session_ms(V2Charge::Reduced), 4.5);
-        assert!((k.session_ms(V2Charge::Full) - 54.8).abs() < 1e-9);
-        let r = keystroke(true);
-        assert!((r.session_ms(V2Charge::Reduced) - 54.8).abs() < 1e-9);
-    }
-
-    // D-068.3 (1): an honest typist's whole-state frames never drain the session or identity budget
-    // through their parse and scan, even at 4× (a frame every 200 ms for 10 minutes).
-    #[test]
-    fn d068_honest_keystrokes_never_drain_the_session() {
-        // The process bucket is out of the way here: one 4× typist's whole frames (1,096 ms/s) are more
-        // than its 700 ms/s refill, so on its own it would shed this (only) identity after about 25 s.
-        let (t, b) = make(|l| l.process_refill_ms = 1_000_000.0);
-        let slow = FrameParts { parse_ms: 4.0 * 30.3, scan_ms: 4.0 * 20.0, rest_ms: 4.0 * 4.5, ..Default::default() };
-        for n in 0..3_000 {
-            assert_eq!(b.admit_frame("s", "u"), Ok(()), "frame {n}");
-            assert_eq!(b.charge_frame("s", "u", &slow, V2Charge::Reduced), Ok(()), "frame {n}");
-            advance(&t, 200);
-        }
-        // The same frames charged in full (Phase C's posture) throttle the typist within seconds.
-        let (t, b) = make(|l| l.process_refill_ms = 1_000_000.0);
-        let refused = (0..3_000).position(|_| {
-            let r = b.charge_frame("s", "u", &slow, V2Charge::Full);
-            advance(&t, 200);
-            r.is_err()
-        });
-        assert!(refused.is_some_and(|n| n < 100), "{refused:?}");
-    }
-
-    // D-068.3 (2): a frame that re-sends a state with nothing new is charged in full, parse and scan
-    // included: 2,000 / 54.8 = 36.5, so the 37th back-to-back frame is refused, then 1008 by strikes.
-    #[test]
-    fn d068_repeated_state_is_charged_in_full() {
+    fn frames_are_charged_their_own_time() {
         let (_t, b) = make(|_| {});
-        let repeat = keystroke(true);
+        let k = FrameParts { parse_ms: 30.3, scan_ms: 20.0, rest_ms: 4.5, ..Default::default() };
         for n in 0..36 {
-            assert_eq!(b.charge_frame("s", "u", &repeat, V2Charge::Reduced), Ok(()), "frame {n}");
+            assert_eq!(b.charge_frame("s", "u", &k), Ok(()), "frame {n}");
         }
-        assert_eq!(b.charge_frame("s", "u", &repeat, V2Charge::Reduced), Err(BudgetRefusal::SlowDown));
+        assert_eq!(b.charge_frame("s", "u", &k), Err(BudgetRefusal::SlowDown));
         assert_eq!(b.admit_frame("s", "u"), Err(BudgetRefusal::SlowDown));
         assert_eq!(b.admit_frame("s", "u"), Err(BudgetRefusal::Stop));
-        // The same count of frames with new content leaves the session far from empty.
-        let (_t, b) = make(|_| {});
-        for _ in 0..37 {
-            assert_eq!(b.charge_frame("s", "u", &keystroke(false), V2Charge::Reduced), Ok(()));
-        }
-    }
-
-    // D-068.3 (3): the process-wide budget charges every frame's whole time, while the session, the
-    // identity and the spend that picks whom it sheds (D-093.3) count only the reduced part.
-    #[test]
-    fn d068_process_budget_charges_the_whole_frame() {
-        let (_t, b) = make(|l| {
-            l.process_capacity_ms = 100.0;
-            l.process_refill_ms = 0.0;
-        });
-        // Two honest frames: 9 ms to the session, 109.6 ms to the process, which is now below zero.
-        assert_eq!(b.charge_frame("s", "u", &keystroke(false), V2Charge::Reduced), Ok(()));
-        assert!(!b.overloaded_for("u"));
-        assert_eq!(b.charge_frame("s", "u", &keystroke(false), V2Charge::Reduced), Ok(()));
-        assert!(b.overloaded_for("u"));
-        assert_eq!(b.admit_connect("u"), Err(BudgetRefusal::SlowDown));
-        // A light identity is not the biggest spender: not shed.
-        assert_eq!(b.charge_frame("l", "light", &FrameParts { rest_ms: 1.0, ..Default::default() }, V2Charge::Reduced), Ok(()));
-        assert!(!b.overloaded_for("light"));
-    }
-
-    // YJS_V2_CHARGE=full: the session and identity budgets are charged the parse and scan too.
-    #[test]
-    fn d068_full_mode_charges_parse_and_scan() {
-        let (_t, b) = make(|l| {
-            l.session_capacity_ms = 100.0;
-            l.session_refill_ms = 0.0;
-        });
-        let parse_scan_only = FrameParts { parse_ms: 30.0, scan_ms: 30.0, ..Default::default() };
-        // Reduced: parse and scan are free for the session.
-        for _ in 0..10 {
-            assert_eq!(b.charge_frame("r", "ur", &parse_scan_only, V2Charge::Reduced), Ok(()));
-        }
-        // Full: 60 ms each, so the second frame overdraws the 100 ms session.
-        assert_eq!(b.charge_frame("f", "uf", &parse_scan_only, V2Charge::Full), Ok(()));
-        assert_eq!(b.charge_frame("f", "uf", &parse_scan_only, V2Charge::Full), Err(BudgetRefusal::SlowDown));
     }
 
     // D-093.1: the time a frame waited for its apply slot is charged to the process bucket only: never to
@@ -1191,18 +1098,17 @@ mod tests {
             l.process_capacity_ms = 1_000.0;
             l.process_refill_ms = 0.0;
         });
-        // A cheap frame (2 ms of its own) that waited 900 ms behind an attacker's job, in either mode.
-        let waited = FrameParts { parse_ms: 0.5, scan_ms: 0.5, rest_ms: 1.0, wait_ms: 900.0, nothing_new: false, expensive: false };
+        // A cheap frame (2 ms of its own) that waited 900 ms behind an attacker's job.
+        let waited = FrameParts { parse_ms: 0.5, scan_ms: 0.5, rest_ms: 1.0, wait_ms: 900.0, expensive: false };
         assert_eq!((waited.own_ms(), waited.full_ms()), (2.0, 902.0));
-        assert_eq!((waited.session_ms(V2Charge::Reduced), waited.session_ms(V2Charge::Full)), (1.0, 2.0));
-        for mode in [V2Charge::Reduced, V2Charge::Full] {
-            assert_eq!(b.charge_frame("s", "honest", &waited, mode), Ok(()));
+        for _ in 0..2 {
+            assert_eq!(b.charge_frame("s", "honest", &waited), Ok(()));
         }
-        // 2 × 902 ms took the process bucket below zero, but the session and identity paid 3 ms.
+        // 2 × 902 ms took the process bucket below zero, but the session and identity paid 4 ms.
         assert_eq!(b.admit_frame("s", "honest"), Err(BudgetRefusal::SlowDown), "the only spender is shed");
         // An attacker whose own frames are heavier is the one shed, however long the honest frames waited
-        // (the honest spend record holds 1 + 2 ms, the session charges).
-        assert_eq!(b.charge_frame("a", "attacker", &FrameParts { rest_ms: 50.0, ..Default::default() }, V2Charge::Reduced), Ok(()));
+        // (the honest spend record holds 2 + 2 ms, the session charges).
+        assert_eq!(b.charge_frame("a", "attacker", &FrameParts { rest_ms: 50.0, ..Default::default() }), Ok(()));
         assert!(b.overloaded_for("attacker"));
         assert!(!b.overloaded_for("honest"));
         assert_eq!(b.admit_frame("s", "honest"), Ok(()));
@@ -1224,7 +1130,7 @@ mod tests {
                 (1..=20_000u64)
                     .find(|_| {
                         advance(&t, 10);
-                        let _ = b.charge_frame("s", "attacker", &FrameParts { rest_ms: per_step, ..Default::default() }, V2Charge::Reduced);
+                        let _ = b.charge_frame("s", "attacker", &FrameParts { rest_ms: per_step, ..Default::default() });
                         b.overloaded_for("attacker")
                     })
                     .map(|steps| steps as f64 * 10.0)
@@ -1237,27 +1143,6 @@ mod tests {
             let before = detect(10_000.0).expect("detected");
             assert!(before >= 9_900.0, "cores {cores}: {before} ms");
         }
-    }
-
-    // D-093.3, D-093.4: shedding is by own apply time. An honest account typing in 4 tabs sends whole-state
-    // frames whose parse and scan (left out of its charge under `Reduced`, D-068.3) are far more than an
-    // attacker's own; the attacker's apply time is what makes it the heaviest.
-    #[test]
-    fn d093_whole_state_parse_does_not_make_an_honest_typist_the_heaviest() {
-        let (t, b) = make(|l| {
-            l.process_capacity_ms = 1_000.0;
-            l.process_refill_ms = 0.0;
-        });
-        for _ in 0..40 {
-            for tab in ["t1", "t2", "t3", "t4"] {
-                let k = FrameParts { parse_ms: 4.0 * 30.3, scan_ms: 4.0 * 20.0, rest_ms: 4.0 * 0.5, ..Default::default() };
-                assert_eq!(b.charge_frame(tab, "honest", &k, V2Charge::Reduced), Ok(()));
-            }
-            advance(&t, 100);
-        }
-        let _ = b.charge_frame("a", "attacker", &FrameParts { parse_ms: 40.0, rest_ms: 330.0, ..Default::default() }, V2Charge::Reduced);
-        assert!(b.overloaded_for("attacker"));
-        assert!(!b.overloaded_for("honest"), "160 frames × 2 ms of own apply < 330 ms");
     }
 
     // D-119.2 (a): with the process bucket in debt, the heaviest key that sent only cheap frames is not
@@ -1274,7 +1159,7 @@ mod tests {
             for _ in 0..100 {
                 for tab in ["t1", "t2", "t3", "t4"] {
                     let k = FrameParts { rest_ms: 3.0, ..Default::default() };
-                    let _ = b.charge_frame(tab, "user:honest", &k, V2Charge::Reduced);
+                    let _ = b.charge_frame(tab, "user:honest", &k);
                 }
                 advance(&t, 20);
             }
@@ -1283,7 +1168,7 @@ mod tests {
                 let _ = b.charge_marked("a", "user:attacker", 300.0, gate_is_expensive(300.0));
             } else {
                 let big = FrameParts { rest_ms: 300.0, expensive: true, ..Default::default() };
-                let _ = b.charge_frame("a", "user:attacker", &big, V2Charge::Reduced);
+                let _ = b.charge_frame("a", "user:attacker", &big);
             }
             assert!(b.overloaded_for("user:attacker"), "gate {gate}: the expensive sender is shed");
             assert!(!b.overloaded_for("user:honest"), "gate {gate}: the heaviest cheap sender is not");
@@ -1291,8 +1176,8 @@ mod tests {
             assert_eq!(b.admit_frame("a", "user:attacker"), Err(BudgetRefusal::SlowDown));
             // Once the expensive frame leaves the spend window, the heaviest overall is shed again.
             advance(&t, 10_000);
-            let _ = b.charge_frame("t1", "user:honest", &FrameParts { rest_ms: 3.0, ..Default::default() }, V2Charge::Reduced);
-            let _ = b.charge_frame("a", "user:attacker", &FrameParts { rest_ms: 1.0, ..Default::default() }, V2Charge::Reduced);
+            let _ = b.charge_frame("t1", "user:honest", &FrameParts { rest_ms: 3.0, ..Default::default() });
+            let _ = b.charge_frame("a", "user:attacker", &FrameParts { rest_ms: 1.0, ..Default::default() });
             b.charge_rebuild(None, 5_000.0);
             assert!(b.overloaded_for("user:honest"), "gate {gate}: no expensive sender left");
             assert!(!b.overloaded_for("user:attacker"));
@@ -1308,17 +1193,17 @@ mod tests {
             l.process_capacity_ms = 100.0;
             l.process_refill_ms = 0.0;
         });
-        let _ = b.charge_frame("h", "user:heavy", &FrameParts { rest_ms: 80.0, ..Default::default() }, V2Charge::Reduced);
+        let _ = b.charge_frame("h", "user:heavy", &FrameParts { rest_ms: 80.0, ..Default::default() });
         let _ = b.charge_marked("l", "user:light", 25.0, gate_is_expensive(25.0));
         assert!(b.overloaded_for("user:heavy"));
         assert!(!b.overloaded_for("user:light"));
         // Of several expensive senders the heaviest (by total spend) is shed; ties shed every tied key.
-        let _ = b.charge_frame("x", "user:x", &FrameParts { rest_ms: 30.0, expensive: true, ..Default::default() }, V2Charge::Reduced);
-        let _ = b.charge_frame("y", "user:y", &FrameParts { rest_ms: 40.0, expensive: true, ..Default::default() }, V2Charge::Reduced);
+        let _ = b.charge_frame("x", "user:x", &FrameParts { rest_ms: 30.0, expensive: true, ..Default::default() });
+        let _ = b.charge_frame("y", "user:y", &FrameParts { rest_ms: 40.0, expensive: true, ..Default::default() });
         assert!(b.overloaded_for("user:y"));
         assert!(!b.overloaded_for("user:x"));
         assert!(!b.overloaded_for("user:heavy"));
-        let _ = b.charge_frame("x", "user:x", &FrameParts { rest_ms: 10.0, ..Default::default() }, V2Charge::Reduced);
+        let _ = b.charge_frame("x", "user:x", &FrameParts { rest_ms: 10.0, ..Default::default() });
         assert!(b.overloaded_for("user:y") && b.overloaded_for("user:x"));
     }
 
@@ -1331,7 +1216,7 @@ mod tests {
             l.process_refill_ms = 1_400.0;
         });
         for _ in 0..50 {
-            let _ = b.charge_frame("a", "user:attacker", &FrameParts { rest_ms: 2_000.0, ..Default::default() }, V2Charge::Reduced);
+            let _ = b.charge_frame("a", "user:attacker", &FrameParts { rest_ms: 2_000.0, ..Default::default() });
             let now = t.load(Ordering::SeqCst) as f64;
             let level = b.lock().process_level(now);
             assert!(level >= -4_000.0, "{level}");
@@ -1735,7 +1620,7 @@ mod tests {
                     3 if !is_reader(id) => {
                         let expensive = rng.random_range(0..4u32) == 0;
                         let parts = FrameParts { rest_ms: ms, expensive, ..Default::default() };
-                        let _ = b.charge_frame(&format!("s{step}"), id, &parts, V2Charge::Reduced);
+                        let _ = b.charge_frame(&format!("s{step}"), id, &parts);
                         old.note_spend(id, ms, expensive, now);
                     }
                     3 => {}

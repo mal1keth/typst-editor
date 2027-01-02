@@ -9,7 +9,7 @@ use super::*;
 const COSTLY: &str = "max_new_structs=1,session_refill_ms=1000000,identity_refill_ms=1000000";
 
 /// A whole-state frame of two new inserts from a client synced to `sync`: too costly under COSTLY.
-fn costly_frame(sync: &Value, id: u64, seq: u32) -> String {
+fn costly_frame(sync: &Value, id: u64, seq: u32) -> Vec<u8> {
     let (d, t) = client(sync, id);
     {
         let mut txn = d.transact_mut();

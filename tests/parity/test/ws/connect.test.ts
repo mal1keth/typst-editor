@@ -414,6 +414,7 @@ describe("H2: protocol version", () => {
   for (const [label, v] of [
     ["missing", null],
     ["1", "1"],
+    ["2", "2"],
     ["4", "4"],
     ["empty", ""],
     ["2.0", "2.0"],

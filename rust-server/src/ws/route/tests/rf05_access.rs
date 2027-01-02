@@ -33,17 +33,17 @@ async fn rf05_link_spend_never_slows_the_minter() {
     assert!(w.collab.budgets().in_cooldown("links:writer:l2"));
     assert!(!w.collab.budgets().in_cooldown("user:writer"));
     // The link holder is cut off ...
-    let mut holder = w.open_as("main.typ", "v=2&session=holderAAAA1&shareToken=wl", None).await;
+    let mut holder = w.open_as("main.typ", "v=3&session=holderAAAA1&shareToken=wl", None).await;
     assert_eq!(next_json(&mut holder, "sync").await, Err((CLOSE_TRY_AGAIN, SLOW_DOWN.to_owned())));
     // ... a holder of the minter's other write link is not ...
-    let mut other = w.open_as("main.typ", "v=2&session=holderAAAA9&shareToken=wl10", None).await;
+    let mut other = w.open_as("main.typ", "v=3&session=holderAAAA9&shareToken=wl10", None).await;
     next_json(&mut other, "sync").await.expect("another link of the minter connects");
     // ... and the minter's own socket edits on.
-    let mut own = w.open_as("main.typ", "v=2&session=writerAAAA1", Some("writer")).await;
+    let mut own = w.open_as("main.typ", "v=3&session=writerAAAA1", Some("writer")).await;
     let sync = next_json(&mut own, "sync").await.expect("the minter connects");
     let (d, t) = ydoc(&sync, 31);
     t.insert(&mut d.transact_mut(), 5, "!");
-    own.send(&upd(&d, 1));
+    own.send_raw(Ok(upd(&d, 1)));
     next_json(&mut own, "saved").await.expect("the minter's edit is acknowledged");
 }
 
@@ -52,8 +52,8 @@ async fn rf05_link_spend_never_slows_the_minter() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rf05_revoking_a_link_closes_its_sockets() {
     let w = real(100).await;
-    let mut holder = w.open_as("main.typ", "v=2&session=holderAAAA2&shareToken=wl", None).await;
-    let mut owner = w.open_as("main.typ", "v=2&session=ownerAAAA2&shareToken=wl", Some("owner")).await;
+    let mut holder = w.open_as("main.typ", "v=3&session=holderAAAA2&shareToken=wl", None).await;
+    let mut owner = w.open_as("main.typ", "v=3&session=ownerAAAA2&shareToken=wl", Some("owner")).await;
     let sh = next_json(&mut holder, "sync").await.unwrap();
     let so = next_json(&mut owner, "sync").await.unwrap();
     // Presence follows the sync: the sockets have joined.
@@ -64,13 +64,13 @@ async fn rf05_revoking_a_link_closes_its_sockets() {
     // A frame sent after the close is not forwarded.
     let (dh, th) = ydoc(&sh, 41);
     th.insert(&mut dh.transact_mut(), 0, "X");
-    let _ = holder.tx.as_ref().unwrap().send(Ok(Message::Text(upd(&dh, 1).into())));
+    let _ = holder.tx.as_ref().unwrap().send(Ok(upd(&dh, 1)));
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(w.disk().as_deref(), Some("hello"), "the revoked socket's edit was applied");
     // The owner's socket still edits.
     let (d, t) = ydoc(&so, 42);
     t.insert(&mut d.transact_mut(), 5, "O");
-    owner.send(&upd(&d, 1));
+    owner.send_raw(Ok(upd(&d, 1)));
     next_json(&mut owner, "saved").await.expect("the owner keeps editing");
     for _ in 0..300 {
         if w.disk().as_deref() == Some("helloO") {
@@ -172,7 +172,7 @@ async fn rf05_flush_reports_unanswered_documents() {
 async fn rf05_panic_closes_every_socket() {
     let w = real(60_000).await;
     let mut a = w.open("main.typ", "sessionAAAA7").await;
-    let mut b = w.open_as("main.typ", "v=2&session=sessionBBBB7", Some("writer")).await;
+    let mut b = w.open_as("main.typ", "v=3&session=sessionBBBB7", Some("writer")).await;
     next_json(&mut a, "sync").await.unwrap();
     next_json(&mut b, "sync").await.unwrap();
     a.send(crate::ws::doc::PANIC_FRAME);
@@ -190,11 +190,11 @@ async fn rf05_shutdown_with_held_guard_leaves_a_recovery_file() {
     let w = real_with(60_000, "shutdown_guard_wait=200").await;
     let mut a = w.open("main.typ", "sessionAAAA8").await;
     let sync = next_json(&mut a, "sync").await.unwrap();
-    let mut b = w.open_as("main.typ", "v=2&session=sessionBBBB8", Some("writer")).await;
+    let mut b = w.open_as("main.typ", "v=3&session=sessionBBBB8", Some("writer")).await;
     next_json(&mut b, "sync").await.unwrap();
     let (d, t) = ydoc(&sync, 51);
     t.insert(&mut d.transact_mut(), 5, " world");
-    a.send(&upd(&d, 1));
+    a.send_raw(Ok(upd(&d, 1)));
     // The relay shows the actor applied it; the 60 s debounce leaves it dirty.
     next_json(&mut b, "update").await.unwrap();
     let live = w.state.storage.projects_dir().join(PROJECT).join("main.typ");

@@ -1,5 +1,5 @@
 //! R6-S (D-121.4, H4): the connect sync is a shared payload. Every socket attached to one state of
-//! the document gets the same `Arc<str>` for `data` (never a private copy); a change of the state
+//! the document gets the same bytes for the update (never a private copy); a change of the state
 //! builds the next one once; a socket's queued bytes count its head, tail and one fragment only.
 
 use std::sync::atomic::Ordering;
@@ -8,7 +8,7 @@ use super::*;
 use crate::ws::transport::sink::FRAGMENT_BYTES;
 
 /// The sync parts of `o`, or a panic.
-fn sync_parts(o: Out) -> (String, Arc<str>, &'static str) {
+fn sync_parts(o: Out) -> (bytes::Bytes, bytes::Bytes, bytes::Bytes) {
     match o {
         Out::Sync { head, shared, tail, .. } => (head, shared, tail),
         other => panic!("expected the sync, got {other:?}"),
@@ -16,26 +16,27 @@ fn sync_parts(o: Out) -> (String, Arc<str>, &'static str) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn fifty_attaches_to_one_state_share_one_arc_for_data() {
+async fn fifty_attaches_to_one_state_share_one_update() {
     let w = world();
     let tx = spawn_doc(&w, 96_001, 60_000, 60_000, "");
     let mut socks = Vec::new();
     let mut shared = Vec::new();
+    let mut first = Value::Null;
     for id in 1..=50 {
         let perm = if id % 2 == 0 { Permission::Read } else { Permission::Write };
         let mut s = attach(&tx, id, Some("u"), perm).await;
         let (head, data, tail) = sync_parts(s.next().await);
-        let v: Value = serde_json::from_str(&format!("{head}{data}{tail}")).unwrap();
+        let v = shown(&[head, data.clone(), tail].concat());
         assert_eq!(v["type"], "sync");
         assert_eq!(v["readOnly"].as_bool(), (perm == Permission::Read).then_some(true));
         shared.push(data);
+        first = v;
         socks.push(s);
     }
     for (i, d) in shared.iter().enumerate() {
-        assert!(Arc::ptr_eq(d, &shared[0]), "socket {} got its own copy of the sync data", i + 1);
+        assert!(std::ptr::eq(d.as_ptr(), shared[0].as_ptr()), "socket {} got its own copy of the sync data", i + 1);
     }
     // A change builds the next state's data once; later attaches share that one.
-    let first: Value = serde_json::from_str(&format!(r#"{{"data":{}}}"#, shared[0])).unwrap();
     let (dc, tc) = client(&first, 77);
     tc.insert(&mut dc.transact_mut(), 0, "A");
     send(&tx, &socks[0], frame(&whole(&dc), Some(1), None, None));
@@ -44,8 +45,8 @@ async fn fifty_attaches_to_one_state_share_one_arc_for_data() {
     let mut y = attach(&tx, 102, Some("v"), Permission::Read).await;
     let (_, dx, _) = sync_parts(x.next().await);
     let (_, dy, _) = sync_parts(y.next().await);
-    assert!(!Arc::ptr_eq(&dx, &shared[0]), "the data of a changed state is new");
-    assert!(Arc::ptr_eq(&dx, &dy), "two attaches to the new state share its data");
+    assert!(dx.as_ptr() != shared[0].as_ptr(), "the data of a changed state is new");
+    assert!(std::ptr::eq(dx.as_ptr(), dy.as_ptr()), "two attaches to the new state share its data");
     shutdown(&tx).await;
 }
 

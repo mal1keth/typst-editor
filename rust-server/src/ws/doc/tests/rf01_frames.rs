@@ -33,7 +33,7 @@ async fn rf01_charges_awareness_and_ignored_frames() {
         let mut b = attach(&tx, 2, Some("v"), Permission::Write).await;
         a.next_of("sync").await.unwrap();
         b.next_of("sync").await.unwrap();
-        send(&tx, &a, f);
+        send_text(&tx, &a, f);
         assert_eq!(a.next_of("sync").await, Err((1013, proto::SLOW_DOWN.to_owned())));
         assert!(b.quiet(100).await.is_none(), "the bystander gets nothing");
         shutdown(&tx).await;
@@ -49,7 +49,7 @@ async fn rf01_awareness_relay_is_limited() {
     a.next_of("sync").await.unwrap();
     b.next_of("sync").await.unwrap();
     for _ in 0..3 {
-        send(&tx, &a, awareness_frame(400));
+        send_text(&tx, &a, awareness_frame(400));
     }
     b.next_of("awareness").await.unwrap();
     b.next_of("awareness").await.unwrap();
@@ -63,7 +63,7 @@ async fn rf01_mismatched_base_sync_is_charged() {
     let tx = spawn_doc(&w, 1, 60_000, 60_000, "session_capacity_ms=0,session_refill_ms=0");
     let mut a = attach(&tx, 1, Some("u"), Permission::Write).await;
     a.next_of("sync").await.unwrap();
-    send(&tx, &a, r#"{"type":"update","data":[0,0],"base":[1,5,3],"seq":1}"#.into());
+    send(&tx, &a, frame(&[0, 0], Some(1), Some(&[1, 5, 3]), None));
     a.next_of("sync").await.unwrap();
     assert_eq!(a.next_of("sync").await, Err((1013, proto::SLOW_DOWN.to_owned())));
     shutdown(&tx).await;
@@ -98,14 +98,14 @@ fn rf01_frame_parts_excludes_rebuild() {
 #[test]
 fn frames_of_8mib_are_read_as_their_kind() {
     assert!(matches!(parse(&awareness_frame(MIB8)), ClientFrame::AwarenessTooBig { .. }));
-    assert!(matches!(parse(&big_numbers(r#"{"type":"update","data":["#, MIB8)), ClientFrame::Update { .. }));
+    assert!(matches!(parse(&big_numbers(r#"{"type":"update","data":["#, MIB8)), ClientFrame::Update));
     assert!(matches!(parse(&big_numbers(r#"{"type":"x","data":["#, MIB8)), ClientFrame::Ignore));
 }
 
 #[test]
 fn review_mem_surrogate_update_8mib() {
     let f = big_numbers(r#"{"type":"update","ref":"\ud800","data":["#, MIB8);
-    assert!(matches!(parse(&f), ClientFrame::Update { .. }));
+    assert!(matches!(parse(&f), ClientFrame::Update));
     let plain = big_numbers(r#"{"type":"update","ref":"a","data":["#, MIB8);
     let (s, p) = (parse_min(&f), parse_min(&plain));
     eprintln!("surrogate {s:?} plain {p:?}");

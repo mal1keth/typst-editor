@@ -1,4 +1,4 @@
-// A recorded WebSocket: what the server sent, in order, and waits on it. ws.ts reads it as protocol v2, ws3.ts as v3.
+// A recorded WebSocket: what the server sent, in order, and waits on it. ws.ts reads it as flat messages, ws3.ts as frames.
 import WebSocket from "ws";
 import { beforeStop, type TestServer } from "./server.js";
 

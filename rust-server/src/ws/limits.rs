@@ -4,7 +4,7 @@
 
 use std::time::Duration;
 
-use crate::config::{Config, V2Charge};
+use crate::config::Config;
 use crate::http::json::js_trim;
 
 /// The process bucket per core (D-070 multiplies it by the cores): D-093.3's capacity shows
@@ -73,11 +73,6 @@ impl Limit for Duration {
     fn set(&mut self, n: u64) {
         *self = Duration::from_millis(n);
     }
-}
-
-impl Limit for V2Charge {
-    /// Not a number: set by `YJS_V2_CHARGE` only.
-    fn set(&mut self, _: u64) {}
 }
 
 /// From one `field: type = default` line per limit: the struct, its defaults and the overrides by
@@ -161,8 +156,8 @@ limits! { config:
     // Ceilings (ws-limits.md, C3-C5).
     /// B_STRUCT: yrs heap per struct minus text, worst of 200k, 500k and 1M structs (190.5 B).
     bytes_per_struct: u64 = 191,
-    /// SOFT and HARD: 3 × and 5 × V2_MAX = 200,221 structs, the largest whole-state frame within
-    /// 8 MiB of JSON.
+    /// SOFT and HARD: 3 × and 5 × V2_MAX = 200,221 structs, the largest document that protocol v2
+    /// (gone, D-553) could send whole within 8 MiB of JSON.
     soft_structs: u64 = 600_663,
     hard_structs: u64 = 1_001_105,
     memory_budget_bytes: u64 = config.yjs_memory_budget_mb.saturating_mul(1024 * 1024),
@@ -269,9 +264,6 @@ limits! { config:
     shed_lag_hold: Duration = Duration::from_millis(2_000),
     /// How often the lag probe runs.
     lag_probe_every: Duration = Duration::from_millis(20),
-
-    /// What a v2 update frame charges the session and identity budgets (`YJS_V2_CHARGE`, D-068.3).
-    v2_charge: V2Charge = config.yjs_v2_charge,
 }
 
 impl Limits {
@@ -402,8 +394,6 @@ mod tests {
         assert_eq!((l.apply_deadline, l.saved_seq_docs), (Duration::from_millis(600), 10_000));
         // D-068.2: the memory budget default is 1536 MiB.
         assert_eq!(l.memory_budget_bytes, 1536 * 1024 * 1024);
-        // D-068.3: session and identity budgets charge the reduced part of a v2 frame.
-        assert_eq!(l.v2_charge, V2Charge::Reduced);
         // Review fixes RF-00: frame memory, awareness refill and the socket deadlines.
         // D-126 (amends D-117.2): the process cap is min(256 MiB, budget / (2 x weight 8)) = 96 MiB at the default budget.
         assert_eq!((l.socket_inflight_bytes, l.doc_inflight_bytes, l.process_inflight_bytes), (16 << 20, 32 << 20, 96 << 20));
@@ -412,15 +402,15 @@ mod tests {
         assert_eq!(limits("slow_update=5").slow_update, Duration::from_millis(5));
     }
 
-    // D-068: YJS_APPLY_DEADLINE_MS and YJS_V2_CHARGE feed Limits; YJS_TEST_LIMITS applies on top.
+    // D-068: YJS_APPLY_DEADLINE_MS feeds Limits; YJS_TEST_LIMITS applies on top.
     #[test]
     fn d068_env_feeds_limits_and_test_limits_win() {
         let env = |pairs: &'static [(&'static str, &'static str)]| {
             let map: HashMap<String, String> = pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
             Limits::from_config(&Config::from_lookup(move |k| map.get(k).cloned()).unwrap())
         };
-        let l = env(&[("YJS_APPLY_DEADLINE_MS", "900"), ("YJS_V2_CHARGE", "full")]);
-        assert_eq!((l.apply_deadline, l.v2_charge), (Duration::from_millis(900), V2Charge::Full));
+        let l = env(&[("YJS_APPLY_DEADLINE_MS", "900")]);
+        assert_eq!(l.apply_deadline, Duration::from_millis(900));
         let l = env(&[("YJS_APPLY_DEADLINE_MS", "900"), ("YJS_TEST_LIMITS", "apply_deadline=40")]);
         assert_eq!(l.apply_deadline, Duration::from_millis(40));
     }

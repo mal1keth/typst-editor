@@ -20,11 +20,11 @@ async fn rf02_dot_segment_alias_is_the_same_document() {
     let (da, ta) = ydoc(&sa, 21);
     let (db, tb) = ydoc(&sb, 22);
     ta.insert(&mut da.transact_mut(), 5, "Y");
-    a.send(&upd(&da, 1));
+    a.send_raw(Ok(upd(&da, 1)));
     next_json(&mut a, "saved").await.unwrap();
     next_json(&mut b, "update").await.expect("the alias gets A's edit");
     tb.insert(&mut db.transact_mut(), 0, "X");
-    b.send(&upd(&db, 1));
+    b.send_raw(Ok(upd(&db, 1)));
     next_json(&mut b, "saved").await.unwrap();
     next_json(&mut a, "update").await.expect("A gets the alias's edit");
     for _ in 0..300 {
@@ -40,17 +40,17 @@ async fn rf02_dot_segment_alias_is_the_same_document() {
     assert_eq!(next_json(&mut a, "never").await, Err((CLOSE_POLICY, FILE_DELETED.to_owned())));
     assert_eq!(next_json(&mut b, "never").await, Err((CLOSE_POLICY, FILE_DELETED.to_owned())));
     tb.insert(&mut db.transact_mut(), 0, "W");
-    let _ = b.tx.as_ref().unwrap().send(Ok(Message::Text(upd(&db, 2).into())));
+    let _ = b.tx.as_ref().unwrap().send(Ok(upd(&db, 2)));
     tokio::time::sleep(Duration::from_millis(600)).await;
     assert_eq!(w.disk(), None, "the file stays deleted");
 
     // prepare maps aliases to one canonical path; ".." is still refused.
     for (raw, want) in [("%2E/main.typ", "main.typ"), ("main.typ/", "main.typ"), ("a//b.typ", "a/b.typ"), ("./a/./b.typ", "a/b.typ")] {
-        let d = decide(&w.state, &format!("/ws/yjs/{PROJECT}/{raw}"), V2, Some("owner")).await.unwrap();
+        let d = decide(&w.state, &format!("/ws/yjs/{PROJECT}/{raw}"), V3, Some("owner")).await.unwrap();
         assert_eq!(d.file_path, want, "{raw}");
     }
     for raw in ["a/../b", "a/..%2Fb", "%2E%2E/main.typ"] {
-        let d = decide(&w.state, &format!("/ws/yjs/{PROJECT}/{raw}"), V2, Some("owner")).await;
+        let d = decide(&w.state, &format!("/ws/yjs/{PROJECT}/{raw}"), V3, Some("owner")).await;
         assert_eq!(d.map(|_| ()), Err((CLOSE_POLICY, UNAUTHORIZED)), "{raw}");
     }
 }
@@ -150,7 +150,7 @@ pub(super) async fn fake(test_limits: &str, mode: Mode) -> Fake {
 
 impl Fake {
     pub(super) async fn open(&self, file: &str, user: &str) -> Client {
-        self.open_with(V2, file, user).await
+        self.open_with(V3, file, user).await
     }
     /// Like `open`, with the raw `query`.
     pub(super) async fn open_with(&self, query: &str, file: &str, user: &str) -> Client {

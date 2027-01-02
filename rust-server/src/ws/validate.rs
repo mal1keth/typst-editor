@@ -117,8 +117,7 @@ pub fn admit(
     admit_metered(txn, frame, sv, known, owners, sid, l, &mut |_| {}).0
 }
 
-/// [admit], also returning how long the whole-frame scan took (D-068.3: `reduced` charging of v2
-/// frames leaves it out), and reporting the memory of the scan and the estimate (bytes) to `meter` (D-215).
+/// [admit], also returning how long the whole-frame scan took, and reporting the memory of the scan and the estimate (bytes) to `meter` (D-215).
 #[allow(clippy::too_many_arguments)]
 pub fn admit_metered(
     txn: &yrs::Transaction<'_>,

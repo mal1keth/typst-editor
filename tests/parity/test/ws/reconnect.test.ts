@@ -9,7 +9,7 @@
 // - "The server dropped the document" is waited for as the GC delay plus a
 //   margin, with no socket open; the next sync's lineage then shows it.
 // - The web client speaks protocol v3 (binary sync, relay and update frames, D-211);
-//   web-client.ts flattens binary frames into the JSON shapes the rows read. Rows on raw sockets (src/ws.ts) keep protocol v2.
+//   web-client.ts flattens binary frames into the JSON shapes the rows read.
 import { rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
@@ -891,7 +891,8 @@ describe("reconnect (the web client, protocol v3)", () => {
   describe("protocol version", () => {
     it.each([
       ["no version", ""],
-      ["an older version", "?v=1"],
+      ["the first version", "?v=1"],
+      ["the version before this one", "?v=2"],
     ])("a socket with %s is closed with 1008 before anything is sent", async (_label, query) => {
       const r = await startWith(FAST);
       const projectId = project(r);

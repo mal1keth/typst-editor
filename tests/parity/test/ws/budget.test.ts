@@ -447,74 +447,16 @@ describe("an identity in debt is not served", () => {
   }, 180_000);
 });
 
-// D-068.3: v2 sends the whole document in every frame, so every honest keystroke pays a JSON parse and a scan of it. The
-// session and identity budgets charge reduce + estimate + apply only, unless the frame has nothing new after reduction.
-// The budgets are Phase C's shrunk to a tenth (capacity and refill alike), so a debug build's parse and scan of the big
-// document would drain them within seconds if they were charged; YJS_V2_CHARGE=full shows that they would.
-const SHRUNK = ["session_capacity_ms=200", "session_refill_ms=20", "identity_capacity_ms=600", "identity_refill_ms=60"];
-const FRAMES = 40;
-
-/** The whole state of `tab`, as v2's client sends it with every frame. */
-const wholeState = (tab: Y.Doc) => Y.encodeStateAsUpdate(tab);
-
-/** A tab of a fresh big project that types FRAMES keystrokes at random places, one every 200 ms, each sent as the whole
- * state. Resolves with the socket's close, or null when it stayed open and every frame was saved. */
-async function typeWholeStates(w: World, session: string): Promise<CloseInfo | null> {
-  const projectId = project(w);
-  const c = open(w, projectId, session);
-  const tab = syncDoc(await c.next("sync", { ms: 20_000 }));
-  let rnd = 99;
-  const next = () => (rnd = (rnd * 1_103_515_245 + 12_345) % 2_147_483_648);
-  for (let seq = 1; seq <= FRAMES; seq++) {
-    if (!isOpen(c)) break;
-    const text = tab.getText("content");
-    text.insert(next() % (text.length + 1), "k");
-    send(c, wholeState(tab), seq);
-    await sleep(200);
-  }
-  return Promise.race([c.closed, until(() => savedUpTo(c, FRAMES), "every keystroke saved", 30_000).then(() => null)]);
-}
-
-/** What the server measured for each update frame, in ms (RUST_LOG yjs_frame=debug). */
-function measured(w: World): Record<"parse" | "scan" | "rest" | "disk", number>[] {
-  const line = /predicted .* parse ([\d.]+) scan ([\d.]+) rest ([\d.]+) wait [\d.]+ rebuild [\d.]+ disk ([\d.]+) ms/g;
-  return [...w.server.output().matchAll(line)].map(([, ...ms]) => {
-    const [parse, scan, rest, disk] = ms.map(Number);
-    return { parse, scan, rest, disk };
-  });
-}
-
-/** One line on them: a slow machine shows here. */
-function summary(w: World): string {
-  const frames = measured(w);
-  const of = (part: "parse" | "scan" | "rest" | "disk") => {
-    const ms = frames.map((f) => f[part]).sort((a, b) => a - b);
-    return `${part} ${ms[ms.length >> 1]} (max ${ms.at(-1)}, sum ${Math.round(ms.reduce((a, b) => a + b, 0))})`;
-  };
-  return `${frames.length} frames, median ms: ${of("parse")}, ${of("scan")}, ${of("rest")}, ${of("disk")}`;
-}
-
-describe("v2 whole-state frames (D-068.3)", () => {
-  it("an honest typist on a large document types steadily and is never told to slow down", async () => {
-    const w = await limitedWorld(SHRUNK, { RUST_LOG: "info,yjs_frame=debug" });
-    const closed = await typeWholeStates(w, "tab-t-0123456789");
-    console.log(`whole-state keystrokes of ${bigFile.length} characters: ${summary(w)}`);
-    expect(closed).toBeNull();
-  }, 180_000);
-
-  it("the same typist is throttled when the parse and scan are charged (YJS_V2_CHARGE=full)", async () => {
-    const w = await limitedWorld(SHRUNK, { YJS_V2_CHARGE: "full" });
-    expect(await typeWholeStates(w, "tab-t-0123456789")).toEqual(SLOW_CLOSE);
-  }, 180_000);
-
-  it("a client re-sending the same whole state is charged in full: 1013, then 1008 for a session that keeps coming back", async () => {
-    const w = await limitedWorld(SHRUNK);
+describe("whole-state frames", () => {
+  it("a client re-sending the same whole state is charged: 1013, then 1008 for a session that keeps coming back", async () => {
+    // Every frame is charged at least 0.02 ms, however fast the server scans it, so 200 of them always cost more than 2 ms.
+    const w = await limitedWorld(["session_capacity_ms=2", "session_refill_ms=0"]);
     const projectId = project(w);
     const session = "tab-r-0123456789";
     const resend = async (first: number): Promise<CloseInfo> => {
       const c = open(w, projectId, session);
       const tab = syncDoc(await c.next("sync", { ms: 20_000 }));
-      const state = wholeState(tab);
+      const state = Y.encodeStateAsUpdate(tab);
       for (let seq = first; seq < first + 200 && isOpen(c); seq++) {
         send(c, state, seq);
         await sleep(50);

@@ -45,7 +45,6 @@ use super::doc_key;
 use super::sessions::{random_uuid, SavedSeqs};
 use super::types::{AttachReply, ConnInit, DocCmd, Out, Permission, WsUser};
 use super::validate::Owners;
-use super::wire::Wire;
 
 /// Test seam (I5): the actor of generation `.0` sleeps `.1` right after spawning a timer, as an
 /// actor preempted there would.
@@ -202,9 +201,7 @@ struct Conn {
     revoke: tokio_util::sync::CancellationToken,
     /// D-202: a recovery get/discard of this socket is running off the actor thread.
     recovery_busy: bool,
-    /// D-211: the protocol the socket speaks.
-    wire: Wire,
-    /// D-211: a v3 resume request, used by the socket's first sync only.
+    /// D-211: a resume request, used by the socket's first sync only.
     resume: Option<super::wire::Resume>,
     /// D-502: its last relayed awareness message, for sockets that attach later.
     cursor: Option<Arc<str>>,
@@ -301,8 +298,7 @@ pub(super) struct Actor {
     /// When an update last changed main.
     last_apply: Option<Instant>,
     mirror: Mirror,
-    sync_data: Option<(u64, Arc<str>)>,
-    /// D-211: the v3 shared full sync: version, the whole state, and `section(state vector)`.
+    /// D-211: the shared full sync: version, the whole state, and `section(state vector)`.
     sync_bin: Option<(u64, bytes::Bytes, bytes::Bytes)>,
     /// Struct count after the last commit, and the estimated bytes.
     structs: u64,
@@ -424,7 +420,6 @@ impl Actor {
             version: 0,
             last_apply: None,
             mirror,
-            sync_data: None,
             sync_bin: None,
             structs: 0,
             est_bytes: 0,
@@ -685,7 +680,6 @@ impl Actor {
             restores: VecDeque::new(),
             revoke: conn.revoke,
             recovery_busy: false,
-            wire: conn.wire,
             resume: conn.resume,
             cursor: None,
             superseded: false,
@@ -717,7 +711,7 @@ impl Actor {
         if let [last] = self.tabs_here()[..] {
             // Alone, it sends nothing until someone comes, so what is kept would go stale.
             self.conns[last].cursor = None;
-            self.tell(last, &proto::peers_msg(false, None).into());
+            self.send(last, &proto::peers_msg(false, None).into());
         }
         if !self.conns.is_empty() || self.phase != Phase::Live {
             return;
@@ -738,15 +732,15 @@ impl Actor {
                 self.conns[j].superseded = true;
                 self.drop_cursor(j);
             } else if let Some(cursor) = &self.conns[j].cursor {
-                self.tell(i, cursor);
+                self.send(i, cursor);
             }
         }
         let here = self.tabs_here();
         if here.len() > 1 {
             let others: Arc<str> = proto::peers_msg(true, None).into();
-            self.tell(i, &others);
+            self.send(i, &others);
             if here.len() == 2 {
-                self.tell(here[0], &others);
+                self.send(here[0], &others);
             }
         }
     }
@@ -761,15 +755,8 @@ impl Actor {
         if self.conns[i].cursor.take().is_some() {
             let left = proto::peers_msg(true, Some(self.conns[i].id)).into();
             for j in (0..self.conns.len()).filter(|&j| j != i) {
-                self.tell(j, &left);
+                self.send(j, &left);
             }
-        }
-    }
-
-    /// D-502: `send`, to a v3 socket only: a v2 client knows no cursors.
-    fn tell(&self, i: usize, msg: &Arc<str>) {
-        if self.conns[i].wire == Wire::V3 {
-            self.send(i, msg);
         }
     }
 
@@ -810,23 +797,9 @@ impl Actor {
         }
     }
 
-    /// The whole state, or 1013 for a socket that has not read what it was sent.
+    /// D-211: a first sync that can resume is a private diff (`full:false`); anything else is the shared full
+    /// sync. A socket that has not read what it was sent is closed 1013 instead.
     fn send_sync(&mut self, i: usize) {
-        if self.conns[i].wire == Wire::V3 {
-            return self.send_sync_v3(i);
-        }
-        // D-121.4: only the head is this socket's; `shared` is the document's cache.
-        let shared = self.sync_data();
-        let c = &self.conns[i];
-        let saved = self.lock_saved().get(&self.key, &c.seq_key);
-        let recovery = self.recovery_entries(i);
-        let head = proto::sync_head(&self.lineage, self.disk_hash.as_deref(), saved, c.missing, c.read_only, !c.read_only, &recovery);
-        self.send_checked(i, Out::Sync { head, shared, tail: proto::SYNC_TAIL, fragment: self.env.limits.ws_fragment_bytes });
-    }
-
-    /// D-211: the v3 sync. A first sync that can resume is a private diff (`full:false`); anything
-    /// else is the shared full sync.
-    fn send_sync_v3(&mut self, i: usize) {
         use super::wire::{self, SyncHeader};
         let resume = self.conns[i].resume.take();
         let c = &self.conns[i];
@@ -850,7 +823,7 @@ impl Actor {
             None => (header(true), self.sync_bin(), self.env.limits.ws_fragment_bytes),
         };
         let head = bytes::Bytes::from(wire::sync_head(&header, update.len()));
-        self.send_checked(i, Out::SyncBin { head, shared: update, tail, fragment });
+        self.send_checked(i, Out::Sync { head, shared: update, tail, fragment });
     }
 
     /// The diff for a tab that resumes this lineage from a readable state vector, and its tail
@@ -882,7 +855,7 @@ impl Actor {
         (diff.len() <= DIFF_SYNC_MAX_BYTES).then(|| (diff.into(), section(&local.encode_v1()).into()))
     }
 
-    /// The v3 shared full sync, cached per version (D-211): update and tail from one transaction.
+    /// The shared full sync, cached per version (D-211): update and tail from one transaction.
     fn sync_bin(&mut self) -> (bytes::Bytes, bytes::Bytes) {
         if let Some((v, u, t)) = &self.sync_bin {
             if *v == self.version {
@@ -911,19 +884,6 @@ impl Actor {
     fn is_account_writer(&self, i: usize) -> bool {
         let c = &self.conns[i];
         !c.read_only && c.identity.starts_with("user:")
-    }
-
-    /// `bytes_json` of main's state, cached per version.
-    fn sync_data(&mut self) -> Arc<str> {
-        if let Some((v, d)) = &self.sync_data {
-            if *v == self.version {
-                return d.clone();
-            }
-        }
-        let bytes = self.doc.transact().encode_state_as_update_v1(&StateVector::default());
-        let d: Arc<str> = Arc::from(proto::bytes_json(&bytes));
-        self.sync_data = Some((self.version, d.clone()));
-        d
     }
 
     fn lock_saved(&self) -> std::sync::MutexGuard<'_, SavedSeqs> {
@@ -1030,8 +990,7 @@ impl Actor {
             (txn.total_blocks(), u64::from(self.text.len(&txn)))
         };
         let l = &self.env.limits;
-        let cached = self.sync_data.as_ref().map_or(0, |(_, d)| d.len() as u64)
-            + self.sync_bin.as_ref().map_or(0, |(_, u, t)| (u.len() + t.len()) as u64);
+        let cached = self.sync_bin.as_ref().map_or(0, |(_, u, t)| (u.len() + t.len()) as u64);
         self.structs = structs;
         self.est_bytes = super::ceilings::estimate_bytes(structs, text_bytes, l) + cached;
         self.env.ledger.set(self.env.gen, self.est_bytes);

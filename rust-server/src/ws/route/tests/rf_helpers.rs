@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::ws::pool::ApplyPool;
+use crate::ws::wire::testing::{shown, update_frame};
 use crate::ws::CollabDeps;
 use serde_json::Value;
 use yrs::updates::decoder::Decode;
@@ -50,7 +51,7 @@ pub(super) async fn limited_state(save_ms: u64, test_limits: &str) -> (tempfile:
 
 impl Real {
     pub(super) async fn open(&self, raw_file: &str, session: &str) -> Client {
-        self.open_as(raw_file, &format!("v=2&session={session}"), Some("owner")).await
+        self.open_as(raw_file, &format!("v=3&session={session}"), Some("owner")).await
     }
     /// Open `raw_file` with the raw `query`; `user` is the seeded user whose cookie is sent
     /// (none sends no cookie).
@@ -66,8 +67,11 @@ impl Real {
 pub(super) async fn next_json(c: &mut Client, kind: &str) -> Result<Value, (u16, String)> {
     loop {
         match tokio::time::timeout(Duration::from_secs(5), c.rx.recv()).await {
-            Ok(Some(Message::Text(t))) => {
-                let v: Value = serde_json::from_str(t.as_str()).unwrap();
+            Ok(Some(m @ (Message::Text(_) | Message::Binary(_)))) => {
+                let v = match &m {
+                    Message::Text(t) => serde_json::from_str(t.as_str()).unwrap(),
+                    m => shown(m.to_owned().into_data().as_ref()),
+                };
                 if v["type"] == kind {
                     return Ok(v);
                 }
@@ -89,7 +93,7 @@ pub(super) fn ydoc(sync: &Value, id: u64) -> (Doc, yrs::TextRef) {
     (d, t)
 }
 
-pub(super) fn upd(d: &Doc, seq: u32) -> String {
-    let b = d.transact().encode_state_as_update_v1(&StateVector::default());
-    format!(r#"{{"type":"update","data":{},"seq":{seq}}}"#, crate::ws::protocol::bytes_json(&b))
+/// The whole of `d` as an update message.
+pub(super) fn upd(d: &Doc, seq: u32) -> Message {
+    Message::Binary(update_frame(&d.transact().encode_state_as_update_v1(&StateVector::default()), seq, None, None).into())
 }

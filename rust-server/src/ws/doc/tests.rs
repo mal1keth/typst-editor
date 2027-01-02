@@ -9,7 +9,7 @@ use yrs::updates::encoder::Encode;
 use super::*;
 use crate::state::AppState;
 use crate::ws::persist::text_hash;
-use crate::ws::protocol::bytes_json;
+use crate::ws::wire::testing::{shown, update_frame};
 
 struct Reg {
     released: Mutex<Vec<(String, u64)>>,
@@ -117,22 +117,11 @@ struct Sock {
 }
 
 async fn attach(tx: &Tx, id: u64, user: Option<&str>, perm: Permission) -> Sock {
-    attach_wire(tx, id, user, perm, crate::ws::wire::Wire::V2, None).await
-}
-
-async fn attach_wire(
-    tx: &Tx,
-    id: u64,
-    user: Option<&str>,
-    perm: Permission,
-    wire: crate::ws::wire::Wire,
-    resume: Option<crate::ws::wire::Resume>,
-) -> Sock {
     let (conn, rx) = conn(id, user, perm);
-    attach_conn(tx, ConnInit { wire, resume, ..conn }, rx).await
+    attach_conn(tx, conn, rx).await
 }
 
-/// A v2 connection for `Attach`, and the receiver of what the actor sends it.
+/// A connection for `Attach`, and the receiver of what the actor sends it.
 fn conn(id: u64, user: Option<&str>, permission: Permission) -> (ConnInit, mpsc::UnboundedReceiver<Out>) {
     let (out, rx) = mpsc::unbounded_channel();
     let conn = ConnInit {
@@ -146,7 +135,6 @@ fn conn(id: u64, user: Option<&str>, permission: Permission) -> (ConnInit, mpsc:
         seq_key: format!("{}:session{id:04}", user.unwrap_or("anon")),
         owner_sid: format!("sid:session{id:04}"),
         revoke: Default::default(),
-        wire: crate::ws::wire::Wire::V2,
         resume: None,
     };
     (conn, rx)
@@ -204,7 +192,7 @@ impl Tab {
         let (d, t) = client(&sync, client_id);
         Tab { sock, sync, d, t }
     }
-    /// Types `s` at `at` and sends the whole state, as v2 does.
+    /// Types `s` at `at` and sends the whole state.
     fn edit(&self, tx: &Tx, at: u32, s: &str, seq: u32) {
         self.t.insert(&mut self.d.transact_mut(), at, s);
         self.send_state(tx, seq);
@@ -228,25 +216,14 @@ impl Sock {
         loop {
             match self.next().await {
                 Out::Close(c, r) => return Err((c, r)),
-                Out::Binary(_) | Out::Ping => {}
-                // A v3 connect sync, shown as the v2 sync JSON
-                // (header fields, `type`, `data`) so v3 tests read it like a v2 sync.
-                Out::SyncBin { head, shared, .. } => {
-                    let hlen = u32::from_be_bytes(head[1..5].try_into().unwrap()) as usize;
-                    let mut v: Value = serde_json::from_slice(&head[5..5 + hlen]).unwrap();
-                    v["type"] = "sync".into();
-                    v["data"] = shared.iter().map(|b| Value::from(*b)).collect::<Vec<_>>().into();
-                    if kind == "sync" {
-                        return Ok(v);
-                    }
-                }
-                o @ (Out::Text(_) | Out::Saved(_) | Out::Applied(_) | Out::Sync { .. }) => {
-                    let t = match o {
-                        Out::Text(t) | Out::Saved(t) | Out::Applied(t) => t.to_string(),
-                        Out::Sync { head, shared, tail, .. } => format!("{head}{shared}{tail}"),
-                        Out::Close(..) | Out::Binary(_) | Out::Ping | Out::SyncBin { .. } => unreachable!(),
+                Out::Ping => {}
+                o => {
+                    let v = match o {
+                        Out::Text(t) | Out::Saved(t) | Out::Applied(t) => serde_json::from_str(&t).unwrap(),
+                        Out::Binary(b) => shown(&b),
+                        Out::Sync { head, shared, tail, .. } => shown(&[head, shared, tail].concat()),
+                        Out::Close(..) | Out::Ping => unreachable!(),
                     };
-                    let v: Value = serde_json::from_str(&t).unwrap();
                     if v["type"] == kind {
                         return Ok(v);
                     }
@@ -291,22 +268,17 @@ fn text(d: &Doc, t: &TextRef) -> String {
     t.get_string(&d.transact())
 }
 
-fn frame(update: &[u8], seq: Option<u32>, base: Option<&[u8]>, ref_: Option<&str>) -> String {
-    let mut s = format!(r#"{{"type":"update","data":{}"#, bytes_json(update));
-    if let Some(n) = seq {
-        s += &format!(r#","seq":{n}"#);
-    }
-    if let Some(b) = base {
-        s += &format!(r#","base":{}"#, bytes_json(b));
-    }
-    if let Some(r) = ref_ {
-        s += &format!(r#","ref":"{r}""#);
-    }
-    s + "}"
+/// An update as a tab sends it; without a `seq` of interest, 0.
+fn frame(update: &[u8], seq: Option<u32>, base: Option<&[u8]>, ref_: Option<&str>) -> Vec<u8> {
+    update_frame(update, seq.unwrap_or(0), base, ref_)
 }
 
-fn send(tx: &Tx, s: &Sock, text: String) {
-    tx.send(DocCmd::Frame { conn_id: s.id, text, permit: Default::default() }).unwrap();
+fn send(tx: &Tx, s: &Sock, bytes: Vec<u8>) {
+    tx.send(DocCmd::BinaryFrame { conn_id: s.id, bytes, permit: Default::default() }).unwrap();
+}
+
+fn send_text(tx: &Tx, s: &Sock, text: impl Into<String>) {
+    tx.send(DocCmd::Frame { conn_id: s.id, text: text.into(), permit: Default::default() }).unwrap();
 }
 
 fn disk(w: &World) -> Option<String> {
@@ -346,7 +318,6 @@ async fn two_writers_converge() {
     assert_eq!(a.sync["diskHash"], text_hash("Hello"));
     a.t.insert(&mut a.d.transact_mut(), 0, "A");
     b.t.insert(&mut b.d.transact_mut(), 5, "B");
-    // v2 frames carry the whole state.
     a.send_state(&tx, 1);
     b.send_state(&tx, 1);
     let ub = b.next_of("update").await.unwrap();
@@ -403,9 +374,6 @@ async fn restores_outside_the_window_are_served() {
     tokio::time::sleep(Duration::from_millis(250)).await;
     send(&tx, &a, frame(&[0, 0], None, Some(&other), None));
     a.next_of("sync").await.expect("the window slid");
-    // An undecodable base is ignored but still counted.
-    send(&tx, &a, frame(&[0, 0], None, Some(&[0xff]), None));
-    assert!(a.quiet(150).await.is_none());
     shutdown(&tx).await;
 }
 

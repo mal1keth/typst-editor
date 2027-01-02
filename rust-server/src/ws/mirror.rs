@@ -450,7 +450,6 @@ pub(crate) mod tests {
     #[cfg(debug_assertions)]
     #[test]
     fn d093_a_cheap_frame_behind_a_slow_job_is_charged_its_own_apply() {
-        use crate::config::V2Charge;
         use crate::ws::budget::FrameParts;
         let _serial = serial();
         let rt = runtime();
@@ -506,9 +505,6 @@ pub(crate) mod tests {
         assert!(slow_wait < Duration::from_millis(DELAY_MS / 4), "the slow job waited for nothing: {slow_wait:?}");
         // What the budgets see: the session and identity pay ~own; the process bucket the whole wall.
         let parts = FrameParts { rest_ms: ms(own), wait_ms: ms(wait), ..Default::default() };
-        for mode in [V2Charge::Reduced, V2Charge::Full] {
-            assert!(parts.session_ms(mode) < ms(slack), "{mode:?}: {}, slack {slack:?}", parts.session_ms(mode));
-        }
         assert!(parts.own_ms() < ms(slack), "own_ms {}, slack {slack:?}", parts.own_ms());
         assert!((parts.full_ms() - ms(wall)).abs() < 1.0);
         finish(&rt, &pool);

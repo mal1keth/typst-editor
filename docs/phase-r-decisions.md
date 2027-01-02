@@ -2915,6 +2915,13 @@ Why closing and not only hiding the cursor: a ping nobody acknowledges is unsent
 The logger runs with `log_internal_errors(false)`. Its default is to report such a line on stderr, and that panics when stderr is closed
 too: any task that logged then ended, the one that handles signals among them, so SIGTERM did nothing.
 
+## D-553: Protocol v2 is gone
+Decision (ends D-211's support for it): `/ws/yjs` speaks v3 only; `YJS_V2_CHARGE` (D-068.3) goes with v2.
+1. The web client has spoken v3 since 18 December 2026. The server logged each v2 socket (`Yjs: a protocol v2 socket connected`), and v2 goes only
+   once production has shown none.
+2. A tab from before gets 1008 "This page is out of date. Reload it to keep editing.", before anything else is checked, as a v1 tab does.
+3. The image before this one speaks v3 too, so rolling back needs nothing.
+
 ## D-554: A thumbnail that ran out of time is tried again twice
 After one minute, then after ten, through the same debounce as a change; a change whose debounce is running takes the retry's place.
 Before, a template whose first render hit `THUMBNAIL_TIMEOUT_MS` on a busy machine had no picture until its files changed or the server started again.

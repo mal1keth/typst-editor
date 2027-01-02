@@ -82,7 +82,7 @@ async fn rf03_panic_releases_and_closes_the_mailbox() {
     let mut a = attach(&tx, 1, Some("u"), Permission::Write).await;
     a.next_of("sync").await.unwrap();
     assert!(ledger.total() > 0);
-    send(&tx, &a, crate::ws::doc::PANIC_FRAME.to_owned());
+    send_text(&tx, &a, crate::ws::doc::PANIC_FRAME);
     let end = tokio::time::timeout(Duration::from_secs(3), async {
         while a.rx.recv().await.is_some() {}
     })

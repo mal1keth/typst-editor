@@ -75,10 +75,10 @@ async fn get_answers_the_text_and_a_missing_entry_is_gone() {
     let tx = spawn_with_index(&w, 97_002, index);
     let mut s = attach_id(&tx, 1, "user:u", Permission::Owner).await;
     s.next_of("sync").await.unwrap();
-    send(&tx, &s, rframe("get", 200));
+    send_text(&tx, &s, rframe("get", 200));
     let v = s.next_of("recovery").await.unwrap();
     assert_eq!(v, serde_json::json!({"type":"recovery","at":200,"text":"unsaved edits é"}));
-    send(&tx, &s, rframe("get", 999));
+    send_text(&tx, &s, rframe("get", 999));
     let v = s.next_of("recovery").await.unwrap();
     assert_eq!(v, serde_json::json!({"type":"recovery","at":999,"gone":true}));
     shutdown(&tx).await;
@@ -92,7 +92,7 @@ async fn a_file_over_four_mib_is_too_large() {
     let tx = spawn_with_index(&w, 97_003, index);
     let mut s = attach_id(&tx, 1, "user:u", Permission::Owner).await;
     s.next_of("sync").await.unwrap();
-    send(&tx, &s, rframe("get", 200));
+    send_text(&tx, &s, rframe("get", 200));
     let v = s.next_of("recovery").await.unwrap();
     assert_eq!(v, serde_json::json!({"type":"recovery","at":200,"error":"tooLarge"}));
     shutdown(&tx).await;
@@ -105,14 +105,14 @@ async fn discard_deletes_file_and_sidecar_and_the_next_sync_has_no_entry() {
     let tx = spawn_with_index(&w, 97_004, index);
     let mut s = attach_id(&tx, 1, "user:u", Permission::Owner).await;
     s.next_of("sync").await.unwrap();
-    send(&tx, &s, rframe("discard", 200));
+    send_text(&tx, &s, rframe("discard", 200));
     let v = s.next_of("recovery").await.unwrap();
     assert_eq!(v, serde_json::json!({"type":"recovery","at":200,"gone":true}));
     assert!(!files[1].exists() && !files[2].exists());
     assert!(files[0].exists());
     let mut s2 = attach_id(&tx, 2, "user:u", Permission::Owner).await;
     assert_eq!(s2.next_of("sync").await.unwrap()["recovery"], serde_json::json!([100]));
-    send(&tx, &s2, rframe("discard", 100));
+    send_text(&tx, &s2, rframe("discard", 100));
     s2.next_of("recovery").await.unwrap();
     let mut s3 = attach_id(&tx, 3, "user:u", Permission::Owner).await;
     assert!(s3.next_of("sync").await.unwrap().get("recovery").is_none());
@@ -129,8 +129,8 @@ async fn a_second_frame_in_flight_is_dropped() {
     let tx = spawn_with_index(&w, 97_005, index);
     let mut s = attach_id(&tx, 1, "user:u", Permission::Owner).await;
     s.next_of("sync").await.unwrap();
-    send(&tx, &s, rframe("get", 200));
-    send(&tx, &s, rframe("get", 100));
+    send_text(&tx, &s, rframe("get", 200));
+    send_text(&tx, &s, rframe("get", 100));
     live_text(&tx).await; // answered after both frames
     // Its own thread: the write waits for the reader, and forever if there is none.
     std::thread::spawn(move || std::fs::write(&files[1], "unsaved"));
@@ -138,7 +138,7 @@ async fn a_second_frame_in_flight_is_dropped() {
     assert_eq!(v["at"], 200);
     assert!(s.quiet(300).await.is_none(), "the second frame was answered");
     // Busy cleared: a later frame is answered.
-    send(&tx, &s, rframe("get", 100));
+    send_text(&tx, &s, rframe("get", 100));
     assert_eq!(s.next_of("recovery").await.unwrap()["at"], 100);
     shutdown(&tx).await;
 }
@@ -152,8 +152,8 @@ async fn readers_and_share_links_get_no_reply() {
     let mut link = attach_id(&tx, 2, "links:u:abc", Permission::Write).await;
     reader.next_of("sync").await.unwrap();
     link.next_of("sync").await.unwrap();
-    send(&tx, &reader, rframe("get", 200));
-    send(&tx, &link, rframe("discard", 200));
+    send_text(&tx, &reader, rframe("get", 200));
+    send_text(&tx, &link, rframe("discard", 200));
     assert!(reader.quiet(300).await.is_none());
     assert!(link.quiet(300).await.is_none());
     assert!(files[1].exists());

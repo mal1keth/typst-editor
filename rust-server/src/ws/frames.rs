@@ -19,9 +19,8 @@ use super::super::scan::{decode_state_vector, scan_update_v1, TEXT_KEY};
 use super::super::sessions::session_tag;
 use super::super::types::Out;
 use super::super::validate::{self, Verdict};
-use super::super::wire::{self, Wire};
+use super::super::wire;
 use super::{Actor, Ending, Phase};
-use crate::config::V2Charge;
 
 /// Why `refuse_costly` refuses a frame (D-207): a cost refusal (estimate or kill, with its D-074
 /// strike) or a size refusal (the HARD ceiling or the memory budget: no strike).
@@ -59,7 +58,7 @@ fn ms(d: Duration) -> f64 {
     d.as_secs_f64() * 1000.0
 }
 
-/// What an update frame's path measured for its charge (D-068.3).
+/// What an update frame's path measured for its charge.
 #[derive(Default)]
 pub(super) struct Measured {
     /// The whole-frame scan's time.
@@ -67,8 +66,6 @@ pub(super) struct Measured {
     /// The time `prove` spent reloading a lost mirror: charged to whoever lost it, not to
     /// this frame.
     pub(super) rebuild: Duration,
-    /// Nothing new after reduction: charged in full.
-    pub(super) nothing_new: bool,
     /// D-093.1: the time `prove` waited for an apply slot and the pipe, not the mirror's own apply:
     /// charged to the process bucket only.
     pub(super) wait: Duration,
@@ -80,7 +77,7 @@ pub(super) struct Measured {
     pub(super) large: bool,
 }
 
-/// What one update frame is charged (D-068.3): `rest_ms` is the frame's time after the scan, minus
+/// What one update frame is charged: `rest_ms` is the frame's time after the scan, minus
 /// the mirror reload that `prove` already charged to another identity, minus the writes to the
 /// document's file (a slow disk is not the typist's doing) and minus its wait for an apply slot
 /// (D-093.1), which is `wait_ms`.
@@ -89,12 +86,11 @@ pub(super) fn frame_parts(parse_ms: f64, total_ms: f64, m: &Measured) -> FramePa
     let rest = (total_ms - scan_ms - ms(m.rebuild) - ms(m.disk)).max(0.0);
     let wait_ms = ms(m.wait).min(rest);
     // D-119.2: a frame predicted above large_frame_ms (D-093.2) is expensive in the spend record.
-    FrameParts { parse_ms, scan_ms, rest_ms: rest - wait_ms, wait_ms, nothing_new: m.nothing_new, expensive: m.large }
+    FrameParts { parse_ms, scan_ms, rest_ms: rest - wait_ms, wait_ms, expensive: m.large }
 }
 
 /// D-083 / D-096: an update frame is charged at least `MIN_GATE_CHARGE` (a Verdict::Nothing frame
-/// such as `{"type":"update","data":[0,0],"seq":1}` measures a few µs), by the session and
-/// identity under either charge mode and by the process.
+/// measures a few µs), by the session, the identity and the process.
 pub(super) fn with_floor(mut parts: FrameParts) -> FrameParts {
     parts.rest_ms = parts.rest_ms.max(MIN_GATE_CHARGE.as_secs_f64() * 1000.0);
     parts
@@ -114,17 +110,6 @@ impl Actor {
         let Some(i) = self.frame_gate(conn_id) else { return };
         let parse_started = Instant::now();
         let parsed = proto::parse_client_frame(text, self.env.limits.max_awareness_bytes);
-        // D-211: a v3 writer's text `update` (any shape) is closed, not ignored.
-        if self.conns[i].wire == Wire::V3
-            && match &parsed {
-                ClientFrame::Update { .. } => true,
-                ClientFrame::Ignore => proto::frame_type(text).as_deref() == Some("update"),
-                _ => false,
-            }
-        {
-            self.close(i, CLOSE_POLICY, proto::MALFORMED);
-            return self.charge_gate(i, parse_started.elapsed());
-        }
         match parsed {
             // D-071: every frame is charged, the ones that do nothing too (parse plus relay).
             ClientFrame::Ignore | ClientFrame::AwarenessTooBig { .. } => self.charge_gate(i, parse_started.elapsed()),
@@ -146,14 +131,10 @@ impl Actor {
                 self.on_recovery(i, op, at);
                 self.charge_gate(i, parse_started.elapsed());
             }
-            ClientFrame::Update { data, base, seq, ref_, bad_bytes } => {
-                if bad_bytes {
-                    // An element that is not a number. Its parse is charged, after the close's
-                    // reason is set.
-                    self.close(i, CLOSE_POLICY, proto::MALFORMED);
-                    return self.charge_gate(i, parse_started.elapsed());
-                }
-                self.on_update(i, &data, base.as_deref(), seq, ref_, parse_started.elapsed());
+            // Updates are binary (D-211).
+            ClientFrame::Update => {
+                self.close(i, CLOSE_POLICY, proto::MALFORMED);
+                self.charge_gate(i, parse_started.elapsed());
             }
         }
     }
@@ -182,12 +163,9 @@ impl Actor {
         Some(i)
     }
 
-    /// D-211: a v3 writer's binary message. Unreadable closes 1008 MALFORMED (charged as a gate
+    /// D-211: a writer's binary message. Unreadable closes 1008 MALFORMED (charged as a gate
     /// frame); a readable one takes `on_update`'s path.
     pub(super) fn on_binary_frame(&mut self, conn_id: u64, bytes: &[u8]) {
-        if self.idx(conn_id).is_some_and(|i| self.conns[i].wire == Wire::V2) {
-            return self.on_frame(conn_id, &String::from_utf8_lossy(bytes));
-        }
         let Some(i) = self.frame_gate(conn_id) else { return };
         let parse_started = Instant::now();
         match wire::parse_update_frame(bytes) {
@@ -195,7 +173,7 @@ impl Actor {
                 self.close(i, CLOSE_POLICY, proto::MALFORMED);
                 self.charge_gate(i, parse_started.elapsed());
             }
-            Some(u) => self.on_update(i, u.data, u.base, Some(u.seq), u.ref_, parse_started.elapsed()),
+            Some(u) => self.on_update(i, u.data, u.base, u.seq, u.ref_, parse_started.elapsed()),
         }
     }
 
@@ -251,7 +229,7 @@ impl Actor {
         i: usize,
         data: &[u8],
         base: Option<&[u8]>,
-        seq: Option<f64>,
+        seq: f64,
         ref_: Option<String>,
         parse: Duration,
     ) {
@@ -283,11 +261,8 @@ impl Actor {
                 let decoded = decode_state_vector(base);
                 let parse = parse + decode_started.elapsed();
                 match decoded {
-                    // An undecodable base: v2 ignores the frame (it still counted); v3 closes.
                     None => {
-                        if self.conns[i].wire == Wire::V3 {
-                            self.close(i, CLOSE_POLICY, proto::MALFORMED);
-                        }
+                        self.close(i, CLOSE_POLICY, proto::MALFORMED);
                         return self.charge_gate(i, parse);
                     }
                     Some(b) if b != sv => {
@@ -307,8 +282,7 @@ impl Actor {
         self.update_path(i, data, restore, seq, ref_, &mut measured);
         measured.disk = self.journal.waited() - waited;
         let took_ms = ms(started.elapsed());
-        // D-068.3: the session and identity budgets are charged by `v2_charge`; the process
-        // budget the whole frame, parse and scan included.
+        // The process budget is charged the wait for an apply slot too.
         let parts = with_floor(frame_parts(ms(parse), took_ms, &measured));
         #[cfg(test)]
         LAST_PARTS.lock().unwrap_or_else(|e| e.into_inner()).push((self.env.gen, parts, measured.rebuild));
@@ -340,7 +314,7 @@ impl Actor {
         }
         // Refused frames are charged too (their time up to the refusal). A reset in progress
         // closes every socket with its own reason, the sender's too.
-        if let Err(r) = self.env.budgets.charge_frame(&c.seq_key, &c.identity, &parts, charge_mode(c.wire, self.env.limits.v2_charge)) {
+        if let Err(r) = self.env.budgets.charge_frame(&c.seq_key, &c.identity, &parts) {
             if self.phase == Phase::Live {
                 self.budget_close(i, r);
             }
@@ -353,7 +327,7 @@ impl Actor {
         i: usize,
         data: &[u8],
         restore: bool,
-        seq: Option<f64>,
+        seq: f64,
         ref_: Option<String>,
         measured: &mut Measured,
     ) {
@@ -379,11 +353,8 @@ impl Actor {
         LAST_SCAN_CHARGE.lock().unwrap_or_else(|e| e.into_inner()).push((self.env.gen, charge.bytes()));
         drop(charge);
         measured.scan = scan;
-        measured.nothing_new = matches!(verdict, Verdict::Nothing);
         let (update, claims, new_ds, large) = match verdict {
             Verdict::Invalid(reason) => {
-                // D-108.1: a refused frame is charged in full (its scan too), as one with nothing new.
-                measured.nothing_new = true;
                 tracing::warn!(
                     "Yjs: refused an update ({reason}) for {:?} in project {}; closing the socket",
                     self.env.file_path,
@@ -392,8 +363,6 @@ impl Actor {
                 return self.close(i, CLOSE_POLICY, reason);
             }
             Verdict::TooCostly => {
-                // D-108.1: charged in full, as above.
-                measured.nothing_new = true;
                 // D-074: an estimate refusal is a strike, as a kill is.
                 let c = &self.conns[i];
                 let strike = self.env.budgets.note_kill(&c.seq_key, &c.identity);
@@ -523,7 +492,7 @@ impl Actor {
         restore: bool,
         before: String,
         integrated: Option<Vec<u8>>,
-        seq: Option<f64>,
+        seq: f64,
         ref_: Option<String>,
     ) {
         let after = if restore { self.current_text() } else { String::new() };
@@ -540,23 +509,21 @@ impl Actor {
             // D-203: a writer's frame that changed nothing still arms a save a dirty document lacks.
             self.arm_for_noop();
         }
-        if let Some(n) = seq {
-            let key = self.conns[i].seq_key.clone();
-            // D-203: a no-op update on a clean document leaves no entry; an existing one is raised.
-            let keep = integrated.is_some() || self.dirty || self.disk_behind || self.inflight.is_some();
-            match self.applied_seqs.iter_mut().find(|(k, _)| *k == key) {
-                Some((_, v)) => *v = v.max(n),
-                None if keep => self.applied_seqs.push((key.clone(), 0f64.max(n))),
-                None => {}
-            }
-            // Nothing changed, nothing held back, the disk has the text, no save in flight.
-            if !self.dirty && !self.disk_behind && self.inflight.is_none() {
-                self.lock_saved().record(&self.key, &key, n);
-                let msg = proto::saved_msg(&self.lineage, self.disk_hash.as_deref(), Some(n));
-                self.send_checked(i, Out::Saved(msg.into()));
-            } else {
-                self.send_checked(i, Out::Applied(proto::applied_msg(n).into()));
-            }
+        let key = self.conns[i].seq_key.clone();
+        // D-203: a no-op update on a clean document leaves no entry; an existing one is raised.
+        let keep = integrated.is_some() || self.dirty || self.disk_behind || self.inflight.is_some();
+        match self.applied_seqs.iter_mut().find(|(k, _)| *k == key) {
+            Some((_, v)) => *v = v.max(seq),
+            None if keep => self.applied_seqs.push((key.clone(), 0f64.max(seq))),
+            None => {}
+        }
+        // Nothing changed, nothing held back, the disk has the text, no save in flight.
+        if !self.dirty && !self.disk_behind && self.inflight.is_none() {
+            self.lock_saved().record(&self.key, &key, seq);
+            let msg = proto::saved_msg(&self.lineage, self.disk_hash.as_deref(), Some(seq));
+            self.send_checked(i, Out::Saved(msg.into()));
+        } else {
+            self.send_checked(i, Out::Applied(proto::applied_msg(seq).into()));
         }
         if let Some(u) = integrated {
             self.broadcast_update(Some(i), &u, restore.then_some(replaced));
@@ -620,31 +587,13 @@ impl Actor {
         }
     }
 
-    /// D-211: one integrated update to every socket of the file but `from`, in each socket's protocol
-    /// (v2 JSON, v3 binary); each form is built at most once and only if some socket needs it.
+    /// One integrated update to every socket of the file but `from`, as one shared frame.
     pub(super) fn broadcast_update(&mut self, from: Option<usize>, update: &[u8], restore: Option<bool>) {
-        let mut json: Option<Arc<str>> = None;
-        let mut bin: Option<bytes::Bytes> = None;
+        let mut frame: Option<bytes::Bytes> = None;
         for j in 0..self.conns.len() {
-            if Some(j) == from || self.conns[j].closed {
-                continue;
-            }
-            match self.conns[j].wire {
-                Wire::V2 => {
-                    let m = json
-                        .get_or_insert_with(|| {
-                            Arc::from(match restore {
-                                Some(r) => proto::restore_update_msg(update, r),
-                                None => proto::update_msg(update),
-                            })
-                        })
-                        .clone();
-                    self.send_checked(j, Out::Text(m));
-                }
-                Wire::V3 => {
-                    let b = bin.get_or_insert_with(|| bytes::Bytes::from(wire::relay_frame(update, restore))).clone();
-                    self.send_checked(j, Out::Binary(b));
-                }
+            if Some(j) != from && !self.conns[j].closed {
+                let frame = frame.get_or_insert_with(|| wire::relay_frame(update, restore).into()).clone();
+                self.send_checked(j, Out::Binary(frame));
             }
         }
     }
@@ -701,14 +650,5 @@ fn recovery_reply(
             }
             gone
         }
-    }
-}
-
-/// D-211: v2 frames are whole-state, so `YJS_V2_CHARGE` governs them; v3 frames are
-/// incremental and charge their full time.
-pub(super) fn charge_mode(wire: Wire, v2: V2Charge) -> V2Charge {
-    match wire {
-        Wire::V2 => v2,
-        Wire::V3 => V2Charge::Full,
     }
 }

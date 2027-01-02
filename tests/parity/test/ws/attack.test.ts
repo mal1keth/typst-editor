@@ -1,10 +1,9 @@
-// Final acceptance of the WebSocket protections against Phase C's attack shapes, over v2 sockets (I12a).
+// Final acceptance of the WebSocket protections against Phase C's attack shapes (I12a).
 //
 // Every attack shape of crdt-bench/shapes.ts is sent by an attacker tab against the server's
 // DEFAULT limits (EST-1's calibration on the chunked block list and the split-offset patch, D-082's apply deadline of
 // 600 ms): no YJS_TEST_LIMITS, except the rows that say why. Each row states its outcome:
 //   - "malformed": 1008 "Update could not be read" to the sender only (validation, §3.1);
-//   - "too big": 1009 from the 8 MiB message cap, before any parse (H5);
 //   - "refused": the estimate or a count refuses it before any apply, so the document is reset (D-051): 1013
 //     "Document reset; reconnect" to every other socket, and "Update too costly to apply; document reset"
 //     to the sender (D-133);
@@ -32,7 +31,6 @@ import * as Y from "yjs";
 import { authCookie } from "../../src/auth.js";
 import { addCollaborator, createProject, createShareLink, createUser, openDb, type Db } from "../../src/db.js";
 import { forgetDocuments, startServer, type TestServer } from "../../src/server.js";
-import { connectV3, savedUpTo3, updateV3 } from "../../src/ws3.js";
 import type { TypistMessage } from "../../src/typist.js";
 import { type CloseInfo, connect, docText, grouped, restoreOf, savedUpTo, type ServerMsg, syncDoc, until, updateFrame, type WsConn, insertAndSend } from "../../src/ws.js";
 import {
@@ -120,7 +118,7 @@ let OTHER_DOC_MAX_MS = OTHER_DOC_MAX_BASE_MS;
 /** Its median: ordinary small frames, on any build. */
 const OTHER_DOC_P50_MS = 250;
 
-type Outcome = "malformed" | "too big" | "refused" | "killed" | "applied";
+type Outcome = "malformed" | "refused" | "killed" | "applied";
 
 const isOpen = (c: WsConn) => c.ws.readyState === 1;
 let sid = 0;
@@ -369,7 +367,7 @@ const ROWS: Row[] = [
     expect: ["refused"],
     by: "integration steps",
   },
-  { name: "deleteSplits(500k)", build: () => deleteSplits(500_000), expect: ["too big", "refused"], by: "the 8 MiB message cap (else the range count, D-066.1)" },
+  { name: "deleteSplits(500k)", build: () => deleteSplits(500_000), expect: ["refused"], by: "the range count, D-066.1" },
   {
     name: "frontSplits(30k, 30k)",
     // Its base (30k two-char items typed at the front) is installed as its history, 1,000 items per frame.
@@ -383,8 +381,7 @@ const ROWS: Row[] = [
   },
   // D-082.2: on the chunked block list inFrameDeleteSplits(50k) is linear and under every limit; 150k is over.
   { name: "inFrameDeleteSplits(50k)", build: () => inFrameDeleteSplits(50_000), expect: ["applied"], by: "under every limit (D-082.2)" },
-  // Its frame is over the 8 MiB message cap as v2 JSON; validation.test.ts pins its list-term refusal with a larger cap.
-  { name: "inFrameDeleteSplits(150k)", build: () => inFrameDeleteSplits(150_000), expect: ["too big", "refused"], by: "the 8 MiB message cap (else bytes moved, the list term, D-082.2)" },
+  { name: "inFrameDeleteSplits(150k)", build: () => inFrameDeleteSplits(150_000), expect: ["refused"], by: "bytes moved, the list term (D-082.2)" },
   { name: "twoFrameDeleteSplits(50k)", build: () => twoFrameDeleteSplits(50_000), expect: ["refused", "applied"], by: "bytes moved" },
   { name: "deletedChain(150k)", build: () => deletedChain(150_000), expect: ["refused", "applied"], by: "new structs (at the cap)" },
   // On the chunked list mergePairs(150k)'s merge moves (about 1.2e8) are under max_merge_moves (1.8e8); two structs more
@@ -393,7 +390,7 @@ const ROWS: Row[] = [
   { name: "mergePairs(150k + 2)", build: () => mergePairs(150_002), expect: ["refused"], by: "new structs" },
   { name: "oneRangeMerges(75k, 150k)", build: () => oneRangeMerges(75_000, 150_000), expect: ["refused"], by: "merge moves" },
   { name: "exactRangeMerges(100k, 400k)", build: () => exactRangeMerges(100_000, 400_000), expect: ["refused"], by: "merge moves", freshSeed: true },
-  { name: "mergeBack(150k)", build: () => mergeBack(150_000), expect: ["too big", "refused", "applied"], by: "new structs" },
+  { name: "mergeBack(150k)", build: () => mergeBack(150_000), expect: ["refused", "applied"], by: "new structs" },
   // D-091: the split-offset patch makes these cut orders cheap (27 ms and 10 ms on the M1): the string term admits them.
   { name: "descendingOriginSplits(50k)", build: () => descendingOriginSplits(50_000), expect: ["applied"], by: "the string term, under (D-091)" },
   { name: "bisectingOriginSplits(50k)", build: () => bisectingOriginSplits(50_000), expect: ["applied"], by: "the string term × log2 cuts, under (D-091.2)" },
@@ -415,39 +412,8 @@ interface Result {
 }
 const results: Result[] = [];
 
-interface Attacker {
-  ready(): Promise<void>;
-  send(update: Uint8Array, seq: number): void;
-  saved(seq: number): boolean;
-  closed: Promise<{ code: number; reason: string }>;
-  terminate(): void;
-}
-
-function v2Attacker(w: World, projectId: string, cookie: string): Attacker {
-  const c = open(w, projectId, cookie, "attack");
-  return {
-    ready: async () => void (await c.next("sync", { ms: 30_000 })),
-    send: (u, seq) => c.sendRaw(updateFrame(u, { seq })),
-    saved: (seq) => savedUpTo(c, seq),
-    closed: c.closed,
-    terminate: () => c.terminate(),
-  };
-}
-
-/** D-223: the same attacker over a protocol v3 socket (binary frames). */
-function v3Attacker(w: World, projectId: string, cookie: string): Attacker {
-  const c = connectV3(w.server, projectId, FILE, { cookie, session: session("attack") });
-  return {
-    ready: async () => void (await c.next("sync", { ms: 30_000 })),
-    send: (u, seq) => c.sendBinary(updateV3(u, { seq })),
-    saved: (seq) => savedUpTo3(c, seq),
-    closed: c.closed,
-    terminate: () => c.terminate(),
-  };
-}
-
-/** One attack row; `wire` picks the attacker's protocol (the seeder, honest tab and restore steps stay v2). */
-async function runRow(row: Row, wire: "v2" | "v3", w: World): Promise<void> {
+/** One attack row. */
+async function runRow(row: Row, w: World): Promise<void> {
     const b = row.build();
     // The seeder installs the base and the prelude. D-210: a row with `freshSeed` whose seed is refused (1008 ownership
     // on a fresh session, 1013 from the strike rule) redoes the WHOLE setup in a new project with a new seeder session,
@@ -477,28 +443,27 @@ async function runRow(row: Row, wire: "v2" | "v3", w: World): Promise<void> {
     const before = `${seeded}ONE`;
 
     // The attack.
-    const a: Attacker = wire === "v3" ? v3Attacker(w, projectId, attackerCookie) : v2Attacker(w, projectId, attackerCookie);
-    await a.ready();
+    const a = open(w, projectId, attackerCookie, "attack");
+    await a.next("sync", { ms: 30_000 });
     const relaysBefore = honest.count("update");
     const logBefore = w.server.output().length;
     const t0 = performance.now();
-    b.updates.forEach((u, i) => a.send(u, i + 1));
+    b.updates.forEach((u, i) => a.sendRaw(updateFrame(u, { seq: i + 1 })));
     const relayed = () => honest.count("update") > relaysBefore;
     const last = b.updates.length;
     const done = await Promise.race([
       a.closed.then((c) => ({ closed: c })),
-      until(() => a.saved(last), "applied", ROW_BOUND_MS + 30_000).then(() => ({ closed: null })),
+      until(() => savedUpTo(a, last), "applied", ROW_BOUND_MS + 30_000).then(() => ({ closed: null })),
     ]);
     const ms = performance.now() - t0;
 
     let outcome: Outcome;
     if (done.closed === null) outcome = "applied";
-    else if (done.closed.code === 1009) outcome = "too big";
     else if (done.closed.code === 1008) outcome = "malformed";
     // The server's WARN line says which: "was estimated too costly to apply" or "ran past the apply deadline".
     else outcome = w.server.output().slice(logBefore).includes("ran past the apply deadline") ? "killed" : "refused";
     results.push({ name: row.name, outcome, ms });
-    report(`attack row ${row.name}${wire === "v3" ? " (v3 attacker)" : ""}: ${outcome} in ${Math.round(ms)} ms`);
+    report(`attack row ${row.name}: ${outcome} in ${Math.round(ms)} ms`);
     expect(row.expect, `${row.name}: ${JSON.stringify(done.closed)} after ${Math.round(ms)} ms`).toContain(outcome);
     expect(ms).toBeLessThan(ROW_BOUND_MS);
 
@@ -519,7 +484,7 @@ async function runRow(row: Row, wire: "v2" | "v3", w: World): Promise<void> {
       const text = docText(syncDoc(sync));
       if (last === 1) expect(text).toBe(before);
       else expect(text.endsWith("ONE") && text.startsWith(seeded.slice(0, 1))).toBe(true);
-      back.sendRaw(JSON.stringify(restoreOf(sync, `${text}TWO`, 1)));
+      back.send(restoreOf(sync, `${text}TWO`, 1));
       await back.next("restored", { ms: 30_000 });
       expect((await peek(w, projectId, ownerCookie)).text).toBe(`${text}TWO`);
     } else {
@@ -538,7 +503,7 @@ async function runRow(row: Row, wire: "v2" | "v3", w: World): Promise<void> {
     a.terminate();
 }
 
-describe("attack shapes over v2 sockets, default limits", () => {
+describe("attack shapes, default limits", () => {
   let w: World;
   let typist: Typist;
 
@@ -552,7 +517,7 @@ describe("attack shapes over v2 sockets, default limits", () => {
   }, 120_000);
 
   for (const row of ROWS) {
-    it(`${row.name}: ${row.expect.join(" or ")} (${row.by}); other tabs keep their text`, () => runRow(row, "v2", w), 300_000);
+    it(`${row.name}: ${row.expect.join(" or ")} (${row.by}); other tabs keep their text`, () => runRow(row, w), 300_000);
   }
 
   it("wideDelete(3M) is bounded by the HARD ceiling: its seed frame past HARD resets the document", async () => {
@@ -704,34 +669,16 @@ describe("attack shapes over v2 sockets, default limits", () => {
   }, 60_000);
 });
 
-describe("attack shapes with a v3 attacker (D-223)", () => {
-  let w: World;
-
-  beforeAll(async () => {
-    w = await boot();
-  }, 120_000);
-
-  for (const row of ROWS) {
-    // The 8 MiB JSON cap does not apply to binary frames: a row whose only v2 outcome is "too big" is skipped.
-    const skipped = row.expect.length === 1 && row.expect[0] === "too big";
-    if (skipped) {
-      report(`attack row ${row.name} (v3 attacker): skipped (v2 outcome is only the 8 MiB JSON cap)`);
-      continue;
-    }
-    it(`${row.name}: ${row.expect.join(" or ")} (${row.by}); other tabs keep their text (v3 attacker)`, () => runRow(row, "v3", w), 300_000);
-  }
-});
-
 describe("a join never closes a member still downloading its sync (D-087)", () => {
   it("joins broadcast presence to a member whose own sync is still queued past sync_buffer_bytes: it is not closed", async () => {
-    // YJS_SYNC_BUFFER_BYTES (a production env var) at 1 MB, and a 2 MB file: its sync is about 7 MB of JSON, more than
+    // YJS_SYNC_BUFFER_BYTES (a production env var) at 1 MB, and a 7 MB file: its sync is more than
     // the loopback socket buffers take on Linux or macOS, so most of it stays queued in the server while the member
     // does not read. D-087: a presence broadcast closes a member only past sync_buffer_bytes plus what its own
     // connect queued.
     const jw = await boot({ YJS_SYNC_BUFFER_BYTES: "1000000" });
     const owner = createUser(jw.db, "Owner");
     const cookie = await authCookie(owner);
-    const big = prose(rng(5), 2_000_000);
+    const big = prose(rng(5), 7_000_000);
     const projectId = createProject(jw.server, jw.db, owner, { "big.typ": big, "small.typ": "" });
     const m = open(jw, projectId, cookie, "downloading", "big.typ");
     m.ws.once("open", () => m.ws.pause());
@@ -752,7 +699,7 @@ describe("a join never closes a member still downloading its sync (D-087)", () =
     expect(docText(syncDoc(sync))).toBe(big);
     await until(() => m.count("presence") >= 2, "presence after the joins", 30_000);
     const closed = await Promise.race([m.closed, sleep(1000).then(() => null)]);
-    report(`downloading member: sync ${(JSON.stringify(sync).length / 1e6).toFixed(1)} MB of JSON, ${m.count("presence")} presence messages, closed: ${JSON.stringify(closed)}`);
+    report(`downloading member: sync of ${(sync.data!.length / 1e6).toFixed(1)} MB, ${m.count("presence")} presence messages, closed: ${JSON.stringify(closed)}`);
     expect(closed).toBeNull();
     for (const c of [m, ...joiners]) c.terminate();
   }, 180_000);
@@ -811,7 +758,7 @@ describe.skipIf(!RELEASE)("honest heavy work at the default limits is never refu
     seed.terminate();
   }, 600_000);
 
-  it("about 60 s of whole-state typing on a V2_MAX document: every keystroke relayed, none refused", async () => {
+  it("about 60 s of typing on a V2_MAX document: every keystroke relayed, none refused", async () => {
     const w = await boot();
     const owner = createUser(w.db, "Owner");
     const cookie = await authCookie(owner);
@@ -836,20 +783,16 @@ describe.skipIf(!RELEASE)("honest heavy work at the default limits is never refu
     let closed: { code: number; reason: string } | null = null;
     void typist.closed.then((c) => (closed ??= c));
     void reader.closed.then((c) => (closed ??= c));
-    // The v2 web client sends its whole state on every change: one keystroke at a random place, at most every 100 ms.
+    // One keystroke at a random place, at most every 100 ms.
     const r = rng(99);
     const rtts: number[] = [];
-    let bytes = 0;
     let seq = 0;
     const start = performance.now();
     while (performance.now() - start < 60_000 && closed === null) {
       const text = doc.getText("content");
-      text.insert(Math.floor(r() * (text.length + 1)), prose(r, 1));
-      const frame = updateFrame(Y.encodeStateAsUpdate(doc), { seq: ++seq });
-      bytes = frame.length;
       const after = reader.messages.length;
       const k0 = performance.now();
-      typist.sendRaw(frame);
+      insertAndSend(typist, doc, Math.floor(r() * (text.length + 1)), prose(r, 1), { seq: ++seq });
       await reader.next("update", { after, ms: 60_000 });
       const ms = performance.now() - k0;
       rtts.push(ms);
@@ -857,7 +800,7 @@ describe.skipIf(!RELEASE)("honest heavy work at the default limits is never refu
     }
     await until(() => savedUpTo(typist, seq) || closed !== null, "the last keystroke saved", 60_000);
     report(
-      `I12a V2_MAX typing: ${structCount(doc)} structs (history built in ${(built / 1000).toFixed(1)} s), whole-state frame ${(bytes / 1e6).toFixed(2)} MB; ` +
+      `I12a V2_MAX typing: ${structCount(doc)} structs (history built in ${(built / 1000).toFixed(1)} s); ` +
         `${rtts.length} keystrokes in ${((performance.now() - start) / 1000).toFixed(0)} s, round trip p50 ${quantile(rtts, 0.5).toFixed(1)} ms, p99 ${quantile(rtts, 0.99).toFixed(1)} ms, max ${Math.max(...rtts).toFixed(1)} ms; closed ${JSON.stringify(closed)}`,
     );
     expect(closed).toBeNull();
