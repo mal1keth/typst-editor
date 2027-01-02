@@ -28,6 +28,7 @@ import { JumpMarker } from "./JumpMarker";
 import { createHoverController } from "./hoverController";
 import { HoverHighlight } from "./HoverHighlight";
 import type { TextBox } from "@/lib/jump";
+import { Button } from "@/components/ui/Button";
 import { PresentView } from "./PresentView";
 import { ZoomMenu } from "./ZoomMenu";
 import { centringInset, clampZoom, fitZoom, gestureZoom, pointToKeep, scrollToKeep, stepZoomPreset, wheelDeltaPixels, wheelZoomFactor, type KeptPoint, type ZoomFit } from "./zoom";
@@ -40,6 +41,8 @@ interface PreviewPanelProps {
   compiling: boolean;
   /** Something the preview needs could not be loaded; it is tried again by itself. */
   retrying: boolean;
+  /** Given while the preview waits to be asked for, after a compile that ended the tab. */
+  onCompile?: () => void;
   pages: PageInfo[];
   doc: RenderDoc | null;
   /** A plain click on a page (Typst pt from the page's top-left). */
@@ -136,6 +139,7 @@ export const PreviewPanel = memo(function PreviewPanel({
   error,
   compiling,
   retrying,
+  onCompile,
   pages,
   doc,
   onPageClick,
@@ -1043,8 +1047,13 @@ export const PreviewPanel = memo(function PreviewPanel({
       )}
 
       {!error && pages.length === 0 && (
-        <div role="status" className="flex h-full items-center justify-center text-center text-[13px] text-subtle">
-          {retrying ? STILL_LOADING : compiling ? "Loading the preview…" : "Start typing to see preview"}
+        <div role="status" className="flex h-full flex-col items-center justify-center gap-3 px-6 text-center text-[13px] text-subtle">
+          {onCompile ? (
+            <>
+              <p className="max-w-sm">The last preview may have used up this device's memory, so it wasn't made again. Mend the document if you can, then compile.</p>
+              <Button onClick={onCompile}>Compile</Button>
+            </>
+          ) : retrying ? STILL_LOADING : compiling ? "Loading the preview…" : "Start typing to see preview"}
         </div>
       )}
       </div>

@@ -1,5 +1,6 @@
 //! One thumbnail render through the Typst CLI (lib/thumbnails.ts:60-201, D-026).
 
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -20,6 +21,8 @@ const MAX_REASON_LINES: usize = 3;
 const MAX_REASON_CHARS: usize = 300;
 /// Largest PNG a render may produce; anything bigger counts as a failed render.
 pub const MAX_THUMBNAIL_BYTES: u64 = 2 * 1024 * 1024;
+/// What Typst may take: the templates need up to 80 MB, 210,000 words with 300 formulas and tables 613 (D-562).
+const MAX_MEMORY_BYTES: u64 = 1 << 30;
 const MAX_SCANNED_FILE_BYTES: u64 = 1024 * 1024;
 const NO_NETWORK: &str = "http://127.0.0.1:9";
 
@@ -35,6 +38,8 @@ pub enum RenderError {
     NotFound,
     /// Killed after the timeout (the timeout, for the message).
     TimedOut(Duration),
+    /// Stopped at `MAX_MEMORY_BYTES`.
+    OutOfMemory,
     /// The compiler exited non-zero.
     Typst { stderr: String, status: String },
     /// Anything else, with its message.
@@ -56,6 +61,7 @@ pub(crate) fn failure_reason(err: &RenderError) -> String {
         RenderError::NotFound => "Typst CLI not found".to_string(),
         RenderError::Other(msg) => msg.clone(),
         RenderError::TimedOut(d) => format!("timed out after {} s", d.as_millis() as f64 / 1000.0),
+        RenderError::OutOfMemory => format!("needed more than {} MB of memory", MAX_MEMORY_BYTES >> 20),
         RenderError::Typst { stderr, status } => {
             let lines: Vec<&str> =
                 stderr.split('\n').map(str::trim).filter(|l| !l.is_empty()).take(MAX_REASON_LINES).collect();
@@ -100,7 +106,23 @@ pub(crate) fn imports_typst_package(dir: &Path) -> std::io::Result<bool> {
     Ok(false)
 }
 
-async fn run_typst(
+/// Without this a slip in a template can take all of the machine's memory within seconds.
+/// Set from here once Typst runs, so that no code has to run between fork and exec.
+#[cfg(target_os = "linux")]
+fn limit_memory(child: &tokio::process::Child) -> std::io::Result<()> {
+    let pid = child.id().ok_or(std::io::ErrorKind::NotFound)?;
+    // No core file: it would be as large, and land in the project's folder.
+    for (what, most) in [(libc::RLIMIT_AS, MAX_MEMORY_BYTES), (libc::RLIMIT_CORE, 0)] {
+        let limit = libc::rlimit { rlim_cur: most, rlim_max: most };
+        // SAFETY: prlimit only reads the struct it is given. The pid is still the child's, as nobody has waited for it.
+        if unsafe { libc::prlimit(pid as libc::pid_t, what, &limit, std::ptr::null_mut()) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+pub(crate) async fn run_typst(
     config: &Config,
     args: &[String],
     cwd: &Path,
@@ -131,6 +153,8 @@ async fn run_typst(
             other(e)
         }
     })?;
+    #[cfg(target_os = "linux")]
+    limit_memory(&child).map_err(|e| other(format!("could not limit Typst's memory: {e}")))?;
     let mut stdout = child.stdout.take().expect("piped stdout");
     let mut stderr = child.stderr.take().expect("piped stderr");
 
@@ -160,13 +184,13 @@ async fn run_typst(
             }
         }
         let status = child.wait().await.map_err(other)?;
+        let stderr = String::from_utf8_lossy(&err_buf).into_owned();
         if status.success() {
             Ok(())
+        } else if status.signal() == Some(libc::SIGABRT) && stderr.contains("memory allocation of ") {
+            Err(RenderError::OutOfMemory)
         } else {
-            Err(RenderError::Typst {
-                stderr: String::from_utf8_lossy(&err_buf).into_owned(),
-                status: status.to_string(),
-            })
+            Err(RenderError::Typst { stderr, status: status.to_string() })
         }
     };
     match tokio::time::timeout(config.thumbnail_timeout, work).await {
@@ -246,8 +270,8 @@ async fn render_inner(
 }
 
 /// Renders the first page of the visible template `slug` to its thumbnail file. Renders to
-/// a temp file beside it and renames into place only on success. Returns false on any
-/// failure (logged; a missing binary only once per process); never panics.
+/// a temp file beside it and renames into place only on success. Returns whether it ran out
+/// of time. Any failure is logged (a missing binary only once per process); never panics.
 pub async fn render_thumbnail(config: &Config, db: &Db, slug: &str) -> bool {
     if !is_valid_template_slug(slug) {
         return false;
@@ -258,7 +282,7 @@ pub async fn render_thumbnail(config: &Config, db: &Db, slug: &str) -> bool {
         let _ = tokio::fs::remove_file(&tmp).await;
     }
     match result {
-        Ok(ok) => ok,
+        Ok(_) => false,
         Err(RenderError::NotFound) => {
             if first_time(&MISSING_BINARY_LOGGED) {
                 tracing::warn!(
@@ -270,7 +294,7 @@ pub async fn render_thumbnail(config: &Config, db: &Db, slug: &str) -> bool {
         }
         Err(e) => {
             tracing::warn!("Thumbnails: rendering {slug} failed: {}", failure_reason(&e));
-            false
+            matches!(e, RenderError::TimedOut(_))
         }
     }
 }

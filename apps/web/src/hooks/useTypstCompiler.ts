@@ -8,6 +8,7 @@ import type { PageInfo } from "@myriaddreamin/typst.ts/dist/esm/internal.types.m
 import type { FileEntry } from "@/lib/api";
 import { perf } from "@/lib/perf";
 import { rendererWasmUrl } from "@/lib/typst-wasm";
+import { clearCompileMark, lostWhileCompiling, setCompileMark } from "@/lib/compileMark";
 import { compileDelay, trapAction } from "@/lib/compile-schedule";
 import { isFontPath } from "@/lib/fileKinds";
 import { retryLater } from "@/lib/retryLater";
@@ -20,6 +21,7 @@ export const TYPST_VERSION = "0.14";
 
 // A trapped WASM instance cannot be reused, so the worker is replaced.
 const TRAP = /unreachable|RuntimeError|memory access out of bounds|panicked|recursive use of an object/i;
+const CRASHED = "The compiler crashed. It may have run out of memory. Change the document, then compile again.";
 
 /** The compiler, a font, the renderer or the project's files could not be loaded. Says nothing about the document. */
 class LoadError extends Error {
@@ -104,6 +106,7 @@ let workerNextId = 0;
 function dropWorker(reason: Error) {
   workerInstance?.terminate();
   workerInstance = null;
+  clearCompileMark();
   for (const { reject } of workerPending.values()) reject(reason);
   workerPending.clear();
 }
@@ -140,6 +143,10 @@ function getWorker(): Worker {
 const INIT_TIMEOUT_MS = 300_000;
 const SLOW_SCRIPT_MS = 250;
 
+/** Where a document is opened: the same one behind a share link counts as another. */
+const markKey = ({ projectId, shareToken, templateSlug }: Record<string, unknown>) =>
+  shareToken ? `share:${shareToken}` : templateSlug ? `template:${templateSlug}` : `project:${projectId}`;
+
 function sendToWorker(msg: Record<string, unknown> & { type: string }, timeoutMs = 60000): Promise<WorkerReply> {
   return new Promise((resolve, reject) => {
     const id = workerNextId++;
@@ -153,10 +160,15 @@ function sendToWorker(msg: Record<string, unknown> & { type: string }, timeoutMs
     // the compile timeout only starts once the worker reports "started".
     if (msg.type === "compile") giveUpAfter(INIT_TIMEOUT_MS, new LoadError("Compiler load timed out", "compiler"));
     else giveUpAfter(timeoutMs, new Error("Worker request timed out"));
+    const answered = () => {
+      clearTimeout(timer);
+      if (msg.type === "compile") clearCompileMark();
+    };
     workerPending.set(id, {
-      resolve: (v) => { clearTimeout(timer); resolve(v); },
-      reject: (e) => { clearTimeout(timer); reject(e); },
+      resolve: (v) => { answered(); resolve(v); },
+      reject: (e) => { answered(); reject(e); },
       onStarted: () => {
+        setCompileMark(markKey(msg));
         clearTimeout(timer);
         giveUpAfter(timeoutMs, new Error("Compile timed out"));
       },
@@ -165,7 +177,7 @@ function sendToWorker(msg: Record<string, unknown> & { type: string }, timeoutMs
   });
 }
 
-function resetWorker() {
+export function resetWorker() {
   dropWorker(new Error("Worker reset"));
   workerNextId = 0;
 }
@@ -239,6 +251,16 @@ export function useTypstCompiler(
   const triggerCompile = useCallback(() => {
     setCompileSeq((s) => s + 1);
   }, []);
+
+  /** The last compile took the tab with it, so this one waits for a click: there has to be time to mend the document. */
+  const [held, setHeld] = useState(() => lostWhileCompiling(markKey({ projectId, shareToken, templateSlug })));
+  /** Until the first result after that: the server may not have the mended text yet. */
+  const mendedRef = useRef(held);
+  /** A person's own request, unlike `triggerCompile`. */
+  const compileNow = useCallback(() => {
+    setHeld(false);
+    triggerCompile();
+  }, [triggerCompile]);
 
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const needsMountRef = useRef(true);
@@ -338,7 +360,7 @@ export function useTypstCompiler(
 
   // Compile via worker — ONLY triggered by compileSeq changes
   useEffect(() => {
-    if (compileSeq === 0) return;
+    if (compileSeq === 0 || held) return;
 
     if (timerRef.current) {
       clearTimeout(timerRef.current);
@@ -385,10 +407,12 @@ export function useTypstCompiler(
           mainFilePath: mainFileRef.current,
           shareToken,
           templateSlug,
+          ...(mendedRef.current && { mended: true, unsaved: unsavedTexts(projectId) }),
           ...(perf && { perf: true, seq }),
         });
 
         lastCompileMsRef.current = performance.now() - t0;
+        mendedRef.current = false;
         const { fonts: found } = result;
         if (found) setFonts((prev) => (JSON.stringify(prev) === JSON.stringify(found) ? prev : found));
 
@@ -481,7 +505,7 @@ export function useTypstCompiler(
         // Without a font or the renderer, the worker does have the files.
         if (needsMount && !(err instanceof LoadError && ["font", "renderer"].includes(err.what))) needsMountRef.current = true;
         const e = err as { message?: string } | null;
-        const message = e?.message || String(e);
+        let message = e?.message || String(e);
         forceFullRef.current = true;
         if (TRAP.test(message)) {
           const action = trapAction(trapRecoveriesRef.current);
@@ -492,6 +516,8 @@ export function useTypstCompiler(
             compileGuardRef.current.pending = true;
             return;
           }
+          console.error("The compiler crashed:", message);
+          message = CRASHED;
         }
         if (err instanceof LoadError) {
           console.warn("Preview not loaded, trying again later:", message);
@@ -598,6 +624,8 @@ export function useTypstCompiler(
     pages,
     doc,
     triggerCompile,
+    held,
+    compileNow,
     jumpFromClick,
     textAt,
     locateCursor,
@@ -631,6 +659,8 @@ export async function makePdf(
     mainFilePath: mainFile,
     allowOffline: !!onOffline,
     ...source,
+  }).catch((e: Error) => {
+    throw TRAP.test(e.message) ? new Error(CRASHED) : e;
   });
 
   if (!result.success || !result.result) {

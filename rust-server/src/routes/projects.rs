@@ -152,6 +152,7 @@ pub(crate) async fn record(state: &AppState, project_id: &str, user_id: &str, so
     let edit = RecordEdit {
         project_id: project_id.to_owned(),
         user_id: Some(user_id.to_owned()),
+        others: Vec::new(),
         source,
         files: vec![change],
         summary: None,
@@ -647,6 +648,7 @@ async fn delete_file(
     let edit = RecordEdit {
         project_id: id.clone(),
         user_id: Some(s.user_id),
+        others: Vec::new(),
         source: EditSource::FileDelete,
         files,
         summary,

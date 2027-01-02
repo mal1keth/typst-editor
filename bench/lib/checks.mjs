@@ -160,7 +160,8 @@ export async function scenarioVerify({ page, fixture, server, projectId, outDir,
       for (const label of ["Zoom in", "Zoom in"]) await click(label);
       await waitQuiet(page, { quietMs: 500, maxMs: 20_000 });
       zoom.canvasAfterZoom = await page.evaluate(() => !!document.querySelector('section[aria-label="Preview"] [data-tp-page="0"] canvas'));
-      await click("Reset zoom");
+      await page.locator('section[aria-label="Preview"] button[aria-label^="Zoom, "]').click({ timeout: 10_000 });
+      await page.locator('section[aria-label="Preview"]').getByRole("button", { name: /^Fit width/ }).click({ timeout: 10_000 });
       await waitQuiet(page, { quietMs: 500, maxMs: 20_000 });
       const z = await compareWithReference(page, { ...base, pages: [0], label: `${runId}-verify-zoom` });
       zoom.after = z.pages[0]?.status ?? null;

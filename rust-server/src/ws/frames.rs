@@ -547,15 +547,14 @@ impl Actor {
         }
     }
 
-    /// The history of a restore: the unsaved part by the first editor, then the restore.
+    /// The history of a restore: the unsaved part by those who typed it, then the restore.
     fn record_restore(&mut self, before: &str, after: &str, user: Option<String>, replaced: bool, seq_key: &str) {
         let previous = std::mem::replace(&mut self.previous_content, after.to_owned());
         self.epoch += 1;
-        let first = self.recent_editors.first().cloned().flatten();
-        self.recent_editors.clear();
-        let unsaved = (previous != before).then(|| self.edit(first, &previous, before, None, false));
+        let editors = std::mem::take(&mut self.recent_editors);
+        let unsaved = (previous != before).then(|| self.edit(&editors, &previous, before, None, false));
         let summary = replaced.then_some(RESTORE_SUMMARY);
-        let restore = self.edit(user, before, after, summary, replaced);
+        let restore = self.edit(&[user], before, after, summary, replaced);
         // D-204: a session's replacing restores within the window share one History group.
         let group = if replaced { self.env.registry.restore_group(&self.key, seq_key) } else { None };
         self.history.restore(unsaved, restore, group);

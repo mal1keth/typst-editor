@@ -2612,6 +2612,7 @@ Decision:
    in, a guest account too, who uses the link counts as an account: their entries carry their name, and D-511.3 says whose go first.
 Limits: when several people type between two saves, the entry names the first of them, visitors now included; so a
 visitor's words can stand under an account's name, or the other way round.
+(D-550 names them all; whose words are whose, the entry still doesn't say.)
 Why: the owner could not see, or put back, what a link had let somebody change.
 
 ## D-508: A load that failed is tried again, and is not an error in the document
@@ -2738,6 +2739,22 @@ Decision:
    isn't text, is larger, comes later or couldn't be read from GitHub is listed without a diff, so that this never stands in the way of a push.
 Limits: a push sends the files as they are when "Push" is clicked, so what somebody else typed, uploaded or deleted while the dialog was open goes
 with it. The base can move as well when a project that was never pulled is pushed to a new branch: it is the head at that moment.
+
+## D-523: Imports from GitHub run in the background
+Decision:
+1. `POST /api/github/import` checks what it did before (access, quota, project limit), then answers 202 with the project's id and fetches the files on
+   a task of its own. A running import is a row of `github_imports` (migration 7). `GET /api/github/imports` lists the account's; the documents page
+   shows them and asks every 1.5 s while one runs.
+2. The project does not exist until it is whole: its row, its file rows, its last sync and the removal of the import's row are one transaction,
+   after the files are in place. So no route needs to know about unfinished projects, and nobody can type in one. The storage reservation is held until then.
+3. A failed import removes its files and keeps its row with the error, until it is dismissed or the same repository is imported again.
+   What GitHub or a check said is shown; an error of the server itself is only logged, and the row says that something went wrong.
+4. At start, an import that was running counts as failed. Its folder is removed only when no project has its id. The clean-up never deletes a project.
+5. Running imports count towards the project limit, and an account runs at most three at a time.
+6. The page opens the document of the import that was started on it, when it is still open by then.
+Why not a mark on `projects`: every route and the live connection would have to refuse projects that have it.
+Limits: a running import can't be cancelled, and one that failed starts from the beginning. Each file is a request to GitHub, of the 5,000 an hour
+an account has. A tab that was opened before the update goes to the project at once and doesn't find it until the import is done.
 
 ## D-524: A file list that GitHub cuts short is refused everywhere
 GitHub answers a recursive tree with at most 100,000 entries or 7 MB and marks a longer one `truncated: true`.
@@ -2868,6 +2885,18 @@ leaves the file within half a second. What is being written stays when the list 
 its thread. A comment covers at most 2,000 characters of a longer selection. On Windows with a German keyboard Ctrl+Alt+M types µ; the button in the
 format bar does the same as the shortcut.
 
+## D-550: A history entry names everybody who typed in it
+Decision (amends D-507's limits):
+1. When several people type between two saves, the entry stays the first one's: grouping (D-504.3), whose entries are pruned first
+   (D-507.4, D-511.3) and the byte count work as before. The others are in a table of their own, `edit_history_editors` (migration 8),
+   and the history's lists give their names as `others`. The panel shows "Ann, Bo". A visitor is "Someone with the share link" once, however many there were.
+2. Signing in moves a guest's name along (D-507.3). An account that is gone before its typing is recorded counts as a visitor; before,
+   the whole entry was lost. So what a guest typed in the last seconds before signing in, or goes on typing in a tab opened before it, is a visitor's.
+3. An older server ignores the table; the foreign keys empty it when that server deletes entries or accounts.
+Limits: the entry doesn't say who typed which words. Entries from before name the first only. The rows, some 50 bytes per
+further person and entry, are not in the byte count.
+Why: words stood under the name of somebody who had not written them.
+
 ## D-551: The cursor of a lost connection goes within a minute
 Decision (ends D-502's known limit):
 1. A socket whose cursor others can see is pinged every 15 s. Browsers answer by themselves, unless the system has suspended the tab. Any message
@@ -2892,3 +2921,56 @@ Decision (ends D-211's support for it): `/ws/yjs` speaks v3 only; `YJS_V2_CHARGE
    once production has shown none.
 2. A tab from before gets 1008 "This page is out of date. Reload it to keep editing.", before anything else is checked, as a v1 tab does.
 3. The image before this one speaks v3 too, so rolling back needs nothing.
+
+## D-554: A thumbnail that ran out of time is tried again twice
+After one minute, then after ten, through the same debounce as a change; a change whose debounce is running takes the retry's place.
+Before, a template whose first render hit `THUMBNAIL_TIMEOUT_MS` on a busy machine had no picture until its files changed or the server started again.
+Only a timeout is retried, as any other error would come again. Two tries, as a template that is simply too slow holds up the queue for the whole timeout each time.
+Not a setting. A restart forgets the pending retry; start-up schedules missing pictures itself, an outdated one waits for the next change.
+
+## D-562: The Typst that draws thumbnails gets 1 GB of memory
+Why: with `measure(body)` where `measure(it.body)` was meant, in a template's `show figure` rule, two figures are enough for Typst to grow without end.
+It takes a gigabyte in about a second, and the 20 s timeout came far too late: a run like it stopped the whole machine.
+1. `RLIMIT_AS` = 1 GB. The CLI is a static build that reserves little more than it uses. Smallest limit that still gave a picture: the templates
+   63 to 79 MB, the same with 64 threads 199, a 48-megapixel photo 231, 210,000 words with 300 formulas and tables 613.
+2. The log says "needed more than 1024 MB of memory". It is not tried again (D-554): it would come again.
+3. No core file (`RLIMIT_CORE` = 0): Typst aborts at the limit, and the file would land in the project's folder.
+4. Set with `prlimit` from the server once Typst runs, not between fork and exec, where little is allowed. Typst is far from the limit by then.
+`templates/check.sh` compiles every template within the same limit, and the slip, so a new Typst that needs more or aborts with other words is noticed.
+Limits: Linux only. Not a setting. The preview in the browser has no such limit.
+
+## D-563: After a compile that ended the tab, the next one waits for a click
+Why: a document can make Typst take memory without end (D-562 has an example). Where the tab has less than the compiler's own limit of 4 GB, the whole
+tab dies. The first compile starts by itself, in Manual mode too, so it died again about a second after each opening, and nobody could mend the document.
+1. `localStorage` has a mark for the document while the worker compiles, for a PDF too. Any answer takes it away, as do a timeout and leaving the page.
+   It is set when the worker has the compiler and the project's files, so a tab closed while these load leaves none.
+2. If the mark is there when the document is opened, nothing compiles by itself: not the first compile, not typing in Live mode, not a new font. Where the
+   preview would be, it says why, with a Compile button. After a click on Compile, or Ctrl+Enter, everything is as before.
+   That compile takes the editor's text over the server's, which may not have the last words yet and would end the tab again.
+3. A project, a share link and a template each have a mark of their own. Without storage nothing changes.
+4. A crash that the page survives says "The compiler crashed. It may have run out of memory. …" instead of "unreachable". The compiler's words are in the console.
+Tried in Chromium held to 1.6 GB: the tab dies 1.7 s after the first opening, the next one stays, and the line can be mended.
+Limits: a wrong mark, from a tab the system closed or a second tab in the middle of a compile, costs one click. Each browser finds out for itself, by one crash.
+A mark that is lost, as when a second tab gets its answer meanwhile, costs one more crash.
+The mark goes when the worker answers. A tab that dies after that, while the preview draws a very long document, leaves none and compiles again at the next opening.
+
+## D-570: The preview's compiler forgets what it no longer needs
+Why: typing filled its memory. Typst keeps every result (`comemo`), the compiler every version of a text, and typst.ts never frees the snapshot
+a compile was made from. A document of 294 pages took 40 MB per letter; after 77 the 4 GB were full, the compiler died ("unreachable"), and there
+was no preview for 9 s. At 491 pages with formulas and tables Download PDF failed after fewer than 20 compiles, in three runs of three.
+After each compile, once its result or error is sent (`compilerMemory.ts`):
+1. The snapshot is freed. Without this the next point frees only half.
+2. Results that the last 30 compiles didn't use are dropped (`evict`, D-560), from 1 GB on those the last 2 didn't use.
+   Compiles that end with an error don't count, up to ten in a row: Typst stops at a wrong word or an open bracket before it uses any result, so after a
+   few letters of a half-typed formula all results would go, and the next good letter took 10 s at 491 pages. Not without an end, as an error found
+   during layout (a missing label) leaves results as a good compile does.
+   Nor does a compile of an unchanged text, like a PDF: it takes the stored document whole, and what it consists of would grow old unused.
+3. After 120 million letters given to the compiler, about 550 MB (up to twice that in Chinese or Japanese), the old versions of all texts are dropped (`evict_sources`).
+Measured in Chromium on the 4-core server, memory of the whole tab: 97 pages 0.64 GB opened, 1.15 after 80 letters; 294 pages 1.05 and 1.67 (before: 3.5 after 60, then the crash);
+491 pages with formulas 2.1 and 2.87, level from letter 90 to 130. In plain text a letter takes as long as before (0.8 s at 294 pages). With formulas
+and tables it takes 2.1 s instead of 1.7 at 491 pages, from the letter on at which old results are first dropped, and with every number tried in point 2.
+Price: the first letter in a part that was left for longer lays that part out anew. A part is what stands between page breaks. In the test documents it is
+the whole text after the contents: 1.5 s at 97 pages, 5 s at 294, 9 s at 491, once, instead of 0.3, 1 and 2.4. Every number does this, as typing always
+is many compiles; a higher one only makes it rarer, hence 30 while there is room. Typst's own `watch` has 10; here 10 still filled the memory at 491 pages.
+After point 3 one compile may take as long as the first. With everything in one file it didn't; with the text in an included file it did.
+An older compiler has neither method, and the app works with it as before.

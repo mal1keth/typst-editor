@@ -158,12 +158,12 @@ export const api = {
       request<{ hasTypFiles: boolean; typFiles: string[]; defaultBranch: string; totalFiles: number }>(
         `/github/repos/${encodeFilePath(repoFullName)}/check?branch=${encodeURIComponent(branch)}`,
       ),
-    import: (repoFullName: string, branch?: string, projectName?: string) =>
-      send<Ok & { projectId: string; projectName: string; fileCount: number; typFileCount: number; mainFile: string }>(
-        "POST",
-        "/github/import",
-        { repoFullName, branch, projectName },
-      ),
+    /** Starts an import. The project is in the list once `imports` no longer has it. */
+    import: (repoFullName: string, branch: string, projectName: string) =>
+      send<Ok & { projectId: string; projectName: string }>("POST", "/github/import", { repoFullName, branch, projectName }),
+    /** The imports that run or failed, newest first. */
+    imports: () => request<GithubImport[]>("/github/imports"),
+    dismissImport: (id: string) => send<Ok>("DELETE", `/github/imports/${id}`),
   },
   shares: {
     create: (projectId: string, permission: "read" | "write") =>
@@ -332,6 +332,14 @@ export interface GithubPullPreview {
   unpushed: { path: string; action: "update" | "delete" }[];
 }
 
+/** `id` is the project's once it is done; `error` is null while it runs. */
+export interface GithubImport {
+  id: string;
+  name: string;
+  repo: string;
+  error: string | null;
+}
+
 /** What a push would send. `unifiedDiff` is null for a file that isn't text, is too large or isn't among the first 100. */
 export interface GithubPushPreview {
   files: { path: string; diffType: "create" | "modify" | "delete"; unifiedDiff: string | null; tooLarge: boolean }[];
@@ -427,6 +435,8 @@ export interface HistoryGroup {
   groupId: string;
   userId: string | null;
   displayName: string;
+  /** Who typed in it besides `displayName`; an older server doesn't say. */
+  others?: string[];
   avatarUrl: string | null;
   source: "edit" | "github_pull" | "file_create" | "file_delete" | "revert";
   summary: string | null;
@@ -455,6 +465,8 @@ export interface HistoryFileEntry {
   groupId: string;
   userId: string | null;
   displayName: string;
+  /** Who typed in it besides `displayName`; an older server doesn't say. */
+  others?: string[];
   avatarUrl: string | null;
   source: string;
   diffType: string;
